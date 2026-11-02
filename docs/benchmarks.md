@@ -322,6 +322,35 @@ llama-server --model model.gguf \
 > 这直接支撑了 M1 的可行性：编排层 + 场景包 + 约束解码的组合，
 > 在 8GB 机器的目标模型上能跑出可用结果。
 
+### 4B 与 14B 双档位验证（自定义模板通用性）
+
+| 模型 | 端口 | 耗时 | 速度 | reasoning | JSON |
+|---|---|---|---|---|---|
+| Qwen3-4B Q4_K_M | 9934 | 0.6s | 37.1 tok/s | **0 字** | ✅ 合法 |
+| qwen2.5-coder 14.8B Q4_K_M | 9935 | 0.9s | 23.6 tok/s | **0 字** | ✅ 合法 |
+
+> ★ 自定义模板对 **4B 和 14B 都有效**，可作为所有档位的统一兜底方案。
+
+### ⚠️ 显存约束：多推理进程会互相抢占（重要）
+
+同时启动 4B（9932/9934）与 14B（9935）三个 llama-server 实例时，14B 立即报错：
+
+```
+E ggml_metal_synchronize: error: command buffer 0 failed with status 5
+E error: Insufficient Memory (kIOGPUCommandBufferCallbackErrorOutOfMemory)
+E ggml_backend_sched: backend is in error state from a previous command buffer failure
+```
+
+**关键教训**：
+1. **Apple Silicon 统一内存下，多个推理进程会争抢同一块显存池** → 必须**只运行一个推理实例**
+2. Metal backend 一旦进入 error state，**进程内无法恢复**，必须重启进程
+3. 这直接验证了 llama-server **路由模式**（`--models-dir` + `--models-max`）的价值：
+   单进程内多模型 LRU 切换，远优于多进程并存
+
+> **产品结论**：应用必须保证**全局只有一个 llama-server 进程**。
+> 模型切换通过路由模式完成，而不是启动/停止多个进程。
+> Rust 能力层需加进程级互斥锁。
+
 ---
 
 ## 4. 打包分发可行性验证
