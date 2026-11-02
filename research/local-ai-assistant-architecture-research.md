@@ -20,7 +20,7 @@
 | 差异化 | **隐私优先 + 场景化任务包**：简历/病历/合同/论文/身份证/发票 —— 这些场景小模型能用（抽取、改写、分类），且必须本地 |
 | 最大风险 | 不是模型能力，是**首次成功体验**：模型下载、模型选择困惑、"不知道能干什么" |
 
-> **配套报告**：本报告负责 **Agent 架构、模块抽象、场景设计与产品 UX**。桌面外壳、sidecar 托管、模型文件存放、代码签名与公证、自动更新、沙箱隔离与落地里程碑，见同目录下的 [`offline-local-ai-desktop-architecture-report.md`](./offline-local-ai-desktop-architecture-report.md)。两份报告的一致性基线（编排方式、结构化输出策略、工具可见性、分支兜底原则）见该报告 §10.1。
+> **配套报告**：本报告负责 **Agent 架构、模块抽象、场景设计与产品 UX**。桌面外壳、sidecar 托管、模型文件存放、代码签名与公证、自动更新、沙箱隔离与落地里程碑，见同目录下的 [`offline-local-ai-desktop-architecture-report.md`](./offline-local-ai-desktop-architecture-report.md)；推理运行时选型、再分发许可证风险、2026 模型矩阵与精确体积、量化/速度规律、小模型工具调用可靠性工程方案、embedding 选型与三档降级策略，见 [`local-model-runtime-and-model-selection-report.md`](./local-model-runtime-and-model-selection-report.md)。三份报告的一致性基线（编排方式、结构化输出策略、工具可见性、分支兜底原则、运行时与模型绑定）见该工程报告 §10.1。
 
 ---
 

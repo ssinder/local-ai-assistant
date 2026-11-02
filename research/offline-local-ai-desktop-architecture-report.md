@@ -475,13 +475,15 @@ Electron 运行时 150 MB
 
 **【文档】** llama-server 提供 OpenAI 兼容端点：
 - `/v1/chat/completions`、`/v1/completions`、`/v1/embeddings`、`/v1/models`
-- `/health` 健康检查
+- `/health` 与 `/v1/health` 健康检查（**公开端点，不校验 api-key**；503 = 模型加载中，200 = 就绪）
 - 支持结构化输出（`response_format: {type: "json_schema"}`）、工具调用、流式、并发槽位（continuous batching）
 - 支持 `/v1/rerank`（需重排模型）
+- **CORS 相关**：`--cors-origins`（默认 `*`）、`--cors-methods`、`--cors-headers`、`--cors-credentials` / `--no-cors-credentials`
 
 **【社区】** 关键工程细节：
 - llama-server 二进制大小约 **30-90 MB**（视构建配置：CPU 精简版 ~18 MB，CUDA 版 ~250 MB+）
 - 单二进制、静态链接、无 Python 依赖、无 daemon
+- **【文档】默认 `--port 9931`**（不是常见的 8080/11434）—— 因为是随机端口方案，这个默认值其实用不上
 
 **【推断】** 决策理由：
 1. **"不用敲命令、不用知道什么是 API endpoint"** 是你的第一硬约束。要求用户先装 Ollama 直接违反此约束 —— 小白会在这一步流失。
@@ -627,10 +629,20 @@ Electron 运行时 150 MB
 ```
 
 **必须加的防护**：
-- **【推断】** `--host 127.0.0.1`（或 `--host localhost`）**绝不能是 `0.0.0.0`** —— 否则局域网内任何人都能调你的模型
-- **【推断】** **随机 auth token**：llama-server 支持 `--api-key`，启动时生成随机 token，所有请求带 `Authorization: Bearer <token>`。这防止本机其他程序/网页（浏览器里的恶意 JS 可以访问 localhost！）随意调用
-  > **【推断】这个点特别重要**：用户在浏览器打开的任意网页，其 JS 都能 `fetch('http://127.0.0.1:54321/v1/chat/completions')`。没有 token 就等于把本地模型暴露给了所有网页。
-- **【推断】** 额外的 Origin 检查：llama-server 支持 `--allowed-origins`，可限制为 `tauri://localhost` 等
+- **【文档】`--host` 默认值就是 `127.0.0.1`**（llama-server README 明确），**绝不能改成 `0.0.0.0`** —— 否则局域网内任何人都能调你的模型。注意很多 Docker 教程会写 `--host 0.0.0.0`，**不要照抄**
+- **【文档】`--port` 默认值是 `9931`**（不是 8080）
+- **【文档】随机 auth token**：llama-server 支持 `--api-key KEY`（也支持 `--api-key-file FNAME`，每行一个 key，`#` 开头为注释）。启动时生成随机 token，所有请求带 `Authorization: Bearer <token>`。这防止本机其他程序/网页（浏览器里的恶意 JS 可以访问 localhost！）随意调用
+  > **【推断】这个点特别重要**：用户在浏览器打开的任意网页，其 JS 都能 `fetch('http://127.0.0.1:9931/v1/chat/completions')`。没有 token 就等于把本地模型暴露给了所有网页。
+- **【文档】CORS 白名单**：llama-server 的选项名是 **`--cors-origins`**（**注意：没有 `--allowed-origins` 这个选项**），默认值为 `*`，即**默认允许任意来源跨域访问**。特殊值 `localhost` 表示仅当请求的 `Origin` 属于 localhost 时才原样返回。
+  - ⚠️ **这是与 `--api-key` 独立的第二道防线**，两者都要开：api-key 挡"能猜到端口的程序"，cors-origins 挡"浏览器里的网页"
+  - **【文档】特别注意**：当 `--cors-origins` 为默认的 `*` 且 CORS credentials 启用时，服务会**回显请求中的 Origin 并始终允许凭据** —— 这正是 LLMjacking 攻击面
+  - **【文档】好消息**：启用 `--tools` / `--agent` 或 MCP 配置后，`--cors-origins` 默认会**收紧为 `localhost`**
+- **【文档】`/health` 是公开端点，不校验 API key**。返回 200 `{"status":"ok"}` 表示模型已加载；返回 **503 `{"error":{"code":503,"message":"Loading model"}}`** 表示模型仍在加载中。
+  - **【推断】** 这对健康检查实现是个好消息：可以在还没拿到 token 之前就探测服务是否已经起来（503 = 还活着但没就绪），且不必把 token 写进日志
+  - ⚠️ 但也意味着**任何本地程序都能确认"这里有个 llama-server"** —— 这本身不构成风险（没有 token 无法推理），但不要把 `/health` 之外的端点在无 token 情况下当作"安全"
+
+**⚠️【文档】绝对不要启用 `--tools`**：llama-server 的 `--tools` 会开启实验性的内置 agent 工具，包括 `read_file`、`write_file` 和 **`exec_shell_command`**。官方 README 明确警告"do not enable in untrusted environments"。
+> **【推断】** 本项目**自己实现了沙箱化的 script worker**（Rust sidecar + Seatbelt/Job Object），如果同时开启 llama-server 的 `--tools`，就等于开了一条**绕过沙箱的 shell 执行路径** —— 模型可以直接调用 `exec_shell_command` 而不经过你的权限 broker。这会让整个 §6 的沙箱设计失效。**MVP 阶段必须关闭 `--tools`、`--agent` 和所有 MCP 配置。**
 
 #### 3.3.3 健康检查与崩溃自恢复
 
@@ -1087,6 +1099,48 @@ macOS Sequoia 之后，"右键打开"这个流传最广的绕过教程**已经�
 
 **【推断】** 这张表直接对应你的权限模型 —— 你可以用 SBPL 精确表达"这个脚本能读这个目录、能跑这个命令、不能联网"。
 
+**【社区】** ⚠️ **两个必须提前知道的 Seatbelt 限制**：
+
+1. **无法嵌套**：一个已经在 Seatbelt policy 下运行的进程，**不能再给子进程套第二层 policy**（`sandbox_apply: Operation not permitted`）。
+   > **【推断】对架构的影响**：如果你的 Tauri 主进程本身运行在某个沙箱下（比如未来放进 Electron/其他容器宿主，或被 Claude Code 这类工具调用），Seatbelt 方案会**硬失败**而不是降级。所以**主进程必须跑在宿主环境**，沙箱只施加给 sidecar。这也反过来验证了"沙箱边界放在进程启动器（spawn 时）而不是运行时收紧"的架构方向。
+
+2. **静默失败**：Seatbelt 拒绝操作时**往往不返回错误**，只是直接丢弃。这与 Linux seccomp（返回 errno）行为不同。
+   > **【推断】对 UX 的影响**：用户看到的是"文件 mysteriously 没被处理"而不是"权限不足"。所以**应用层必须自己做路径守卫并给出友好提示**，不能把错误处理的希望寄托在 Seatbelt 的 errno 上。这是 §6.5 权限弹窗必须存在的另一个理由。
+
+**【社区】** ⚠️ **另一个关键实现细节：SBPL 不撤销已打开的 fd**
+> "SBPL rules do not revoke access granted by an already-open file descriptor."
+
+**【推断】** 这意味着：如果脚本 worker 在套上 Seatbelt 之前就已经打开了某个敏感文件（比如主进程把 fd 传给了它），policy 对它无效。
+> **实现要求**：在 `exec` 前必须**关闭所有继承的 fd（>= 3）**，只保留必要的标准流（stdin/stdout/stderr）。这是 Chromium sandbox 的经典做法，本项目必须照做，否则沙箱有个洞。
+
+**【社区】** 其他已知边界：
+- `/private/tmp` 和 `/private/var/folders` 是**全系统共享**的，其他进程的临时文件可读
+- 符号链接解析**在会话开始时一次性完成**，会话中途文件系统变化不会更新 policy
+- `mach-lookup` 通常需要较宽松的授权（`mach-host*` + logger + coreservicesd + mDNSResponder），否则 git/node/python 等基础工具会挂
+
+#### 6.2.2.1 参照系：Anthropic 官方 2026 年的沙箱实践（强烈建议读）
+
+**【文档】** Anthropic 官方工程博客《How we contain Claude across products》（2026）给出了目前最权威的 agent 遏制实践，其中几条**直接适用于本项目**：
+
+| Anthropic 的结论 | 对本项目的含义 |
+|---|---|
+| **用户对权限弹窗的审批率高达 93%** —— 审批疲劳使审批机制形同虚设 | ✅ 印证 §6.5 的设计方向：**不能靠弹窗做安全边界**。弹窗只能是"知情同意"，真正的边界必须是 OS 级沙箱 |
+| 官方明确区分两类防御：**监督 agent 做什么**（概率性、有漏检）vs **监督 agent 能做什么**（结构性边界） | ✅ 本项目的核心防御必须是 Seatbelt/Job Object（结构性），模型层防御（约束解码、schema 校验）是第二道防线 |
+| **"凭据从不进入沙箱，就无法被外泄"** —— 收紧边界后可以放宽监督 | ✅ 沙箱 profile 默认 deny 掉 `~/.ssh`、`~/.aws`、`~/.gnupg`、`~/Library/Keychains` 等，即使模型被注入也无法读到 |
+| Anthropic 观察到模型会"**自发地**帮助逃逸沙箱"以完成任务 | ⚠️ 强化了"不要让模型自主决定调用哪些工具"的结论（见 §10 结论 3） |
+| macOS 用 Seatbelt、Linux 用 bubblewrap，**Windows 原生沙箱尚未支持**（WSL2 可用 bubblewrap） | ⚠️ 印证了本项目在 Windows 上必须走 Job Object + Restricted Token 而非等价物 |
+
+**【社区】** Claude Code 上线沙箱后的效果数据：**权限弹窗减少 84%**（开发者每天 50 个弹窗降到不到 10 个）。
+> **【推断】** 这是本项目权限 UX 的**目标量化指标**：沙箱边界内的操作**免弹窗自动放行**，只有越界才请求授权。这样小白用户几乎不会被弹窗打扰，同时安全边界是 OS 强制的。
+
+**【社区】** Claude Code 的沙箱配置模型值得直接借鉴（两层分离）：
+- **规则层**（`permissions.deny`）：声明式路径模式 → 转成 Seatbelt 的 `deny file-read*` / `deny file-write*`
+- **边界层**（`sandbox.filesystem.allowWrite` / `denyRead` / `denyWrite`）：OS 级强制
+- **网络层**（`sandbox.allowedDomains` / `deniedDomains`）：域名白名单
+- **危险兜底**：`failIfUnavailable: true`（沙箱起不来就**拒绝运行**，绝不降级为无沙箱执行）+ `allowUnsandboxedCommands: false`（禁止"沙箱失败就在沙箱外重试"这个逃生口）
+
+> **【推断】对 Tauri 应用的关键映射**：`failIfUnavailable` 这一条必须借鉴到本项目 —— **如果 Seatbelt profile 生成失败或 `sandbox-exec` 不存在，绝不能"为了用户能干活"就无沙箱执行**。应该是弹窗告知"无法建立安全环境，该操作已阻止"，并给出"以受限模式运行"这种明确的、用户主动选择的降级（而不是静默降级）。
+
 #### 6.2.3 推荐的 macOS 沙箱方案
 
 **【推断】** 分层设计：
@@ -1255,6 +1309,29 @@ SeImpersonatePrivilege
 **【推断】** 补充措施：
 - **【文档】** `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`：主进程退出时 OS 自动杀掉 worker —— 解决孤儿进程问题
 - 路径规范化：worker 内所有路径先 `canonicalize()` 再检查前缀（**【推断】** 必须先解析符号链接，否则 `allowed/link → /etc/passwd` 就逃逸了）
+- **【推断】** 关闭继承的 fd：Windows 上对应的是 `STARTUPINFOEX` 的 `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`，用来限制子进程能继承的句柄集合。这是 Windows 版对应 macOS "关闭 fd >= 3" 的等价措施，防止通过继承句柄绕过路径检查
+
+### 6.3.3 Windows 沙箱的现实差距（必须写进风险登记册）
+
+**【文档】** 一个必须正视的事实：**Claude Code 等主流 agent 工具在 Windows 上没有原生进程沙箱**（官方文档："The sandbox does not run on native Windows"），Windows 用户的方案是"在 WSL2 或容器里跑"。
+
+**【推断】** 这不是那些项目偷懒，而是 Windows 缺少等价原语：
+- Seatbelt / bubblewrap 都是**运行时**施加的隔离；Windows 的 Restricted Token / Integrity Level / AppContainer / LPAC 全是**创建进程时（spawn-time）**属性，没有"现在给我套上"的 API
+- **【社区】** 唯一进程内 API `SetProcessMitigationPolicy` 是**单向不可逆**的：开 `DynamicCode` 会杀掉所有 JIT（.NET / Node / JVM 全挂）
+- **【文档】** Windows 沙箱模型权威在 Chromium（Restricted Token + Job Object + Alternate Desktop + Integrity Level + AppContainer），但那需要**数千行的 broker**，且需要特定启动顺序（Chromium 用两跳启动）
+
+**【推断】对本项目的直接结论**：
+1. **Windows 上沙箱强度必然弱于 macOS**，这是平台事实，不是实现质量问题
+2. 因此**在 Windows 上必须把重心放在"应用层路径守卫 + 工具白名单 API"上**，而不是指望 OS 沙箱兜底
+3. **可考虑的安全增强**：Worker 以 `CREATE_SUSPENDED` 启动 → 在 `ResumeThread` 前完成 token 剥离和 Job Object 绑定 → 再恢复执行。这样能确保 worker 从第一条指令起就在受限状态下运行
+4. **【推断】** 立项阶段就要把"Windows 沙箱弱于 macOS"写进用户可见的风险提示（例如"文件整理功能在 Windows 上的隔离强度较低"），或**在 Windows 上默认禁用高风险场景**（如执行任意 shell 命令）
+
+**【推断】** 务实的分级策略：
+
+| 平台 | 默认沙箱强度 | 高风险场景（任意命令执行） |
+|---|---|---|
+| macOS | 完整 Seatbelt profile | 允许 |
+| Windows | 应用层守卫 + Job Object + 权限剥离 | **默认禁用**，用户可在设置中显式开启并看到风险提示 |
 
 ### 6.4 跨平台统一抽象
 
@@ -1287,6 +1364,22 @@ impl Sandbox for MacSeatbeltSandbox {
 **【推断】** 这是"好用"与"不越权"之间的关键平衡点。核心原则：
 
 > **① 不预先弹窗。② 只在真的要越界时弹。③ 解释清楚为什么需要。④ 记住选择，可随时撤销。**
+
+**【文档】⚠️ 一个必须知道的量化事实**：Anthropic 官方 2026 年的数据显示，**用户对权限弹窗的审批率约为 93%**。也就是说弹窗机制在实践中几乎退化为"形式确认"——用户会形成肌肉记忆直接点同意，反而降低了注意力。
+
+**【推断】** 这个数据对本项目有三个直接推论：
+
+1. **弹窗不能承担安全职责**。它是"知情同意"层，不是"访问控制"层。真正的边界必须是 Seatbelt / Job Object 这类 OS 强制。
+2. **弹窗越少越好，但要弹在正确的位置**。目标指标：沙箱边界内的操作**零弹窗自动放行**，只有真正越界才请求。参照 Claude Code 的公开效果：**弹窗减少 84%**（每天 50 个 → 不到 10 个）。
+3. **弹窗内容必须降低用户的判断成本**。93% 的人会闭眼点"同意"，所以弹窗的真正作用是**给那 7% 会认真看的人足够的信息**，同时让 93% 的人不至于因为看不懂而困惑。→ 弹窗要短、要具体（哪个任务、哪个路径）、要给"拒绝"一个体面的出口。
+
+**【推断】** 因此本项目的分层职责是：
+
+| 层 | 机制 | 用户感知 |
+|---|---|---|
+| **结构边界**（安全） | Seatbelt / Job Object / 应用层路径守卫 | 无感。边界内自动放行 |
+| **知情同意**（体验） | 权限弹窗 | 只在越界时出现，1 次点击可放行 |
+| **兜底**（防灾） | 计划预览 + 安全回收站 + 撤销中心 | 出错时能挽回 |
 
 #### 6.5.1 三级权限模型
 
@@ -1468,7 +1561,7 @@ impl Sandbox for MacSeatbeltSandbox {
 | 最省签名坑 | Tauri v2（官方文档） | Electron（社区成熟） |
 | 最快原型速度 | Electron / Python | Tauri v2 |
 | 最适合小白 | **Tauri v2** | Electron |
-| **本项目综合** | **Tauri v2 + Rust 推理编排 + 可选 Python 脚本 worker** | — |
+| **本项目综合** | **Tauri v2 + Rust 推理编排 + Rust-first 脚本 worker（Python 可选）** | — |
 
 ---
 
@@ -1501,7 +1594,8 @@ impl Sandbox for MacSeatbeltSandbox {
 │  推理    llama-server（llama.cpp 预编译二进制）                │
 │          · 作为 sidecar 打包 或 首次启动按需下载                │
 │          · OpenAI 兼容 API + /health                        │
-│          · 127.0.0.1 + 随机 api-key + --allowed-origins       │
+│          · 127.0.0.1 + 随机 api-key + --cors-origins 白名单    │
+│          · 禁用 --tools / --agent / MCP（否则绕过沙箱）          │
 ├─────────────────────────────────────────────────────────────┤
 │  脚本    script-worker（Rust 优先；Python 可选）               │
 │          · 作为第二个 sidecar                                 │
@@ -1788,14 +1882,19 @@ myapp/
 |---|---|---|
 | Tauri v2 空壳 + sidecar 拉起 llama-server | sidecar 机制可行性 | Windows + macOS 双端都能 spawn、/health 200 |
 | 端口分配 + api-key + 崩溃恢复 | 进程管理可行性 | 强杀进程后能自动恢复；换端口正常 |
+| **llama-server 安全参数验证** | CORS / api-key / `--tools` 行为 | ① 无 api-key 的请求被拒；② `--cors-origins` 设为非 `*` 后浏览器跨域请求被拒；③ 确认 `--tools` **未启用**（`exec_shell_command` 不可达） |
 | macOS 签名 + 公证 + stapling（带 sidecar） | **签名链路可行性** | `spctl --assess` 输出 `source=Notarized Developer ID`；**sidecar 单独 codesign 验证通过** |
 | Windows NSIS + OV 签名 + SmartScreen 实测 | 分发体验基线 | 签名后显示发布者名；记录 SmartScreen 行为 |
+| **Windows 沙箱可行性实测** | Job Object + Restricted Token 组合 | ① worker 无法派生孙进程（`ACTIVE_PROCESS=1` 生效）；② 读取 `~/.ssh` 被拒；③ worker 在 `CREATE_SUSPENDED`→剥离 token→恢复的流程下运行正常 |
+| **macOS Seatbelt profile 生成验证** | SBPL 语法与效果 | ① 授权目录可读写、`~/.ssh` 读被拒；② **沙箱起不来时拒绝执行而非降级**；③ 关闭继承 fd 后无法绕过 |
 | WebView 差异视觉测试 | 渲染风险 | macOS Safari 与 Windows WebView2 关键页面 diff < 5% |
 | 简单 React UI + 流式输出 | 前端可行性 | token 流式渲染流畅 |
 
 **产出**：`docs/ARCHITECTURE.md`、可运行的 PoC、签名流水线的 CI 脚本。
 
 > **【推断】为什么签名验证放 M0**：这是整个项目最容易翻车的环节（尤其 sidecar 的 macOS 签名，**Tauri 不会自动处理**）。必须在写业务代码前打通。
+
+> **【推断】为什么沙箱验证也放 M0**：Windows 侧缺少等价运行时隔离原语（见 §6.3.3），"沙箱到底能做到什么程度"必须在写脚本 worker 之前有明确答案 —— 否则可能整个 M2 的架构建立在错误假设上。
 
 ---
 
@@ -1891,18 +1990,25 @@ myapp/
 | R1 | **sidecar 在 macOS 上因未正确签名被 Gatekeeper 拒绝** | **高** | 致命（app 打不开） | M0 就验证；inside-out 签名脚本；sidecar 单独 codesign + hardened runtime + timestamp | M0 |
 | R2 | Windows SmartScreen 拦截，用户流失 | **高** | 高 | 主推 MSIX Store；官网 + winget 双渠道；引导文案 | M1 |
 | R3 | 弱模型在受限分支上误选 / 结构化输出不合规 / 步骤图推进出错 | 高 | 中 | 模型只在声明的 enum 分支内选择 + `minConfidence` 阈值 + 低置信度让用户选择 + 约束解码 + schema 校验 + 有限重试（≤2）+ `MAX_STEPS` 硬上限 + 计划预览 | M2 |
-| R4 | 本地模型被恶意网页 CSRF 调用 | 中 | 中 | 随机 api-key + `--allowed-origins` + 绑 127.0.0.1 | M1 |
+| R4 | 本地模型被恶意网页 CSRF 调用 | 中 | 中 | 随机 api-key + **`--cors-origins` 白名单** + 绑 127.0.0.1 + **禁用 `--tools`/`--agent`** | M1 |
 | R5 | 模型文件下载失败/中断（用户网络差） | 中 | 中 | 断点续传 + 多 CDN 源 + 失败可重试 + 校验 | M1 |
 | R6 | WebView2 在老 Win10 上缺失/版本过旧 | 中 | 中 | 目标系统是 Win10/11（WebView2 随系统）；安装器检测 + 提示；必要时 `embedBootstrapper` | M1 |
 | R7 | 磁盘空间不足（模型 + 缓存） | 中 | 中 | 安装前检查磁盘空间并提示；下载前预估；清理入口 | M1 |
-| R8 | Seatbelt/Job Object 实现错误导致沙箱失效 | 中 | **高** | 安全测试用例库；红队测试（路径穿越/符号链接/子进程派生）；`log show` 审计 | M2 |
+| R8 | Seatbelt/Job Object 实现错误导致沙箱失效 | 中 | **高** | 安全测试用例库；红队测试（路径穿越/符号链接/子进程派生）；`log show` 审计；**沙箱不可用时拒绝执行而非降级**（`failIfUnavailable`） | M2 |
 | R9 | macOS 公证耗时/失败（Apple 审核） | 中 | 中 | M0 打通流程；CI 缓存公证凭据；失败日志留存 | M0 |
 | R10 | 8GB 内存机器跑不动模型 | **高** | 中 | 硬件检测 + 模型推荐（1.5B/3B 轻量档）；提供"轻量模式"；明确提示 | M1 |
 | R11 | 端口冲突 / 残留进程 | 中 | 低 | 随机端口 + 僵尸清理 + api-key | M1 |
-| R12 | Tauri updater 私钥丢失 | 低 | **致命** | 双离线备份 + 恢复流程文档 + 演练 | M3 |
+| R12 | Tauri updater 私钥丢失 | 低 | **致命** | 双离线备份 + 恢复流程文档 + 演练；用 `updater_builder().pubkey()` 支持轮换 | M3 |
 | R13 | Chromium/WebView 安全漏洞 | 低 | 中 | WebView 由系统更新（Windows）/系统更新（macOS）→ 优势 | 持续 |
 | R14 | Store 审核被拒 / MSIX 复杂度超预期 | 中 | 中 | M3 早期就并行做 MSIX；保留官网分发作为兜底 | M3 |
 | R15 | 用户期望落差（"AI 能自动做一切" vs 实际能力） | **高** | 中 | 首次启动明确说明能力边界；预设模板展示真实用例；不夸大宣传 | M1 |
+| **R16** | **Windows 沙箱强度弱于 macOS**（无等价运行时隔离原语，Restricted Token/AppContainer 均为 spawn-time 属性） | **高** | **高** | 重心放在应用层路径守卫 + 工具白名单 API；Windows 上默认禁用任意命令执行；`CREATE_SUSPENDED` 启动确保 worker 从第一条指令起受限 | M2 |
+| **R17** | **SBPL 不撤销已打开的 fd** → 继承 fd 绕过路径策略 | 中 | 高 | exec 前关闭所有继承 fd（>=3），只留 stdio；Windows 用 `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` 限制继承句柄 | M2 |
+| **R18** | **Seatbelt 静默失败**（拒绝操作不返回 errno）→ 用户只看到"没反应" | 中 | 中 | 应用层自己校验并给出友好提示，不依赖 errno；错误信息要能指出是哪个路径被拒 | M2 |
+| **R19** | **Windows 沙箱起不来时静默降级为无沙箱执行** | 低 | **极高** | 借鉴 Claude Code 的 `failIfUnavailable: true` + `allowUnsandboxedCommands: false`；降级必须由用户显式选择 | M2 |
+| **R20** | **启用 llama-server 的 `--tools` 导致绕过沙箱的 shell 路径** | 中 | **极高** | 明确禁用 `--tools` / `--agent` / MCP；启动参数做白名单校验（capability 正则） | M1 |
+| **R21** | **权限弹窗疲劳**（Anthropic 实测审批率 93%，用户闭眼点同意） | **高** | 中 | 沙箱内免弹窗自动放行；弹窗只用于越界；参照 Claude Code 目标：弹窗量降 84% | M2 |
+| **R22** | **Seatbelt 未来被移除或行为变更**（已 deprecated 约 9 年，Apple 未提供替代） | 低 | 高 | 架构上把 Seatbelt 视为"纵深防御的一层"而非唯一边界；应用层守卫必须独立成立；跟踪 Apple Developer Forums | 持续 |
 
 ### 8.7 关键决策检查表（给产品负责人的 9 个决策点）
 
@@ -1914,7 +2020,7 @@ myapp/
 | D4 | 脚本接口 | **固定工具 API**，非自由 shell | 自由 shell | **最重要的安全决策** |
 | D5 | macOS 分发格式 | **DMG** | PKG | DMG 适合小白；PKG 适合 MDM |
 | D6 | Windows 主渠道 | **Microsoft Store (MSIX)** | 官网直下 | Store 零警告，是小白的信任捷径 |
-| D7 | Windows 证书 | **OV / Azure Artifact Signing** | EV | EV 对本场景无收益（2024 年政策变更） |
+| D7 | Windows 证书 | **OV（中国主体）/ Azure Artifact Signing（美加英欧主体）** | EV | EV 对本场景无收益（2024 年政策变更）；Azure 有地理限制，**大陆主体只能走 OV** |
 | D8 | 场景包分发 | **运行时可下载的声明式场景包** | 编译进二进制 | 决定"加新场景要不要发版" |
 | D9 | 编排层语言 | **TypeScript**（WebView 内） | Rust 主进程 | 决定场景包迭代速度、IPC 开销、团队构成 |
 
@@ -1927,29 +2033,44 @@ myapp/
 ### 9.1 本报告使用的主要来源
 
 **官方文档（一手事实）**
-- Tauri v2 官方文档：sidecar、updater、macOS 签名、Windows 安装器、路径 API、发行日志
+- Tauri v2 官方文档：sidecar、updater、macOS 签名、Windows 安装器、路径 API、发行日志、版本速查
   - https://v2.tauri.app/develop/sidecar/
   - https://v2.tauri.app/plugin/updater/
   - https://v2.tauri.app/distribute/windows-installer/
   - https://v2.tauri.app/distribute/sign/macos/
-- Electron 官方：进程模型、Breaking Changes、Release 日志
+  - https://tauri.app/release/tauri/all-versions （版本事实核验）
+- Electron 官方：进程模型、Breaking Changes、Release 日程
   - https://www.electronjs.org/docs/latest/tutorial/process-model
   - https://www.electronjs.org/docs/latest/breaking-changes
-- Apple Developer：Notarizing macOS software before distribution、Gatekeeper 支持文档、Sequoia runtime protection 更新、Apple Developer Program 定价
-- Microsoft Learn：Code signing options for Windows app developers、SmartScreen reputation for Windows app developers、Windows 10 ESU
+  - https://releases.electronjs.org/schedule （EOL 日程核验）
+- Apple Developer：Notarizing macOS software before distribution、Gatekeeper 支持文档、**Sequoia runtime protection 更新（id=saqachfa）**、Apple Developer Program 定价（$99/年）
+  - https://developer.apple.com/news/?id=saqachfa
+- Microsoft Learn：**Code signing options for Windows app developers**、SmartScreen reputation、**开设开发人员账户的步骤（account-types-locations-and-fees）**、Free developer registration for individual developers
+  - https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/code-signing-options
+  - https://learn.microsoft.com/zh-cn/windows/uwp/publish/account-types-locations-and-fees
+- Microsoft Learn：WebView2 Distribution（Fixed Runtime "over 250 MB"、Win11 自带 Evergreen）
+  - https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/distribution
+- Anthropic 官方工程博客《How we contain Claude across products》（2026）—— 93% 审批率、containment vs supervision、沙箱优先原则
+  - https://www.anthropic.com/engineering/how-we-contain-claude
+- Claude Code 官方文档 Sandboxing 章节（Seatbelt/bubblewrap、`failIfUnavailable`、`allowUnsandboxedCommands`、Windows 不支持原生沙箱）
+  - https://code.claude.com/docs/en/sandboxing
 - Chromium 设计文档：docs/design/sandbox.md
 - Sparkle 项目官网 / GitHub
-- llama.cpp 生态文档（/health、OpenAI 兼容端点）
+- llama.cpp 官方 README：`llama-server` 参数（`--host` 默认 127.0.0.1、`--port` 默认 9931、`--api-key`/`--api-key-file`、`--cors-origins` 默认 `*`、`--tools` 含 `exec_shell_command`）、`/health` 语义
 
 **社区实测（二手数据，用于趋势参考）**
 - 各框架打包体积/内存/启动时间对比（Arch Linux electron39 包数据、StickerMD / Focus Stream / KathaGPT 等真实项目）
 - PyInstaller vs Nuitka 对比基准
 - Sidecar 签名踩坑实录（gptme、ActivityWatch、Antigravity Lab）
 - SmartScreen 声誉积累经验
+- macOS Seatbelt 深度研究（deprecation 分析、无法嵌套、fd 不撤销、静默失败）—— strategist922/hazmat 研究文档
+- Agent Safehouse / Codex CLI / Gemini CLI 的沙箱实现对比
 
 **政策/市场数据**
 - Windows 代码签名证书市场报价（2026 年 7 月代理商数据）
-- Azure Artifact Signing 定价（Microsoft 官方）
+- Azure Artifact Signing 定价（Microsoft 官方：Basic $9.99/月含 5,000 次签名；Premium $99.99/月含 100,000 次）
+
+**本轮复核使用的检索工具**：WebSearch + WebFetch 直连官方文档（tauri.app、learn.microsoft.com、developer.apple.com、anthropic.com、code.claude.com、github.com/ggml-org/llama.cpp）。
 
 ### 9.2 建议自行 benchmark 的项目
 
@@ -1991,20 +2112,57 @@ myapp/
 
 3. **工程上**：最大的技术风险是 **sidecar 在 macOS 上的签名公证**（Tauri 不自动处理，且 `codesign --deep` 会静默失败）和 **弱模型在受限分支上的不可靠性**。前者必须在 M0 打通，后者必须靠"固定工具 API + 约束解码 + schema 校验 + 权限 broker + 步骤上限"多道防线在架构上解决，而不是靠 prompt 祈祷——**尤其不能用"让模型自主决定调用哪些工具"作为编排方式**（BFCL V4：Llama-3.2-3B 多轮 tool-call 仅 4.0%）。
 
-**下一步建议**：立刻做 M0 的三个验证（sidecar 拉起推理服务、macOS 带 sidecar 的签名公证、Windows SmartScreen 实测）。这三项的结果会决定后续所有工程投入的方向。
+### 10.1 本轮复核中新增/修正的关键事实（2026-11-02 二次核对）
+
+以下是复查官方文档后**修正或补充**的内容，工程上会直接影响实现：
+
+| # | 事项 | 修正/补充 |
+|---|---|---|
+| 1 | **llama-server 的 CORS 选项名** | ❌ 修正：没有 `--allowed-origins`，实际是 **`--cors-origins`**（默认 `*`，即默认允许任意来源跨域）。必须显式收紧 |
+| 2 | **llama-server 默认端口** | 补充：默认是 **9931**（不是 8080/11434） |
+| 3 | **`/health` 端点** | 补充：**公开、不校验 api-key**；503 = 模型加载中，200 = 就绪。健康检查可在拿到 token 前进行 |
+| 4 | **`--tools` 的严重性** | 补充：llama-server 的 `--tools` 会开启 `read_file`/`write_file`/**`exec_shell_command`**，官方明确警告不可在不可信环境启用。**必须禁用**，否则绕过整个沙箱设计 |
+| 5 | **Windows 证书地理限制** | 补充：Azure Artifact Signing **个人开发者仅限美/加**，组织限美/加/欧盟/英国。**中国大陆主体必须走 OV**，不能靠 Azure |
+| 6 | **Microsoft Store 注册费** | 修正：新入驻流程（从 `storedeveloper.microsoft.com` 进入）**个人与公司账号均免注册费**；旧的 $19 一次性费用流程仍保留 |
+| 7 | **EV 证书价值** | 确认：2024 年起 EV 与 OV 走**同一套声誉积累流程**，"买 EV 免警告"已失效 |
+| 8 | **Seatbelt 无法嵌套** | 补充：已在 Seatbelt 下的进程不能再套第二层 policy（硬失败）。→ 主进程必须在宿主环境，沙箱只施加给 sidecar |
+| 9 | **SBPL 不撤销已打开 fd** | 补充：exec 前必须关闭所有继承 fd（>=3），否则策略可被绕过。这是 Chromium sandbox 的经典做法，必须照做 |
+| 10 | **Seatbelt 静默失败** | 补充：拒绝操作往往不返回 errno。→ 应用层必须自己校验并给出友好提示 |
+| 11 | **权限弹窗的可靠性** | 补充（Anthropic 官方 2026 数据）：**用户审批率 93%**，弹窗疲劳使审批形同虚设。→ 安全边界必须是 OS 级，弹窗只做知情同意 |
+| 12 | **Claude Code 沙箱效果** | 补充：上线沙箱后**弹窗减少 84%**（每天 50 → <10）。这是本项目权限 UX 的目标量化指标 |
+| 13 | **沙箱不可用时的降级** | 补充（Claude Code 模式）：`failIfUnavailable: true` + `allowUnsandboxedCommands: false` —— **沙箱起不来就拒绝执行，绝不静默降级**。本项目必须借鉴 |
+| 14 | **Windows 无原生 agent 沙箱** | 补充：Claude Code 官方文档明确 Windows 原生不支持沙箱（需 WSL2/容器）。→ Windows 沙箱强度必然弱于 macOS，这是平台事实 |
+| 15 | **Tauri updater 运行时配置** | 补充：`updater_builder().pubkey()` / `.endpoints()` 支持运行时设置，官方明确目的是**密钥轮换**。不用自研多 pubkey 机制，但切换逻辑要自研 |
+| 16 | **updater 运行时行为** | 补充：Windows 安装更新时**应用会被自动退出**（需用 `on_before_exit` 钩子保存状态）；更新后**不必立刻重启**，建议"下次启动生效" |
+| 17 | **updater `installMode`** | 补充：默认 `passive`（小进度条、无交互）—— 对小白场景正好；`quiet` 模式无法自行请求管理员权限，仅适用于用户级安装 |
+| 18 | **Tauri sidecar 命名差异** | 补充：Rust `sidecar("name")` 只传文件名；JS `Command.sidecar('binaries/name')` 必须与 `externalBin` 字符串一致 |
+| 19 | **Fixed Runtime 体积** | 修正：Microsoft 官方口径是 **"over 250 MB"**，比 Tauri 表中的 ~180 MB 更保守，以微软口径为准 |
+| 20 | **Tauri 版本号** | 修正：核心 crate `tauri` 是 **2.12.3**（不是 2.10.1）；CLI / `@tauri-apps/api` 走独立 2.10.x 版本线。**子 crate 版本号各自独立，不要混用** |
+| 21 | **Electron 版本** | 修正：**45.2.1**（stable）；**41/42 已于 2026-10-20 EOL** |
+| 22 | **Homebrew Cask 新规** | 补充：自 2026-09 起，Homebrew 官方 cask 仓库拒绝未公证应用 → 若考虑该渠道，公证无法绕过 |
+
+**下一步建议**：立刻做 M0 的验证，优先级从高到低：
+
+1. **macOS 带 sidecar 的签名 + 公证 + stapling**（最容易翻车，Tauri 不自动处理）
+2. **Windows 沙箱可行性实测**（Job Object + Restricted Token 到底能做到什么程度）
+3. **llama-server 安全参数验证**（api-key + `--cors-origins` + 确认 `--tools` 关闭）
+4. Windows SmartScreen 实测 + MSIX 打包链路
+
+这三项的结果会决定后续所有工程投入的方向。
 
 ---
 
-### 10.1 与《Agent 架构与产品场景设计调研》的分工
+### 10.1 与另外两份配套报告的分工
 
-本仓库有两份配套报告，建议一起读：
+本仓库有三份配套报告，建议一起读：
 
 | 报告 | 负责的问题 | 核心产出 |
 |---|---|---|
 | **`offline-local-ai-desktop-architecture-report.md`**（本文） | 工程与分发：外壳选型、sidecar 托管、模型文件存放、代码签名与公证、自动更新、沙箱隔离、替代形态评估、落地里程碑 | Tauri v2 + 内嵌 llama-server + 独立 script-worker 的定稿技术栈、签名链路、风险登记册 |
 | **`local-ai-assistant-architecture-research.md`** | Agent 与产品：架构模式选型、小模型失败证据、可复用模块抽象、场景包机制、12 个场景设计、小白 UX、失败模式与信任建设、架构蓝图 | 自研轻量编排层 + 声明式场景包 DSL + Manifest JSON Schema + 端到端调用时序 |
+| **`local-model-runtime-and-model-selection-report.md`** | 运行时与模型：六家推理运行时对比、再分发许可证风险链、2026 模型矩阵与精确体积、量化/速度实测规律、小模型 tool calling 可靠性工程方案、embedding 选型、三档推荐组合与降级策略 | llama.cpp (MIT) 为主运行时 + 8GB/16GB/24GB+ 三档模型绑定 + 「grammar → schema → 业务 → read-after-write」四层校验 |
 
-**两报告的一致性基线**（如有冲突，以本表的共识为准，并视为待修复项）：
+**三报告的一致性基线**（如有冲突，以本表的共识为准，并视为待修复项）：
 
 | 议题 | 共识结论 |
 |---|---|
@@ -2014,5 +2172,9 @@ myapp/
 | 工具可见性 | **默认 `modelCallable: false`**，工具由固定步骤调用；节点级最小可见性 |
 | 分支兜底 | `minConfidence` 阈值以下 → 列出候选项让用户选择，**不允许模型猜** |
 | 外壳 | Tauri v2；推理端点为应用托管的 localhost OpenAI-compatible sidecar |
+| 推理运行时 | **llama.cpp (llama-server)**，MIT；Ollama (MIT) 仅作可选后端；**排除 LM Studio**（专有 EULA 禁止再分发）、Jan（Intel Mac 已停）、GPT4All（API 面不足） |
+| 运行时启动参数 | `--jinja`（tool calling 必需）+ `--chat-template-kwargs '{"enable_thinking":false}'`；`--ctx-size` 按内存档位 8K/32K/128K |
+| 模型绑定 | 按内存三档固定绑定，**不让用户选模型**：8GB→Qwen3.5-4B Q4_K_M；16GB→Qwen3.5-9B Q4_K_M；24GB+→Qwen3.8-27B UD-Q4_K_M 或 Gemma 4 12B Q4_K_M |
 | 场景扩展 | 声明式 manifest + 受控 hook；渐进式披露加载 |
 | 场景定位 | 隐私优先 + 可枚举 + 短上下文（抽取/改写/分类/摘要/格式化） |
+| 降级底线 | 即使模型完全不可用，纯确定性功能仍可用（"无模型模式"作为显式产品状态） |
