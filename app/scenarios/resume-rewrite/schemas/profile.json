@@ -1,0 +1,68 @@
+{
+  "type": "object",
+  "properties": {
+    "姓名": { "type": "string" },
+    "联系方式": {
+      "type": "object",
+      "properties": {
+        "邮箱": { "type": "string" },
+        "电话": { "type": "string" },
+        "所在城市": { "type": "string" }
+      },
+      "required": ["邮箱", "电话", "所在城市"],
+      "additionalProperties": false
+    },
+    "教育背景": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "学校": { "type": "string" },
+          "专业": { "type": "string" },
+          "学历": { "type": "string" },
+          "毕业时间": { "type": "string" }
+        },
+        "required": ["学校", "专业", "学历", "毕业时间"],
+        "additionalProperties": false
+      }
+    },
+    "工作经历": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "公司": { "type": "string" },
+          "职位": { "type": "string" },
+          "时间": { "type": "string" },
+          "职责描述": { "type": "array", "items": { "type": "string" } }
+        },
+        "required": ["公司", "职位", "时间", "职责描述"],
+        "additionalProperties": false
+      }
+    },
+    "技能": {
+      "type": "object",
+      "properties": {
+        "专业技能": { "type": "array", "items": { "type": "string" } },
+        "其他技能": { "type": "array", "items": { "type": "string" } }
+      },
+      "required": ["专业技能", "其他技能"],
+      "additionalProperties": false
+    },
+    "项目经历": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "项目名称": { "type": "string" },
+          "角色": { "type": "string" },
+          "描述": { "type": "string" }
+        },
+        "required": ["项目名称", "角色", "描述"],
+        "additionalProperties": false
+      }
+    }
+  },
+  "required": ["姓名", "联系方式", "教育背景", "工作经历", "技能", "项目经历"],
+  "additionalProperties": false
+}

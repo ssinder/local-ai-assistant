@@ -1,0 +1,47 @@
+{
+  "type": "object",
+  "properties": {
+    "岗位匹配度": { "type": "string", "enum": ["高", "中", "低"] },
+    "改写后简历": {
+      "type": "object",
+      "properties": {
+        "个人简介": { "type": "string" },
+        "工作经历": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "公司": { "type": "string" },
+              "职位": { "type": "string" },
+              "时间": { "type": "string" },
+              "职责描述": { "type": "array", "items": { "type": "string" } }
+            },
+            "required": ["公司", "职位", "时间", "职责描述"],
+            "additionalProperties": false
+          }
+        },
+        "技能": { "type": "array", "items": { "type": "string" } }
+      },
+      "required": ["个人简介", "工作经历", "技能"],
+      "additionalProperties": false
+    },
+    "改写说明": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "改动点": { "type": "string" },
+          "原因": { "type": "string" }
+        },
+        "required": ["改动点", "原因"],
+        "additionalProperties": false
+      }
+    },
+    "建议补充": {
+      "type": "array",
+      "items": { "type": "string" }
+    }
+  },
+  "required": ["岗位匹配度", "改写后简历", "改写说明", "建议补充"],
+  "additionalProperties": false
+}

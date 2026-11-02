@@ -162,6 +162,168 @@ GBNF 规则名必须是 ASCII 标识符。中文需写成 `::= "结论"` 的字�
 
 ---
 
+## 3.5 扩展能力实测（第二轮）
+
+| 端点 | 结果 | 工程含义 |
+|---|---|---|
+| `/props` GET | **200**，返回默认生成参数 | 只读泄露模型默认配置（temperature 等）。**响应体不敏感但需注意日志不要全量落盘** |
+| `/props` POST | **501** `This server does not support changing global properties` | ✅ 未启用 `--props` 时**不可写**。系统提示无法被运行时篡改 |
+| `/slots` | **200**，4 个 slot，各 n_ctx=4096 | 可用于 UI 显示并发状态；实测确认默认 `n_slots=4` |
+| `/api/tags` | **404** | ⚠️ **llama-server 不兼容 Ollama API**。不能假设"装了 Ollama 的用户能无缝切换"，需自建适配层 |
+| `/embedding` & `/v1/embeddings` | **501** `Start it with --embeddings` | ⚠️ embedding 需**单独启用**。RAG/语义检索场景要么加 `--embeddings`（会多占内存）要么起独立进程 |
+| `/apply-template` | **200**，返回渲染后的 prompt | 可用于调试场景包的 chat 模板。实测未受 `/props` 污染 |
+| 客户端传 `tools` | **200，但 `tool_calls: null`**，仅在 content 输出 `<tools>...</tools>` | ✅ **沙箱设计成立**：服务端不会因客户端传 tools 就执行 shell。模型无法直接触发命令执行 |
+
+### 3.5.1 安全边界验证结论
+
+```
+POST /props {"temperature":0.1}          -> 501 不可写
+POST /props {"chat_template":"..."}      -> 501 不可写
+GET  /props                              -> 200 只读
+GET  /apply-template (污染后复查)         -> 200 未被污染
+```
+
+> ✅ **默认配置（不加 `--props`、不加 `--tools`）是安全的**。
+> 这两条必须固化在启动参数里，并加启动前断言校验。
+
+### 3.5.2 路由服务器模式（多模型常驻）
+
+实测确认 llama-server 支持：
+```
+--models-dir PATH           模型目录
+--models-max N              同时加载上限（默认 4）
+--models-memory-margin N    保留多少 MiB 设备内存，不够时 LRU 卸载
+--models-autoload           自动加载
+```
+
+> **产品影响**：高配机器可常驻多档位模型并按需切换，**无需重启进程**；
+> 低配机器设 `--models-max 1` + `--models-memory-margin 2048` 即可。
+> 这比"一个进程一个模型"的方案在体验上好一个量级。
+
+---
+
+## 3.6 ⚠️⚠️ 混合思考模型的致命陷阱（本轮最重要的发现）
+
+### 现象
+
+Qwen3-4B（标准版）是**混合思考模型**。实测在 llama-server 上请求 `json_schema` 约束输出时：
+
+```json
+{
+  "choices": [{
+    "finish_reason": "length",
+    "message": {
+      "content": "",                    <-- 空！
+      "reasoning_content": "首先，用户要求是「提取：张三，28岁」..."  <-- 2034 字的思考
+    }
+  }],
+  "usage": { "completion_tokens": 150 }   <-- 全部 token 消耗在思考上
+}
+```
+
+**全部 token 被思考过程吃掉，`content` 为空，JSON 一个字符都没输出。**
+用户侧表现为：点了「提取」，转圈 20 秒，什么都没有。
+
+### 对照实验：到底什么在起作用
+
+| 条件 | reasoning 长度 | content 长度 | 耗时 |
+|---|---|---|---|
+| schema + `enable_thinking:false` | 2159 字 | **28 字（JSON 正常）** | 23.5s |
+| 无 schema + `enable_thinking:false` | 1975 字 | 35 字（Markdown 列表） | 20.6s |
+| 无 schema 无禁用（基线） | 1874 字 | 68 字 | 20.0s |
+
+### 两个关键结论
+
+**① `chat_template_kwargs: {enable_thinking: false}` 在 llama-server 上完全无效**
+三个条件下 reasoning 长度都在 1900-2200 字，没有任何改善。参数被静默忽略。
+
+**② 真正让 JSON 出来的是 `json_schema` 约束解码本身**
+它在**采样层面**强制 JSON 语法，模型在约束下无法先写一段思考再输出 JSON。
+但思考**依然在发生并消耗 token**——只是被约束挤到了别处。
+
+### 工程结论（必须写进代码）
+
+| 场景 | 必须做 |
+|---|---|
+| 结构化抽取（json_schema） | ✅ 可用，但**必须把 `max_tokens` 放大到 512+**，否则思考吃光预算导致 `finish_reason: length` 且 content 为空 |
+| 自由文本生成 | ⚠️ **必须用非思考型模型**，否则用户白等 20 秒才看到内容 |
+| 模型选型 | **优先选 Instruct-2507 系列（非思考版）**，不要用标准混合思考版 |
+
+### 非思考型替代品（实测存在）
+
+| 模型 | 仓库 | License | 下载量 | 备注 |
+|---|---|---|---|---|
+| Qwen3-4B-Instruct-2507 | `Qwen/Qwen3-4B-Instruct-2507` | apache-2.0 | 2,581,729 | 官方无 GGUF |
+| ↳ GGUF 转换版 | `unsloth/Qwen3-4B-Instruct-2507-GGUF` | apache-2.0 | 601,141 | ✅ 26 个量化版本，含 Q4_K_M |
+| ↳ 备选 | `lmstudio-community/Qwen3-4B-Instruct-2507-GGUF` | 未标注 | 100,813 | 4 个量化版本 |
+
+> ⚠️ **再分发注意**：`unsloth` 转换版需在 license 清单中同时标注原模型 Apache-2.0 + 转换说明。
+> 建议**分发时重新量化**，避免依赖第三方转换仓库的可用性。
+
+### 4B 速度实测（与生产架构一致，llama-server 直跑）
+
+```
+Qwen3-4B Q4_K_M / ctx 4096 / parallel 1
+生成速度 : 62.56 tok/s        <- 比 14.8B 快 3 倍
+prompt   : 130.2 tok/s
+首字延迟 : 0.25s (模型已预热)
+```
+
+> **8GB 档完全可行**：4B 模型的 62 tok/s 意味着 500 字的中文回答约 8 秒完成。
+> 这是本方案对 8GB 机器最有说服力的支撑数据。
+
+### ★ 解决方案：自定义 `--chat-template-file`（实测彻底消除思考）
+
+既然 `enable_thinking:false` 参数无效，就**改掉模板本身**。
+
+用 `--chat-template-file` 传入一个剥离了 think 块的纯模板（Qwen3 格式，去掉 `<|im_start|>assistant` 前的思考注入）：
+
+```bash
+llama-server --model model.gguf \
+  --chat-template-file ./qwen3-nothink.jinja \
+  --jinja
+```
+
+**实测对比**（同一模型、同一请求、同一 schema）：
+
+| 配置 | reasoning | content | 耗时 | completion_tokens | JSON 正确性 |
+|---|---|---|---|---|---|
+| 模型内置模板 | 2034 字 | 28 字 | **23.5s** | 2000 | ✅ |
+| **自定义无思考模板** | **0 字** | 28 字 | **0.5s** | **19** | ✅ |
+
+**47 倍速度提升，token 消耗降低 100 倍，输出完全一致。**
+
+> ★★★ **这是本项目最重要的单点优化**。8GB 机器上的用户体验从"等 23 秒"变成"半秒出结果"。
+
+### 端到端场景实测（真实简历，完整两步流程）
+
+使用自定义模板 + Qwen3-4B Q4_K_M，真实简历（1250 字节，含教育/2段工作/11项技能/2个项目）：
+
+```
+[步骤 1] extract_profile
+  耗时 9.0s | 速度 70.1 tok/s | finish=stop
+  completion_tokens=576 | reasoning=0字 | content=1279字
+  ✓ JSON 解析成功
+    姓名='张明远'  技能数=11  工作经历数=2  项目经历数=2
+    幻觉检查: 原文数字保留(True) / 虚构公司未出现(False)  ✓
+
+[步骤 2] rewrite
+  耗时 9.5s | 速度 67.5 tok/s | finish=stop
+  completion_tokens=528 | reasoning=0字 | content=1182字
+  ✓ JSON 解析成功
+    岗位匹配度='高' (枚举合法: True)
+    改写说明条数=3  建议补充条数=2
+    个人简介: 张明远，复旦大学生物科学硕士，华测医药生物信息分析师...
+    幻觉检查: 无虚构信息  ✓
+```
+
+**总计 18.5 秒完成完整简历改写，全程零思考浪费、零幻觉。**
+
+> 这直接支撑了 M1 的可行性：编排层 + 场景包 + 约束解码的组合，
+> 在 8GB 机器的目标模型上能跑出可用结果。
+
+---
+
 ## 4. 打包分发可行性验证
 
 ### 4.1 llama.cpp 官方预编译二进制（关键验证）

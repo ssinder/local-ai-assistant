@@ -1,0 +1,82 @@
+id: resume-rewrite
+name: 简历改写
+version: 1.0.0
+description: 读取简历文件，抽取关键信息，按目标岗位改写，全程本地处理
+icon: resume
+privacy: local-only
+
+triggers:
+  - 简历
+  - 改简历
+  - 优化简历
+  - 简历改写
+  - resume
+
+minMemoryGB: 8
+
+steps:
+  # ── 1. 读取文件（脚本，确定性）─────────────────────────────
+  - id: read_resume
+    type: script
+    tool: read_file
+    args:
+      path: "{{input.file}}"
+    permission: read
+    output: raw_text
+
+  # ── 2. 抽取结构化信息（模型 + 约束解码）────────────────────
+  - id: extract_profile
+    type: llm
+    system: |
+      你是简历信息抽取器。从简历原文中抽取结构化信息。
+      只抽取原文中明确存在的信息，不要推测、不要补全。
+      找不到的字段填空字符串或空数组。
+    user: |
+      目标岗位：{{input.target_role}}
+
+      简历原文：
+      ---
+      {{steps.read_resume.value}}
+      ---
+    prompt_ref: prompts/extract.tmpl
+    schema_ref: schemas/profile.json
+    schema_name: profile
+    temperature: 0.1
+    max_tokens: 1024
+    output: profile
+
+  # ── 3. 按岗位改写（模型 + 约束解码）────────────────────────
+  - id: rewrite
+    type: llm
+    system: |
+      你是简历改写专家。根据目标岗位重写简历。
+      规则：
+      1. 只使用抽取到的原始信息，禁止编造经历、技能、项目
+      2. 调整表述方式与关键词顺序，突出与岗位相关的内容
+      3. 保留事实，不夸大、不虚构数字
+    user: |
+      目标岗位：{{input.target_role}}
+
+      原始结构化信息：
+      {{steps.extract_profile.value}}
+
+      简历原文（供你参考措辞）：
+      ---
+      {{steps.read_resume.value}}
+      ---
+    prompt_ref: prompts/rewrite.tmpl
+    schema_ref: schemas/rewritten.json
+    schema_name: rewritten_resume
+    temperature: 0.3
+    max_tokens: 2048
+    output: rewritten
+
+  # ── 4. 导出（脚本 + 权限确认）──────────────────────────────
+  - id: export
+    type: script
+    tool: write_file
+    args:
+      path: "{{output.path}}"
+      content: "{{steps.rewrite.value}}"
+    permission: write
+    requiresPermission: true
