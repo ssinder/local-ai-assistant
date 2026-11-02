@@ -1,7 +1,10 @@
 # 本机实测基准报告
 
-> 采集时间：2026-11-02 ｜ 机器：Apple M4 Pro / 24GB 统一内存 / macOS 15.7.5 (arm64)
+> 采集时间：2026-11-02（两轮）｜ 机器：Apple M4 Pro / 24GB 统一内存 / macOS 15.7.5 (arm64)
 > 所有数字均为**本机实测**，非社区推断。标注 ⚠️ 的为需要注意的坑。
+>
+> **第二轮补充**（对应「大多数人的设备都能流畅使用」新约束）：
+> Qwen3.5 架构兼容性、内存带宽基线、小模型结构化输出可靠性。
 
 ---
 
@@ -17,6 +20,24 @@
 | **严格 JSON schema 约束解码** | `response_format.json_schema` + `strict:true` | ✅ 类型与枚举全对 |
 | GBNF grammar 约束 | `/completion` + `grammar` | ⚠️ 语法严格，需自研校验 |
 | 跨平台预编译二进制 | 官方 release 资产列表 | ✅ 4 个目标平台全覆盖 |
+| **Qwen3.5 架构支持** | 解析 GGUF 元数据 + 检查 libllama 符号 | ✅ `general.architecture = qwen35`，b12038 原生支持 |
+| **小模型结构化输出** | 0.8B / 2B 实测 json_schema strict | ✅ 语法 100% 合规；语义需业务规则兜底 |
+
+---
+
+## 0.5 第二轮新增实测数据速查
+
+> 详细数据见本文末尾「§7 Qwen3.5 小模型专项实测」。
+
+| 结论 | 数据 |
+|---|---|
+| 内存带宽是唯一瓶颈 | 4B: 75.6 tok/s（2.32GiB）vs 14B: 25.3 tok/s（8.37GiB）→ 与体积比吻合 |
+| Qwen3.5 架构兼容 | `grep -a qwen35 libllama` 命中 `qwen35` / `qwen35moe` |
+| ★ `--reasoning auto` 会覆盖模板默认 | 不加 `--reasoning off`：reasoning 3907 字 / content 空 / 5.82s |
+| 小模型 `required` 全必填 = 逼它编造 | 0.8B：全 required → 10/10 造项目；收敛后 → 0/10 |
+| 扁平 schema 省 token | 嵌套 277-310 tok → 扁平 208-217 tok（省 ~25%） |
+| 小模型温度敏感 | 0.8B：temp 0.1 → 0 幻觉；temp 0.9 → 3/6 幻觉 |
+| token 预算下限 | 0.8B：max_tokens 256 → 截断；384+ → 全部成功 |
 
 ---
 
@@ -442,6 +463,24 @@ GGUF 官方仓库核验：`Qwen/Qwen3-4B-GGUF`、`Qwen/Qwen3-8B-GGUF` 均存在�
 > ⚠️ `Qwen/Qwen3.5-4B-GGUF` 与 `bartowski/Qwen3-8B-GGUF` 本次 API 查询返回 401
 > （可能需要登录或仓库名不同），**分发前需重新核验具体 GGUF 下载地址**。
 
+### 5.1 ★ Qwen3.5 GGUF 仓库核验（第二轮实测，HTTP 实抓）
+
+用 HuggingFace API 逐个查询 `siblings[].size` 与 LFS oid，全部命中：
+
+| 仓库 | 文件 | 体积（精确字节） | SHA-256（LFS oid） |
+|---|---|---:|---|
+| `unsloth/Qwen3.5-0.8B-GGUF` | `Qwen3.5-0.8B-Q4_K_M.gguf` | 532,517,120 (0.53 GB) | `bd258782e35f7f458f8aced1adc053e6e92e89bc735ba3be89d38a06121dc517` |
+| `unsloth/Qwen3.5-2B-GGUF` | `Qwen3.5-2B-Q4_K_M.gguf` | 1,280,835,840 (1.28 GB) | `aaf42c8b7c3cab2bf3d69c355048d4a0ee9973d48f16c731c0520ee914699223` |
+| `unsloth/Qwen3.5-4B-GGUF` | `Qwen3.5-4B-Q4_K_M.gguf` | 2.74 GB | — |
+
+**分发建议**：
+1. 用 `unsloth/*-GGUF` 系列（体积精确已知、SHA-256 可校验），不用官方 `Qwen/*-GGUF`
+2. 下载后**必须校验 SHA-256** —— 见 §7.7，「大小对但内容损坏」的模型会输出乱码且不报错
+3. 内置 SHA-256 到应用代码里，下载完成后自动校验，失败则自动重试
+
+**国内分发渠道**：HuggingFace 直连不稳定（本次实测 0.53GB 耗时 8 分钟，约 1.1 MB/s）。
+建议自建 CDN + ModelScope 镜像双通道。
+
 ---
 
 ## 6. 结论：可直接进入开发的技术基线
@@ -460,4 +499,399 @@ GGUF 官方仓库核验：`Qwen/Qwen3-4B-GGUF`、`Qwen/Qwen3-8B-GGUF` 均存在�
 1. **真实 8GB Windows 机器的 tok/s** —— 只能用公式推断，必须实机验证
 2. **Windows 沙箱** —— 无原生运行时沙箱，需 Job Object 方案实测
 3. **macOS 公证全链路** —— 需 Developer ID 账号
-4. **4B 模型的 tool-calling 实测** —— qwen3:4b 下载未完成（代理阻断了 registry.ollama.ai）
+4. **Windows Vulkan 核显路径的实际速度** —— 本机只有 Metal，Vulkan 需在真实 Windows 机器验证
+
+---
+
+## 7. Qwen3.5 小模型专项实测（第二轮）
+
+> 背景：追加约束「需要让大多数人的设备都能流畅使用」后，
+> 默认模型从 Qwen3-4B（2.32GB）改为 Qwen3.5-2B（1.28GB），
+> 最低档用 Qwen3.5-0.8B（0.53GB）。本节记录该迁移的实测数据。
+
+### 7.1 架构兼容性（调研论断已验证）
+
+调研报告称「Qwen3.5 架构需 llama.cpp build ≥ b6b003d」，本轮实测确认：
+
+```bash
+$ grep -a -o -E ".{40}qwen35.{40}" libllama.0.8.0.dylib
+...src/models/qwen35.cpp...
+...qwen3moe^@qwen3next^@qwen3vl^@qwen3vlmoe^@qwen35^@qwen35moe^@clef...
+```
+
+GGUF 元数据解析确认：
+
+```
+general.architecture = qwen35
+general.name        = Qwen3.5-0.8B
+general.basename    = Qwen3.5-0.8B
+```
+
+**结论**：llama.cpp **b12038 原生支持 `qwen35` 与 `qwen35moe` 架构**，
+调研报告的兼容性论断成立，不需要自编译。
+
+### 7.2 内存带宽基线（用于外推 Windows PC）
+
+llama-bench 实测（M4 Pro）：
+
+| 模型 | 体积 | pp512 | tg128 |
+|---|---:|---:|---:|
+| qwen3 4B Q4_K_M | 2.32 GiB | 673.29 tok/s | **75.61 tok/s** |
+| qwen2 14B Q4_K_M | 8.37 GiB | 189.86 tok/s | **25.26 tok/s** |
+
+4B / 14B 的生成速度比 = 2.99×，模型体积比 = 3.61×，**基本吻合**
+→ 确认「生成速度 ≈ 模型体积 ÷ 内存带宽」这条规律，是外推到 Windows PC 的依据。
+
+由此反推本机有效带宽：
+
+```
+4B:  2.32 GiB × 75.61 tok/s ≈ 188 GB/s
+14B: 8.37 GiB × 25.26 tok/s ≈ 227 GB/s
+```
+
+### 7.3 ★ `--reasoning auto` 会覆盖模型模板的默认关闭行为
+
+**这是本轮最重要的发现，直接影响所有 Qwen3.5 部署。**
+
+Qwen3.5 官方 `chat_template.jinja`（`Qwen/Qwen3.5-2B`）第 149-153 行：
+
+```jinja
+{%- if add_generation_prompt %}
+    {{- 'assistant\n' }}
+    {%- if enable_thinking is defined and enable_thinking is true %}
+        {{- '<think>\n' }}
+    {%- else %}
+        {{- '<think>\n\n</think>\n\n' }}
+    {%- endif %}
+{%- endif %}
+```
+
+即：**`enable_thinking` 未定义 → 走 else 分支 → 思考被关闭**。看起来万无一失。
+
+**但 llama-server 的 `--reasoning` 默认值是 `auto`**，语义为「detect from template」，
+它会主动把 `enable_thinking=true` 注入模板，**覆盖模型模板的默认行为**。
+
+实测对照（Qwen3.5-0.8B，同一 schema 与 prompt）：
+
+| 配置 | reasoning | content | 耗时 | JSON |
+|---|---:|---|---:|---|
+| 默认（auto） | **3907 字** | **空字符串** | 5.82s | ✗ 解析失败 |
+| `--reasoning off` | **0 字** | 正常 | 2.27s | ✓ 合法 |
+
+**工程结论**：`--reasoning off` 必须**无条件**传给 llama-server。
+已固化到 `sidecar.rs` 的启动参数列表。
+
+### 7.4 小模型结构化输出的三个陷阱
+
+> ⚠️ 本节陷阱一的结论已被第二轮实测推翻，见下方「陷阱一（第二轮修正）」。
+> 保留旧数据是为了记录「错误结论是怎么来的」，避免再次踩同一个坑。
+
+#### 陷阱一（旧结论，已推翻）：`required` 全字段必填 = 逼小模型编造
+
+旧结论基于 0.8B、**无 description** 的 schema：
+
+| schema 的 required | 结果 |
+|---|---|
+| 含「项目名称」等全部字段 | **10/10 凭空造项目** |
+| 仅核心字段 | **0/10** |
+| 无 required | **0/10** |
+
+由此得出「`required` 是强制填满，不是校验」。
+
+**但这个结论是错的** —— 错在把「required 全填」和「description 缺失」两个变量混在了一起。
+第二轮加了逐字段 description 后，**全 required + 扁平 + description** 的组合实测：
+0.8B 6/6 JSON 合规、0 幻觉、0 必填字段缺失、0 条数不一致。
+
+#### 陷阱一（第二轮修正）：`required` 的真实语义是「字段必须出现」
+
+| 现象 | 结论 |
+|---|---|
+| required 字段 | **必然出现且有值**（4/4） |
+| 非 required 字段 | 模型随机挑几个填，其余**直接消失**（学历/专业/工作时间 0/4） |
+
+**`required` 不是「校验」，也不是「强制填满」—— 它是「强制出现」。**
+真正控制「能不能是空值」的是 prompt 里的业务规则和 `BusinessRule`。
+
+推论：**收敛 `required` 会丢字段，不是防幻觉。**
+旧方案把 required 收到只留「姓名」，结果「城市/学校/公司/职位/专业」全部 None。
+正确做法是**全部字段都 required + 靠 description 告诉模型何时填空值**。
+
+#### 陷阱二：嵌套 schema 诱发结构错位幻觉
+
+实测（0.8B，N=8）：嵌套 schema 下出现「教育背景输出 2 段」「学校字段写成别的」「工作经历消失」。
+
+| 结构 | 平均 token | JSON 合法率 | 幻觉类型 |
+|---|---:|---:|---|
+| 嵌套（对象→数组→对象→数组） | 277-310 | 8/8 | 教育多段 / 学校错 / 工作消失 |
+| **扁平（平行数组）** | **208-217** | 8/8 | 结构错位消失 |
+
+**结论**：扁平化省 ~25% token，且消除结构错位类幻觉。
+顺带绕开了 `JSONSchema` 子集不支持 `items.required` 的限制。
+
+> ★ 更正：结构错位的**根因不是嵌套本身**，而是模型看不见字段语义（见 §7.9）。
+> 嵌套结构会放大错位（嵌套给了更多「放错东西」的位置），但即使扁平，
+> 没有 description 时模型照样会把「专业、学历」塞进「学校」数组。
+> 真正的修复是 §7.9 的 description 注入。
+#### 陷阱三：温度与 token 预算都要按模型大小分档
+
+温度扫描（0.8B，max_tokens 512，N=6）：
+
+| temperature | JSON 合法 | 幻觉数 |
+|---:|---:|---:|
+| **0.1** | 6/6 | **0** |
+| 0.3 | 5/6 | 0 |
+| 0.5 | 6/6 | 2 |
+| 0.7 | 6/6 | 1 |
+| 0.9 | 5/6 | 3 |
+
+token 预算扫描（0.8B）：
+
+| max_tokens | 结果 |
+|---:|---|
+| 256 | ✗ `finish_reason=length`，JSON 截断 |
+| **384 / 512 / 768 / 1024** | ✓ 全部成功（实际输出 ~281 tok） |
+
+**结论**：0.8B 的瓶颈是 **token 预算**而非温度；温度是幻觉的主因。
+已按档位固化到 `llm.ts`：
+
+| 档位 | 模型 | temperature | max_tokens |
+|---|---|---:|---:|
+| `tiny` | 0.8B | 0.1 | 768 |
+| `small` | 2B | 0.2 | 1024 |
+| `medium` | 4B | 0.3 | 2048 |
+| `large` | 9B | 0.3 | 2048 |
+
+### 7.5 KV cache 与 model buffer（参数设置依据）
+
+| 项 | 0.8B | 2B |
+|---|---:|---:|
+| KV cache @ ctx 4096 | 48.00 MiB | 48.00 MiB |
+| KV cache @ ctx 8192 | 96.00 MiB | 96.00 MiB |
+| compute buffer | 39.02 MiB | 60.02 MiB |
+
+⚠️ **model buffer 在默认 ctx 262144 下 = 3072 MiB** → **必须显式传 `--ctx-size`**（已在 `sidecar.rs` 固定）。
+
+KV cache 比预想的小得多（Qwen3.5 的混合注意力架构优势），
+→ `parallel` 可以比原方案更保守：单用户串行场景下 `parallel=1` 即可，
+不会有吞吐损失，只有延迟抖动。
+
+### 7.6 推理端点实测数据（子代理采集）
+
+| 指标 | 0.8B | 2B |
+|---|---:|---:|
+| llama-bench pp128 | — | 1467.68 tok/s |
+| llama-bench tg32 | — | 118.44 tok/s |
+
+> 注：这是 M4 Pro 上的**上限**。真实 8GB Windows 机器只有其 1/4~1/7 带宽。
+
+### 7.7 GGUF 下载完整性（踩坑记录）
+
+并行 range 分段下载时，若服务端/代理**忽略 Range 头返回 200**，
+各分段会写到错误偏移，**文件大小正确但内容损坏**。
+
+症状：
+
+```
+gguf_init_from_reader: key 35 is empty
+gguf_init_from_reader: failed to read key-value pairs
+llama_model_load: error loading model: model is corrupted or incomplete
+```
+
+修复（已固化到 `scripts/fetch_model.py`）：
+
+```python
+if r.status != 206:
+    raise RuntimeError(f"expected 206, got {r.status}")
+cr = r.headers.get("Content-Range", "")
+if not cr.startswith(f"bytes {start}-{end}/"):
+    raise RuntimeError(f"bad Content-Range: {cr!r}")
+```
+
+并增加两道校验：
+1. **SHA-256** 对比 HF LFS oid（`bd258782...` for 0.8B / `aaf42c8b...` for 2B）
+2. **尾部非零检查** —— 预分配但未写入的文件尾部全是 0
+
+**排查顺序**：模型加载失败时**先怀疑下载，再怀疑架构支持**。
+
+### 7.8 编排层单元测试（新增）
+
+`scripts/test_orchestrator.ts` 覆盖本轮改动：
+
+```
+【B2】XML 式 tool_call 解析（第 4 通道）    9 项 ✓
+【S1/S2】schema 校验与新增约束             6 项 ✓
+【B4】业务校验（含跨步骤一致性）           3 项 ✓
+【B4】guardStructured 合并入口             4 项 ✓
+【B6】schema → prompt 渲染器（第三轮新增） 20 项 ✓
+结果: 42 通过 / 0 失败
+```
+
+第三轮新增的 20 项覆盖 `schema-prompt.ts`：
+字段名渲染、description 原文透传、数组类型标注、`maxItems`/`enum` 渲染、
+非 required 字段标「（可选）」、`hasSemanticNotes` 判定、
+`buildStructuredPrompt` 结构完整性、`appendFieldNotes` 幂等性
+（原 prompt 已带 JSON 指令时不重复追加 —— 实测小模型对重复指令敏感）。
+
+---
+
+## 8. ★★★ 第三轮：JSON Schema 的 description 在 llama.cpp 中是空操作
+
+> 本轮最重要的发现。前两轮的所有 schema 设计都建立在一个错误前提上：
+> 「写在 schema 里的 `description` 模型能看到」。实际上**看不到**。
+
+### 8.1 现象
+
+结构化输出时，模型把「专业」「学历」塞进「学校」数组；「项目名称」漏抽；
+「职责描述」张冠李戴。**但 JSON 层面完全合法** —— GBNF 约束保证了结构，
+所以这些错误是纯粹的**语义错位**，校验器查不出来。
+
+### 8.2 三重证据
+
+**证据一：源码层**
+
+llama.cpp b12038 `common/json-schema-to-grammar.cpp` 中，`description` 出现 **0 次**。
+该文件只使用 `obj.properties` / `prop.required` / `obj.additional_properties`。
+
+**证据二：prompt token 数**
+
+用 `--verbose` 跑 llama-server，带 2000+ token 的 schema 发一次请求：
+
+```
+slot operator(): id 0 | task 0 | new prompt, n_ctx_slot = 4096, task.n_tokens = 13
+slot print_timing: id 0 | task 0 | prompt eval time = 425.55 ms / 13 tokens
+```
+
+**只有 13 个 token** —— schema 的描述文字一个字都没进模型上下文。
+`grep -c "绝对不要把专业、学历、年份混进来" llama_verbose.log` → **0**。
+
+**证据三：A/B 对照实验**
+
+在**同一份 schema** 上跑两个变体：A 带 description，B 去掉所有 description
+（字段名与类型完全不变）。结果**逐字段完全一致**：
+
+| 变体 | 简历A | 简历B | 简历C |
+|---|---|---|---|
+| A 带 description | 5/12 字段全对 | 9/12 | 9/12 |
+| B 无 description | 5/12 | 9/12 | 9/12 |
+
+如果 description 真的生效，这两组数据不可能一模一样。
+
+### 8.3 根因
+
+```
+response_format: {type: "json_schema"}
+      ↓
+json_schema_to_grammar()  →  GBNF 语法约束
+      ↓
+      ├── properties 的名字 → 作为 JSON key 约束输出结构    ✅ 模型看得见
+      └── description        → 丢弃，不进 GBNF、不进 prompt   ❌ 模型看不见
+```
+
+`enum` / `maxItems` / `minLength` / `maxLength` 是**会被 GBNF 强制执行**的，
+但它们只能约束「取值范围」，无法表达「这个字段该填什么」。
+
+### 8.4 ★ 修复：schema → prompt 渲染器
+
+新增 `app/src/orchestrator/schema-prompt.ts`，把 schema 的 `description`
+渲染成字段说明表并追加到 prompt 末尾。**schema 仍是唯一事实来源** ——
+写 schema 的开发者不需要在两个地方维护同一份语义。
+
+渲染示例：
+
+```
+字段说明（每个字段填什么）：
+- 姓名（字符串）：候选人的姓名，原文怎么写就怎么填。原文没写则填空字符串。
+- 学校（字符串数组，最多 5 项）：就读的学校名称数组，每个元素只填学校名本身，例如「浙江大学」。绝对不要把专业、学历、年份混进这个数组。原文没写则填空数组。
+- 学历（字符串数组，最多 3 项，每项只能取：本科 / 硕士 / 博士 / 大专 / 高中 / 中专 / 博士后）：学历层次数组…
+```
+
+### 8.5 修复效果（逐字段精确断言，N=6/简历）
+
+**2B 模型：**
+
+| 变体 | 简历A | 简历B | 简历C | 平均耗时 |
+|---|---|---|---|---|
+| A 仅 schema（description 失效） | 5/12 | 9/12 | 9/12 | 1.5-2.1s |
+| **E 注入 description** | **11/12** | **11/12** | **12/12** | 1.3-1.7s |
+
+**0.8B 模型：**
+
+| 变体 | 简历A | 简历B | 简历C |
+|---|---|---|---|
+| A 仅 schema | 8/12 | 8/12 | 11/12 |
+| E 注入 description | 8/12 | 9/12 | 10/12 |
+
+### 8.6 ★ 三条衍生结论
+
+**结论一：GBNF 语法约束本身无害。**
+
+变体 H（同样的 prompt，但**完全不用** `response_format`）与变体 E 结果几乎一致：
+
+| 简历 | E（有 GBNF 约束） | H（无约束） |
+|---|---|---|
+| A | 11/12 | 11/12 |
+| B | 11/12 | 11/12 |
+| C | 12/12 | 10/12 |
+
+→ schema 约束可以放心用，它保证结构不跑偏；语义靠 prompt + 守卫层。
+
+**结论二：规则越多，小模型越差。**
+
+变体 G（在 E 基础上再加 3 条针对性规则）反而退化：
+
+| 变体 | 规则条数 | 简历A | 简历B |
+|---|---|---|---|
+| E | 6 | 11/12 | 11/12 |
+| G | 9 | 10/12 | 10/12 |
+
+G 变体里「毕业时间」被清空、教育时间段混进「工作时间」。
+→ 小模型遵循指令的能力有限，**规则要少而明确，不要叠加重申**。
+
+**结论三：0.8B 的瓶颈不是模型大小，是任务类型。**
+
+0.8B 在**复制型字段**上完全正确：
+
+| 字段 | 类型 | 0.8B 正确率 |
+|---|---|---|
+| 姓名 | 复制 | 6/6 |
+| 专业技能 | 复制 | 6/6 |
+| 公司 | 复制 | 6/6 |
+
+在**判别型字段**上出错：
+
+| 字段 | 类型 | 0.8B 正确率 | 典型错误 |
+|---|---|---|---|
+| 所在城市 | 判别（边界） | 0/6 | 「上海市浦东新区」→「上海市」 |
+| 毕业时间 | 判别（归属） | 0/6 | 「2018」→「2014-2018」 |
+| 工作时间 | 判别（归属） | 0/6 | 教育时间段混入 |
+
+→ **0.8B 适合「明确边界内的复制」，不适合「需要判断归属」。**
+   需要判别的字段，应该用脚本从原文定位（如正则抽年份），而不是交给模型。
+
+### 8.7 遗留的模型能力边界（2B 也没解决的问题）
+
+**「项目名称」在简历A 上始终 0/6。**
+
+反直觉的是：简历C（项目独立成段，"项目名称：广告召回排序优化项目"）
+在改进措辞后能抽到 5/6，而简历A（项目内嵌在一句话里）始终抽不到。
+
+| 简历 | 项目写法 | 2B 结果 |
+|---|---|---|
+| A | "2021年主导的推荐召回优化项目使 P99 延迟…" | 0/6 |
+| C | "项目名称：广告召回排序优化项目" | 5/6 |
+
+→ 小模型对**显式标签**的抽取远比对**内嵌语义**的抽取可靠。
+   业务上若需要覆盖内嵌项目，应在预处理阶段做正则/关键词定位，而不是指望模型。
+
+### 8.8 新增的守卫层规则
+
+manifest 里新增两条基于原文的交叉检测（用步骤 1 的 `raw_text`）：
+
+| 规则 id | 检测什么 | 为什么模型查不出来 |
+|---|---|---|
+| `no_fabricated_projects` | 项目名的每个元素必须能在原文中找到 | 结构合法，只是内容是编的 |
+| `array_items_from_source` | 学校/公司/职位/专业/学历的元素必须逐字出自原文 | 「学校」里混「本科」结构完全合法 |
+
+> ★ 修正了一处旧 bug：上一版 `no_fabricated_projects` 引用了 schema 里
+> **并不存在**的「项目角色」「项目描述」字段，导致逻辑退化成
+> 「项目名非空即报错」—— 有项目经历的简历会被误杀。

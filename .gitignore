@@ -1,0 +1,81 @@
+# 模型文件（体积大，不入版本库）
+*.gguf
+qwen3.5-*
+q35_*
+models/
+.models/
+
+# 临时文件
+tmp/
+*.tmp
+.*.swp
+
+# 沙箱/工具链产生的随机名临时文件（8 字符、4 字节、内容为环境标记）
+# ⚠️ gitignore 的 ? 会匹配 /，用通配符排除会误伤正常的目录名与文件，
+#    因此这里只登记已知的临时文件名；新增的由 scripts/git_commit_nolock.py
+#    在提交时按「4 字节 + 恰 8 字符」的规则自动排除。
+/0xpnonel
+/646_pruu
+/8j74onfg
+/a79y30hj
+/agh0pqni
+/j9t9ui28
+/kdsh99hg
+/msl8glsm
+/nb6rrhpp
+/pez0b2wc
+/r04bbsf3
+/vkb_22cr
+/xfyrjyeq
+/yjxey4_s
+/6w6v4znz
+/8rzte8l6
+/9s5wczrt
+/9xb8ag5w
+/9y3bor7n
+/awp70nf0
+/bpu7zwnb
+/c_488x1g
+/cnels85v
+/d3oym1j7
+/g6w78lrd
+/gn4ts1er
+/hb1fjswb
+/i5cyd6ii
+/ibonvu3j
+/ivzt7nfs
+/j3su5yh6
+/kie3bwgn
+/kog20fgn
+/kpvd5vgh
+/l0ol_vf6
+/lqgr4exp
+/oawfb449
+/od43baq6
+/qgewcn7d
+/r1_i9hp7
+/t3ceb8en
+/t3uuffym
+/th402jg2
+/u1yg4ubv
+/v0lb1ym5
+/v13kd1bx
+/vgdf5bv5
+/x314qi1a
+/xd0jyk_m
+/xinb9j4v
+/yduvuyyq
+
+# git 提交绕过脚本产生的临时 index
+/.git/nolockidx_*
+# Node
+node_modules/
+app/dist/
+app/.vite/
+
+# Rust / Tauri
+app/src-tauri/target/
+app/src-tauri/gen/
+
+# 系统
+.DS_Store

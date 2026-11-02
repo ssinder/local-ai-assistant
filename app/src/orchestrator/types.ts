@@ -1,10 +1,14 @@
 /**
  * 核心类型定义 —— 所有场景共享的抽象基元
  *
- * 设计原则（来自本机实测，详见 docs/benchmarks.md）：
+ * 设计原则（来自本机实测，详见 docs/benchmarks.md 与
+ * research/qwen35-migration-compat.md）：
  *  1. 模型只做单步生成，不做多轮决策
  *  2. 结构化输出必须走 json_schema + strict，禁止 json_object
- *  3. tool call 必须双通道解析（原生 tool_calls + content 回退）
+ *  3. tool call 必须多通道解析（原生 tool_calls + JSON 回退 + XML 式回退）
+ *  4. ★ schema 的 required 不是「校验」，是「强制填满」——
+ *     小模型宁可凭空编造也不肯输出空数组（实测 0.8B 全字段 required → 10/10 造项目；
+ *     收敛 required → 0/10）。「必须有值」要写成 BusinessRule。
  */
 
 /** JSON Schema 子集 —— 传递给 llama-server response_format.json_schema */
@@ -16,6 +20,12 @@ export interface JSONSchema {
   enum?: (string | number | boolean)[]
   additionalProperties?: boolean
   description?: string
+  /** ★ 数组元素个数上限 —— 小模型常输出 20 条「工作经历」这种明显异常 */
+  maxItems?: number
+  /** ★ 字符串最小长度 —— 挡「空理由必是编造」这类规则 */
+  minLength?: number
+  /** ★ 字符串最大值 */
+  maxLength?: number
 }
 
 /** 步骤类型 —— 只有三种，没有"让模型自由决定下一步" */
@@ -27,6 +37,32 @@ export type PermissionLevel =
   | 'read'      // 读用户授权目录
   | 'write'     // 写用户授权目录
   | 'elevated'  // 需要明确确认的高风险操作
+
+/** 计算后端 —— 与 sidecar.rs 的 Backend 对齐 */
+export type BackendKind = 'cuda' | 'vulkan' | 'metal' | 'cpu'
+
+/**
+ * ★ 业务校验规则 —— 「格式对但语义错」的拦截层
+ *
+ * 约束解码只保证语法合法，不保证语义正确。
+ * 把「低风险」写成「高风险」在 JSON 语法上完全合法，必须靠这层拦。
+ */
+export interface BusinessRule {
+  /** 规则标识，出错时回灌给模型用 */
+  id: string
+  /** 人类可读描述 */
+  description: string
+  /**
+   * 检查函数 —— 返回 null 表示通过，返回字符串表示错误原因。
+   *
+   * ctx 提供上游步骤输出，用于跨步骤一致性校验
+   * （如「改写后工作经历条数 == 抽取出的条数」）。
+   */
+  check: (
+    value: unknown,
+    ctx?: { upstream?: Record<string, unknown> },
+  ) => string | null
+}
 
 export interface StepContext {
   /** 步骤执行过程中的实时状态回调 */
@@ -50,6 +86,14 @@ export interface LLMStep {
   maxTokens?: number
   /** 输出变量名 */
   output?: string
+  /** ★ prompt 模板引用（与 system/user 二选一，避免两处措辞漂移） */
+  promptRef?: string
+  /** ★ schema 文件引用 */
+  schemaRef?: string
+  /** ★ json_schema 的 name 字段 */
+  schemaName?: string
+  /** ★ 业务校验规则 —— 语义层守卫 */
+  businessRules?: BusinessRule[]
 }
 
 export interface ScriptStep {
@@ -61,6 +105,8 @@ export interface ScriptStep {
   /** 该工具需要的权限级别 */
   permission?: PermissionLevel
   output?: string
+  /** ★ 是否需要用户明确授权（比 permission 更严格的门禁） */
+  requiresPermission?: boolean
 }
 
 export interface BranchStep {
@@ -86,8 +132,19 @@ export interface ScenarioManifest {
   privacy?: 'local-only' | 'local-with-download'
   /** 触发词 —— 场景路由靠它 */
   triggers: string[]
-  /** 最低内存需求 GB */
-  minMemoryGB?: number
+  /**
+   * ★ 最低物理内存需求 GB
+   *
+   * 语义说明：这是「能不能装下并跑动」的硬门槛，
+   * 但「内存够 ≠ 能流畅跑」——还要看后端与模型档位。
+   */
+  minRamGB?: number
+  /** ★ 最低可运行的模型档位（与 llm.ts 的 ModelTier 对齐） */
+  minModelTier?: 'tiny' | 'small' | 'medium' | 'large'
+  /** ★ 是否要求有可用 GPU 后端（纯核显也算） */
+  requiresGpu?: boolean
+  /** ★ 允许的后端，缺省表示任意 */
+  backends?: BackendKind[]
   steps: Step[]
 }
 

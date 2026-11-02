@@ -1,19 +1,48 @@
 /**
  * llama-server 客户端
  *
- * 所有实测得出的约束都固化在这里（依据 docs/benchmarks.md）：
+ * 所有实测得出的约束都固化在这里（依据 docs/benchmarks.md 与
+ * research/qwen35-migration-compat.md）：
  *
  *  1. 禁止 json_object —— 会静默把字段名改写成英文（name/age/language）
  *     → 强制使用 json_schema + strict:true
  *  2. 禁止依赖原生 tool_calls —— 小模型会把调用写进 content，tool_calls 返回 null
- *     → parseToolCall() 实现双通道解析
- *  3. max_tokens 必须留足 —— 混合思考模型会先花掉上千 token 思考
- *     → 默认 512 起
+ *     → parseToolCall() 实现三通道解析
+ *  3. max_tokens 必须留足 —— 0.8B 实测 256 会截断，384 是安全线
+ *     → 默认按模型档位分档（768 / 1024 / 2048）
  *  4. 混合思考模型即使传 enable_thinking:false 也不生效
  *     → 自由文本场景必须用非思考型模型
+ *  5. ★ llama-server 的 --reasoning 默认是 auto，会覆盖模型模板的默认关闭行为
+ *     → 必须在 sidecar 侧显式传 --reasoning off（见 sidecar.rs）
+ *  6. ★ 温度随模型变小而必须下调 —— 0.8B 实测 temp 0.5 起出现幻觉，0.7+ 明显崩坏
+ *     → 默认温度按模型档位分档
+ *  7. ★★ JSON Schema 的 description 在 llama.cpp 里是空操作 —— json-schema-to-grammar.cpp
+ *     中 "description" 出现 0 次，schema 只被转成 GBNF 语法约束，描述文字永远不会
+ *     进入模型上下文（实测：带 2000+ token schema 的请求，prompt eval 仅 13 token）。
+ *     → 必须由代码把 description 渲染进 prompt（见 schema-prompt.ts）
  */
 
 import type { JSONSchema } from './types'
+// 注：这里用 .ts 后缀是为了让 node --experimental-strip-types 能直接跑测试；
+// Vite/TS 编译器同样接受该写法。
+import { appendFieldNotes, hasSemanticNotes } from './schema-prompt.ts'
+
+/**
+ * 模型档位 —— 决定默认温度与默认 token 预算
+ *
+ * 实测依据（Qwen3.5，research/qwen35-migration-compat.md §S4）：
+ * - 0.8B：temp 0.1 → 6/6 JSON 合法、0 幻觉；temp 0.5 → 2 幻觉；temp 0.9 → 3 幻觉
+ * - max_tokens 扫描：256 → 截断失败；384/512/768/1024 → 全部成功（实际输出 ~281 tok）
+ */
+export type ModelTier = 'tiny' | 'small' | 'medium' | 'large'
+
+/** 各档位的默认参数 —— 实测标定，不要随意调高温度 */
+const TIER_DEFAULTS: Record<ModelTier, { temperature: number; maxTokens: number }> = {
+  tiny: { temperature: 0.1, maxTokens: 768 },   // 0.8B：最保守
+  small: { temperature: 0.2, maxTokens: 1024 }, // 2B
+  medium: { temperature: 0.3, maxTokens: 2048 },// 4B
+  large: { temperature: 0.3, maxTokens: 2048 }, // 9B
+}
 
 export interface LLMClientOptions {
   baseUrl: string
@@ -22,6 +51,17 @@ export interface LLMClientOptions {
   timeoutMs?: number
   /** 最大重试次数（守卫层用） */
   maxRetries?: number
+  /**
+   * 模型档位 —— 决定默认 temperature / max_tokens。
+   * 不设置时按 medium 兜底。
+   */
+  modelTier?: ModelTier
+  /**
+   * 是否允许模型产生思考内容。
+   * 默认 false：思考会吃光 token 导致 content 为空（实测 23.5s / content 空）。
+   * 置 true 时若 reasoningLength > 0 会判失败而非静默使用空 content。
+   */
+  allowReasoning?: boolean
 }
 
 export interface ChatOptions {
@@ -36,6 +76,12 @@ export interface ChatOptions {
   stream?: boolean
   /** 流式回调 */
   onToken?: (chunk: string) => void
+  /**
+   * ★ 是否自动把 schema 的 description 渲染进 prompt。
+   * 默认 true —— 因为 llama.cpp 不会把 description 传给模型（见文件头第 7 条）。
+   * 置 false 用于「prompt 里已经手写了字段说明」的场合，避免重复。
+   */
+  injectSchemaNotes?: boolean
 }
 
 export interface ChatResult {
@@ -61,7 +107,11 @@ function makeOpener(): typeof fetch {
 }
 
 export class LLMClient {
-  private opts: Required<Omit<LLMClientOptions, 'maxRetries'>> & { maxRetries: number }
+  private opts: Required<Omit<LLMClientOptions, 'maxRetries' | 'modelTier' | 'allowReasoning'>> & {
+    maxRetries: number
+    modelTier: ModelTier
+    allowReasoning: boolean
+  }
 
   constructor(options: LLMClientOptions) {
     this.opts = {
@@ -70,25 +120,42 @@ export class LLMClient {
       model: options.model ?? 'local',
       timeoutMs: options.timeoutMs ?? 120_000,
       maxRetries: options.maxRetries ?? 2,
+      modelTier: options.modelTier ?? 'medium',
+      allowReasoning: options.allowReasoning ?? false,
     }
   }
 
   private buildBody(opts: ChatOptions): Record<string, unknown> {
     const messages: { role: string; content: string }[] = []
     if (opts.system) messages.push({ role: 'system', content: opts.system })
-    messages.push({ role: 'user', content: opts.user })
+
+    // ★★ 自动注入 schema 字段说明
+    // llama.cpp 不会把 schema 的 description 传给模型（json-schema-to-grammar.cpp
+    // 中 description 出现 0 次），只翻译成 GBNF 语法约束。
+    // 不注入的话，小模型只看到字段名，看不到「这个字段该填什么」，
+    // 会把「学校」数组里混进「专业、学历」这类语义错位。
+    let user = opts.user
+    if (opts.schema && opts.injectSchemaNotes !== false && hasSemanticNotes(opts.schema)) {
+      user = appendFieldNotes(user, opts.schema)
+    }
+    messages.push({ role: 'user', content: user })
+
+    const tierDefaults = TIER_DEFAULTS[this.opts.modelTier]
 
     const body: Record<string, unknown> = {
       model: this.opts.model,
       messages,
-      temperature: opts.temperature ?? 0.2,
-      // ★ 关键：混合思考模型会先花掉上千 token，默认必须给足
-      max_tokens: opts.maxTokens ?? 512,
+      // ★ 温度按档位分档：小模型高温会直接幻觉/格式崩坏
+      temperature: opts.temperature ?? tierDefaults.temperature,
+      // ★ token 预算按档位分档：0.8B 用 256 会截断（finish_reason=length）
+      max_tokens: opts.maxTokens ?? tierDefaults.maxTokens,
       stream: false,
     }
 
     if (opts.schema) {
       // ★ 关键：必须 json_schema + strict，禁止 json_object
+      // 注意：GBNF 约束只保证「结构合法」，不保证「语义正确」。
+      //      语义靠上面注入的字段说明 + 业务规则校验（guard.ts）。
       body.response_format = {
         type: 'json_schema',
         json_schema: {
@@ -148,6 +215,28 @@ export class LLMClient {
         tokensPerSecond: data.timings?.predicted_per_second,
       }
 
+      // ★ 思考硬断言（O3）
+      // 思考会吃光 token 导致 content 为空（实测 23.5s / 2000 字 reasoning / content 空）。
+      // 出现思考说明模板或 --reasoning 配置被改动，必须判失败并重试，
+      // 而不是拿一个空 content 去解析 JSON。
+      if (!this.opts.allowReasoning && reasoningLength > 0) {
+        result.ok = false
+        result.error =
+          `模型产生了 ${reasoningLength} 字思考内容（content 可能为空）。` +
+          `请确认 sidecar 启动参数包含 --reasoning off，且所用模型是非思考型。`
+        return result
+      }
+
+      // ★ 输出被截断要单独识别 —— 重试提示不同（见 chatWithRetry）
+      if (result.finishReason === 'length') {
+        result.ok = false
+        result.error =
+          `输出被截断（max_tokens=${this.opts.modelTier} 档默认 ` +
+          `${TIER_DEFAULTS[this.opts.modelTier].maxTokens} 不够）。` +
+          `请精简内容后重新输出。`
+        return result
+      }
+
       // 结构化输出：解析并校验
       if (opts.schema) {
         try {
@@ -175,12 +264,13 @@ export class LLMClient {
    */
   async chatWithRetry(opts: ChatOptions): Promise<ChatResult> {
     let last: ChatResult | null = null
+    // ★ 重试时改的是「原始 user 内容」，字段说明由 buildBody 统一注入。
+    // 若把注入后的内容再拼一次，会造成说明重复（实测会拖慢并降低小模型表现）。
     let user = opts.user
 
     for (let attempt = 0; attempt <= this.opts.maxRetries; attempt++) {
       const r = await this.chat({ ...opts, user })
       if (r.ok) {
-        r.usage = r.usage
         return r
       }
       last = r
@@ -192,15 +282,24 @@ export class LLMClient {
 }
 
 /**
- * ★ 双通道 tool call 解析
+ * ★ 多通道 tool call 解析
  *
  * 实测：小模型经常把工具调用序列化进 content 而不是原生 tool_calls，
  * 导致只读 tool_calls 的解析器拿到 null 而静默失效。
  *
- * 处理顺序：
+ * 处理顺序（越靠前越具体，误捕概率越低）：
  *  1. 原生 tool_calls
  *  2. content 中被 <tools> 包裹的 JSON
  *  3. content 中的裸 JSON 对象（匹配已知工具名）
+ *  4. ★ Qwen3 / Qwen3.5 的 XML 式格式：
+ *       <tool_call>
+ *       <function=NAME>
+ *       <parameter=KEY>
+ *       value
+ *       </parameter>
+ *       </function>
+ *       </tool_call>
+ *     实测：Qwen3 时代就没人解析过这种格式，导致 tool-call 场景全链路失效。
  */
 export function parseToolCall(
   message: { tool_calls?: unknown; content?: string },
@@ -222,9 +321,12 @@ export function parseToolCall(
     }
   }
 
-  // 通道 2 & 3：content 回退
   const content = (message.content ?? '').trim()
   if (!content) return null
+
+  // 通道 4 提前：XML 式格式比裸 JSON 更具体，优先匹配以降低误捕
+  const xml = parseXmlToolCall(content)
+  if (xml) return xml
 
   const candidates: string[] = []
   // 剥离 <tools>...</tools> 包裹
@@ -271,4 +373,49 @@ export function parseToolCall(
   }
 
   return null
+}
+
+/**
+ * ★ 通道 4：解析 Qwen3 / Qwen3.5 的 XML 式 tool_call
+ *
+ * 格式：
+ *   <tool_call>
+ *   <function=read_file>
+ *   <parameter=path>
+ *   /tmp/a.txt
+ *   </parameter>
+ *   </function>
+ *   </tool_call>
+ *
+ * 注意：官方模板里 `<tool_call>` 用的是零宽字符前缀（U+200B 之外的变体），
+ * 这里用宽松的匹配容忍各种前缀变体。
+ */
+export function parseXmlToolCall(
+  content: string,
+): { name: string; arguments: Record<string, unknown> } | null {
+  const block = content.match(/<\s*tool_call\s*>([\s\S]*?)<\s*\/\s*tool_call\s*>/)
+  if (!block) return null
+  const body = block[1]
+
+  const fnMatch = body.match(/<\s*function\s*=\s*([^\s>\n]+)\s*>/)
+  if (!fnMatch) return null
+  const name = fnMatch[1].trim()
+  if (!name) return null
+
+  const args: Record<string, unknown> = {}
+  const paramRe = /<\s*parameter\s*=\s*([^\s>\n]+)\s*>([\s\S]*?)<\s*\/\s*parameter\s*>/g
+  let m: RegExpExecArray | null
+  while ((m = paramRe.exec(body)) !== null) {
+    const key = m[1].trim()
+    const raw = m[2].trim()
+    if (!key) continue
+    // 参数值可能是 JSON（对象/数组/数字），也可能是纯文本
+    try {
+      args[key] = JSON.parse(raw)
+    } catch {
+      args[key] = raw
+    }
+  }
+
+  return { name, arguments: args }
 }

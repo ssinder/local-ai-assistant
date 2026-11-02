@@ -1,7 +1,8 @@
 /**
  * 输出守卫 —— 四层防线
  *
- * 核心认知（来自本机实测 docs/benchmarks.md）：
+ * 核心认知（来自本机实测 docs/benchmarks.md 与
+ * research/qwen35-migration-compat.md）：
  *   约束解码只保证「语法合法」，不保证「语义正确」。
  *   把「低风险」写成「高风险」在 JSON 语法上完全合法，必须靠业务校验层拦。
  *
@@ -9,6 +10,11 @@
  *   ② schema 校验 类型/枚举/必填/额外字段 → 拦掉 schema 本身不严谨
  *   ③ 业务校验    语义规则            → 拦幻觉
  *   ④ read-after-write 写入后回读校验  → 拦执行失败
+ *
+ * ★ 小模型专项（实测）：
+ *   0.8B 模型在「全字段 required」的 schema 下 10/10 凭空造项目；
+ *   收敛 required 后 0/10。→ required 不是校验，是强制填满。
+ *   语法约束 + 低参数量模型 = 「格式对但语义错」，第 ③ 层不可省。
  */
 
 import type { JSONSchema } from './types'
@@ -24,11 +30,26 @@ export interface ValidationResult {
   issues: ValidationIssue[]
 }
 
-/** 业务规则：针对特定场景的语义约束 */
+/**
+ * 业务规则：针对特定场景的语义约束
+ *
+ * 与 types.ts 的 BusinessRule 同源 —— 此处保留一份是为了让 guard.ts
+ * 可以独立使用（测试、脚本场景）。check 的签名保持一致。
+ */
 export interface BusinessRule {
-  name: string
+  /** 规则标识，出错时回灌给模型用 */
+  id: string
+  /** 人类可读描述 */
+  description: string
   /** 返回 null 表示通过，返回字符串表示违规原因 */
-  check: (value: unknown) => string | null
+  check: (value: unknown, ctx?: { upstream?: Record<string, unknown> }) => string | null
+}
+
+/** 兼容旧的 name 字段写法 */
+type RuleLike = BusinessRule | { name: string; check: (value: unknown) => string | null }
+
+function ruleId(r: RuleLike): string {
+  return 'id' in r ? r.id : r.name
 }
 
 /**
@@ -76,6 +97,14 @@ export function validateSchema(value: unknown, schema: JSONSchema, path = '$'): 
         issues.push({ path: p, message: `期望 array，实际 ${typeof val}`, level: 'error' })
         return
       }
+      // ★ 数组长度上限 —— 小模型常输出 20 条「工作经历」这种明显异常
+      if (sch.maxItems !== undefined && val.length > sch.maxItems) {
+        issues.push({
+          path: p,
+          message: `数组有 ${val.length} 项，超过上限 ${sch.maxItems}`,
+          level: 'error',
+        })
+      }
       if (sch.items) {
         val.forEach((item, i) => check(item, sch.items!, `${p}[${i}]`))
       }
@@ -83,6 +112,17 @@ export function validateSchema(value: unknown, schema: JSONSchema, path = '$'): 
       if (typeof val !== 'string') {
         issues.push({ path: p, message: `期望 string，实际 ${typeof val}`, level: 'error' })
         return
+      }
+      // ★ 字符串长度约束 —— 「空理由必是编造」这类规则的廉价实现
+      if (sch.minLength !== undefined && val.length < sch.minLength) {
+        issues.push({
+          path: p,
+          message: `字符串长度 ${val.length} 小于下限 ${sch.minLength}（空内容通常是模型编造出来的）`,
+          level: 'error',
+        })
+      }
+      if (sch.maxLength !== undefined && val.length > sch.maxLength) {
+        issues.push({ path: p, message: `字符串长度 ${val.length} 超过上限 ${sch.maxLength}`, level: 'error' })
       }
     } else if (sch.type === 'integer') {
       if (typeof val !== 'number' || !Number.isInteger(val)) {
@@ -117,15 +157,25 @@ export function validateSchema(value: unknown, schema: JSONSchema, path = '$'): 
   return { ok: issues.every((i) => i.level !== 'error'), issues }
 }
 
-/** 第 ③ 层：业务规则校验 */
-export function validateBusiness(value: unknown, rules: BusinessRule[]): ValidationResult {
+/**
+ * 第 ③ 层：业务规则校验
+ *
+ * ★ ctx.upstream 传入上游步骤的输出，用于跨步骤一致性校验。
+ *   例如「改写后简历的工作经历条数 == 抽取阶段的条数」——
+ *   只靠单步值无法判断这类错误（步骤 1 已经编造，步骤 2 忠实复制）。
+ */
+export function validateBusiness(
+  value: unknown,
+  rules: RuleLike[],
+  ctx?: { upstream?: Record<string, unknown> },
+): ValidationResult {
   const issues: ValidationIssue[] = []
   for (const rule of rules) {
     try {
-      const msg = rule.check(value)
-      if (msg) issues.push({ path: '$', message: `[${rule.name}] ${msg}`, level: 'error' })
+      const msg = rule.check(value, ctx)
+      if (msg) issues.push({ path: '$', message: `[${ruleId(rule)}] ${msg}`, level: 'error' })
     } catch (e) {
-      issues.push({ path: '$', message: `[${rule.name}] 校验器异常: ${(e as Error).message}`, level: 'warning' })
+      issues.push({ path: '$', message: `[${ruleId(rule)}] 校验器异常: ${(e as Error).message}`, level: 'warning' })
     }
   }
   return { ok: issues.every((i) => i.level !== 'error'), issues }
@@ -138,7 +188,8 @@ export function validateBusiness(value: unknown, rules: BusinessRule[]): Validat
 export function guardStructured(
   rawContent: string,
   schema: JSONSchema,
-  rules: BusinessRule[] = [],
+  rules: RuleLike[] = [],
+  ctx?: { upstream?: Record<string, unknown> },
 ): { value: unknown; issues: ValidationIssue[] } | null {
   let parsed: unknown
   try {
@@ -151,7 +202,7 @@ export function guardStructured(
   }
 
   const s = validateSchema(parsed, schema)
-  const b = validateBusiness(parsed, rules)
+  const b = validateBusiness(parsed, rules, ctx)
   const issues = [...s.issues, ...b.issues]
 
   if (!s.ok || !b.ok) return { value: null, issues }

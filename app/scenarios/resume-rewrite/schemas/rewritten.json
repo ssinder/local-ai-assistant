@@ -1,47 +1,66 @@
 {
   "type": "object",
   "properties": {
-    "岗位匹配度": { "type": "string", "enum": ["高", "中", "低"] },
-    "改写后简历": {
-      "type": "object",
-      "properties": {
-        "个人简介": { "type": "string" },
-        "工作经历": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "properties": {
-              "公司": { "type": "string" },
-              "职位": { "type": "string" },
-              "时间": { "type": "string" },
-              "职责描述": { "type": "array", "items": { "type": "string" } }
-            },
-            "required": ["公司", "职位", "时间", "职责描述"],
-            "additionalProperties": false
+    "岗位匹配度": {
+      "type": "string",
+      "enum": ["高", "中", "低"],
+      "description": "简历与目标岗位的匹配程度，只能是「高」「中」「低」三者之一。"
+    },
+    "个人简介": {
+      "type": "string",
+      "maxLength": 500,
+      "description": "2-3 句话概述，突出与目标岗位最相关的能力。所有内容必须来自简历原文，不得出现原文没有的信息。"
+    },
+    "工作经历": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "公司": { "type": "string", "description": "公司名称" },
+          "职位": { "type": "string", "description": "职位名称" },
+          "时间": { "type": "string", "description": "起止年份，形如 2019-2022" },
+          "职责描述": {
+            "type": "string",
+            "maxLength": 1000,
+            "description": "重排为动词开头、结果导向的表述，但用词与事实必须来自原文，不得编造原文没有的事实或数字。"
           }
         },
-        "技能": { "type": "array", "items": { "type": "string" } }
+        "required": ["公司", "职位", "时间", "职责描述"],
+        "additionalProperties": false
       },
-      "required": ["个人简介", "工作经历", "技能"],
-      "additionalProperties": false
+      "maxItems": 10,
+      "description": "工作经历数组，条数必须与简历原文一致，不得增删段落。"
+    },
+    "技能": {
+      "type": "array",
+      "items": { "type": "string" },
+      "maxItems": 30,
+      "description": "按与目标岗位的相关性排序后的技能数组，内容必须来自简历原文。"
     },
     "改写说明": {
       "type": "array",
       "items": {
         "type": "object",
         "properties": {
-          "改动点": { "type": "string" },
-          "原因": { "type": "string" }
+          "改动点": { "type": "string", "minLength": 2, "description": "改动了简历的哪一处" },
+          "原因": {
+            "type": "string",
+            "minLength": 8,
+            "description": "为什么这样改。必须能对应到原文里实际存在的某个表述，不得编造原文没有的信息。"
+          }
         },
         "required": ["改动点", "原因"],
         "additionalProperties": false
-      }
+      },
+      "maxItems": 10
     },
     "建议补充": {
       "type": "array",
-      "items": { "type": "string" }
+      "items": { "type": "string" },
+      "maxItems": 10,
+      "description": "简历中缺失但目标岗位通常需要的信息，每条一句话。"
     }
   },
-  "required": ["岗位匹配度", "改写后简历", "改写说明", "建议补充"],
+  "required": ["岗位匹配度", "个人简介", "工作经历", "技能", "改写说明", "建议补充"],
   "additionalProperties": false
 }

@@ -1,68 +1,85 @@
 {
   "type": "object",
   "properties": {
-    "姓名": { "type": "string" },
-    "联系方式": {
-      "type": "object",
-      "properties": {
-        "邮箱": { "type": "string" },
-        "电话": { "type": "string" },
-        "所在城市": { "type": "string" }
+    "姓名": {
+      "type": "string",
+      "description": "候选人的姓名，原文怎么写就怎么填。原文没写则填空字符串。"
+    },
+
+    "所在城市": {
+      "type": "string",
+      "description": "原文里写出的城市名，例如「上海市浦东新区」。只填城市本身，不要加国家、省份。原文没写则填空字符串。"
+    },
+
+    "学校": {
+      "type": "array",
+      "items": { "type": "string" },
+      "maxItems": 5,
+      "description": "就读的学校名称数组，每个元素只填学校名本身，例如「浙江大学」。绝对不要把专业、学历、年份混进这个数组。原文没写则填空数组。"
+    },
+    "专业": {
+      "type": "array",
+      "items": { "type": "string" },
+      "maxItems": 5,
+      "description": "所学专业名称数组，每个元素只填专业名本身，例如「软件工程」。不要把学校名或学历混进来。原文没写则填空数组。"
+    },
+    "学历": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": ["本科", "硕士", "博士", "大专", "高中", "中专", "博士后"]
       },
-      "required": ["邮箱", "电话", "所在城市"],
-      "additionalProperties": false
+      "maxItems": 3,
+      "description": "学历层次数组，每项只能是下面这些词之一：本科 / 硕士 / 博士 / 大专 / 高中 / 中专 / 博士后。不要带学校名、专业或年份。原文没写则填空数组。"
     },
-    "教育背景": {
+    "毕业时间": {
       "type": "array",
-      "items": {
-        "type": "object",
-        "properties": {
-          "学校": { "type": "string" },
-          "专业": { "type": "string" },
-          "学历": { "type": "string" },
-          "毕业时间": { "type": "string" }
-        },
-        "required": ["学校", "专业", "学历", "毕业时间"],
-        "additionalProperties": false
-      }
+      "items": { "type": "string" },
+      "maxItems": 5,
+      "description": "毕业年份数组，每项只填 4 位年份，例如「2018」。不要填「2014-2018」这种时间段，那是「工作时间」的格式。原文没写则填空数组。"
     },
-    "工作经历": {
+
+    "公司": {
       "type": "array",
-      "items": {
-        "type": "object",
-        "properties": {
-          "公司": { "type": "string" },
-          "职位": { "type": "string" },
-          "时间": { "type": "string" },
-          "职责描述": { "type": "array", "items": { "type": "string" } }
-        },
-        "required": ["公司", "职位", "时间", "职责描述"],
-        "additionalProperties": false
-      }
+      "items": { "type": "string" },
+      "maxItems": 10,
+      "description": "任职过的公司名称数组，每个元素只填公司名本身，例如「字节跳动」。不要带职位或年份。原文没写则填空数组。"
     },
-    "技能": {
-      "type": "object",
-      "properties": {
-        "专业技能": { "type": "array", "items": { "type": "string" } },
-        "其他技能": { "type": "array", "items": { "type": "string" } }
-      },
-      "required": ["专业技能", "其他技能"],
-      "additionalProperties": false
-    },
-    "项目经历": {
+    "职位": {
       "type": "array",
-      "items": {
-        "type": "object",
-        "properties": {
-          "项目名称": { "type": "string" },
-          "角色": { "type": "string" },
-          "描述": { "type": "string" }
-        },
-        "required": ["项目名称", "角色", "描述"],
-        "additionalProperties": false
-      }
+      "items": { "type": "string" },
+      "maxItems": 10,
+      "description": "担任过的职位名称数组，每个元素只填职位本身，例如「后端开发工程师」。不要带公司名或年份。原文没写则填空数组。"
+    },
+    "工作时间": {
+      "type": "array",
+      "items": { "type": "string" },
+      "maxItems": 10,
+      "description": "每段经历对应的起止年份数组，每项形如「2019-2022」。只填工作经历的时间段，教育经历的时间不要放进来。原文没写则填空数组。"
+    },
+    "职责描述": {
+      "type": "string",
+      "maxLength": 2000,
+      "description": "逐字复制原文中描述工作职责的那一段文字，不要改写、不要补充、不要润色、不要加原文没有的句子。原文没写则填空字符串。"
+    },
+
+    "专业技能": {
+      "type": "array",
+      "items": { "type": "string" },
+      "maxItems": 30,
+      "description": "简历中列出的技术技能名称数组，原文怎么写就怎么填，例如「Python」「Kubernetes」。原文没写则填空数组。"
+    },
+
+    "项目名称": {
+      "type": "array",
+      "items": { "type": "string" },
+      "maxItems": 10,
+      "description": "简历中提到的项目、作品或论文的名称数组，每项填项目名本身。原文出现了项目但你抽不出来时，说明你在偷懒 —— 回去把原文里带「项目」二字的那一段找出来填上。如果原文完全没有提到任何项目，必须填空数组 []，绝对不能编造一个项目出来。"
     }
   },
-  "required": ["姓名", "联系方式", "教育背景", "工作经历", "技能", "项目经历"],
+  "required": [
+    "姓名", "所在城市", "学校", "专业", "学历", "毕业时间",
+    "公司", "职位", "工作时间", "职责描述", "专业技能", "项目名称"
+  ],
   "additionalProperties": false
 }

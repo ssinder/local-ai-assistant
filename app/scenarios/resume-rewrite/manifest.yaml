@@ -1,6 +1,6 @@
 id: resume-rewrite
 name: 简历改写
-version: 1.0.0
+version: 1.1.0
 description: 读取简历文件，抽取关键信息，按目标岗位改写，全程本地处理
 icon: resume
 privacy: local-only
@@ -12,7 +12,12 @@ triggers:
   - 简历改写
   - resume
 
-minMemoryGB: 8
+# ★ 新基线（2026-11）：面向「大多数人的设备都能流畅使用」
+#   2B 档（1.28GB 模型）需要约 6GB 可用内存即可；0.8B 档可再降。
+#   旧值 minMemoryGB: 8 是按 4B 模型定的，已过时。
+minRamGB: 6
+minModelTier: small
+backends: [cuda, vulkan, metal, cpu]
 
 steps:
   # ── 1. 读取文件（脚本，确定性）─────────────────────────────
@@ -25,51 +30,128 @@ steps:
     output: raw_text
 
   # ── 2. 抽取结构化信息（模型 + 约束解码）────────────────────
+  #   prompt_ref 是唯一指令来源 —— system 只放一句角色设定，
+  #   避免两处措辞漂移（历史上 rewrite.tmpl 就比 extract.tmpl 少一条约束）。
   - id: extract_profile
     type: llm
-    system: |
-      你是简历信息抽取器。从简历原文中抽取结构化信息。
-      只抽取原文中明确存在的信息，不要推测、不要补全。
-      找不到的字段填空字符串或空数组。
-    user: |
-      目标岗位：{{input.target_role}}
-
-      简历原文：
-      ---
-      {{steps.read_resume.value}}
-      ---
+    system: 你是简历信息抽取器，只复制原文，不创作。
     prompt_ref: prompts/extract.tmpl
     schema_ref: schemas/profile.json
     schema_name: profile
     temperature: 0.1
-    max_tokens: 1024
+    maxTokens: 1024
     output: profile
+    businessRules:
+      # ★ 用原文做交叉检测，而不是靠字段之间的间接推断。
+      #   上一版规则引用了 schema 里并不存在的「项目角色」「项目描述」字段，
+      #   导致逻辑退化成「项目名非空即报错」，有项目经历的简历会被误杀。
+      #   现在直接拿步骤 1 的 raw_text 对照，检测真正的凭空编造。
+      - id: no_fabricated_projects
+        description: 项目名称的每个元素都必须能在原文中找到，不得凭空生成
+        check: |
+          (value, ctx) => {
+            const v = value || {};
+            const names = v['项目名称'];
+            if (!Array.isArray(names) || names.length === 0) return null;
+            const upstream = (ctx && ctx.upstream) || {};
+            const raw = upstream['raw_text'];
+            if (typeof raw !== 'string' || raw.length === 0) return null;
+            for (const nm of names) {
+              const s = String(nm || '').trim();
+              if (!s) return '「项目名称」里有空字符串';
+              // 去掉「项目」二字再比对 —— 原文常写「推荐召回优化项目」，
+              // 模型可能填成「推荐召回优化」，两者指的是同一件事
+              const key = s.replace(/项目/g, '').replace(/\s+/g, '');
+              if (!key) return '「项目名称」里有无效值';
+              if (raw.replace(/\s+/g, '').indexOf(key) < 0) {
+                return `「项目名称」中的「${s}」在原文中找不到，属于凭空生成`;
+              }
+            }
+            return null;
+          }
+      - id: skill_count_sane
+        description: 技能数量异常（>30）说明模型在编造
+        check: |
+          (value) => {
+            const v = value || {};
+            const pro = Array.isArray(v['专业技能']) ? v['专业技能'].length : 0;
+            if (pro > 30) return '技能总数超过 30 条，明显超出简历原文范围';
+            return null;
+          }
+      # ★ 数组元素必须能在原文中找到 —— 抓「学校里混进专业/学历」这类结构错位
+      #   这类错误 JSON 层面完全合法，只能靠原文交叉检测发现。
+      - id: array_items_from_source
+        description: 关键数组的元素必须逐字出自原文
+        check: |
+          (value, ctx) => {
+            const v = value || {};
+            const upstream = (ctx && ctx.upstream) || {};
+            const raw = upstream['raw_text'];
+            if (typeof raw !== 'string' || raw.length === 0) return null;
+            const flat = raw.replace(/\s+/g, '');
+            for (const f of ['学校', '公司', '职位', '专业', '学历']) {
+              const arr = v[f];
+              if (!Array.isArray(arr)) continue;
+              for (const it of arr) {
+                const s = String(it || '').replace(/\s+/g, '');
+                if (!s) continue;
+                if (flat.indexOf(s) < 0) {
+                  return `「${f}」中的「${it}」在原文中找不到，可能是模型编造或字段错位`;
+                }
+              }
+            }
+            return null;
+          }
 
   # ── 3. 按岗位改写（模型 + 约束解码）────────────────────────
   - id: rewrite
     type: llm
-    system: |
-      你是简历改写专家。根据目标岗位重写简历。
-      规则：
-      1. 只使用抽取到的原始信息，禁止编造经历、技能、项目
-      2. 调整表述方式与关键词顺序，突出与岗位相关的内容
-      3. 保留事实，不夸大、不虚构数字
-    user: |
-      目标岗位：{{input.target_role}}
-
-      原始结构化信息：
-      {{steps.extract_profile.value}}
-
-      简历原文（供你参考措辞）：
-      ---
-      {{steps.read_resume.value}}
-      ---
+    system: 你是简历改写专家，只重组表达，不编造事实。
     prompt_ref: prompts/rewrite.tmpl
     schema_ref: schemas/rewritten.json
     schema_name: rewritten_resume
-    temperature: 0.3
-    max_tokens: 2048
+    temperature: 0.2
+    maxTokens: 2048
     output: rewritten
+    businessRules:
+      - id: job_match_enum
+        description: 岗位匹配度必须是 高/中/低 之一
+        check: |
+          (value) => {
+            const v = value || {};
+            const m = v['岗位匹配度'];
+            if (!['高', '中', '低'].includes(m)) return '岗位匹配度取值非法';
+            return null;
+          }
+      - id: explanation_not_empty
+        description: 改写说明的原因不能为空（空原因必是编造）
+        check: |
+          (value) => {
+            const v = value || {};
+            const list = Array.isArray(v['改写说明']) ? v['改写说明'] : [];
+            for (const it of list) {
+              const reason = (it && it['原因']) || '';
+              if (reason.trim().length < 8) {
+                return '「改写说明」的原因过短（少于 8 字），很可能是模型编造的理由';
+              }
+            }
+            return null;
+          }
+      - id: experience_count_consistent
+        description: 改写后工作经历条数必须与抽取阶段一致
+        check: |
+          (value, ctx) => {
+            const upstream = (ctx && ctx.upstream) || {};
+            const before = upstream['profile'];
+            if (!before) return null;
+            const a = Array.isArray(before['公司']) ? before['公司'].length : 0;
+            const v = value || {};
+            const b = Array.isArray(v['工作经历']) ? v['工作经历'].length : 0;
+            if (a !== b) {
+              return `工作经历条数不一致：抽取阶段 ${a} 段，改写后 ${b} 段`;
+            }
+            return null;
+          }
 
   # ── 4. 导出（脚本 + 权限确认）──────────────────────────────
   - id: export
