@@ -1515,3 +1515,161 @@ scripts/test_model_compat_probe.ts 9/9 通过  （无回归）
 > 每个组件单独看都对，接起来就错。
 >
 > **→ 后续每加一个组件，都必须有一条「把它接进真实链路」的测试。**
+
+---
+
+## 12. ★★★★ 第七轮：Rust 侧第一次编译 —— 长期盲区解除
+
+### 12.1 ★★★ 一个从项目开始就悬着的问题
+
+> **`sidecar.rs` 从写下来到现在，一次都没有被编译过。**
+
+原因很简单：Rust 工具链没装，且 `src-tauri/` 下**没有 Cargo.toml** ——
+它只是一堆看起来像 Rust 的文本。
+
+这个盲区的代价是实打实的：
+- 编译错误一律在「用户装了应用、点了启动」时才暴露
+- 本轮第一次编译，**立刻报出 5 个编译错误**
+
+### 12.2 ★ 工具链安装（两个坑）
+
+```bash
+# 坑 1：直连 sh.rustup.rs 返回 502 —— 需要走 clash 代理
+curl --proto '=https' --tlsv1.2 -sSf --proxy http://127.0.0.1:7897 https://sh.rustup.rs -o rustup-init.sh
+
+# 坑 2：rustup-init 内部下载 binary 时仍不走代理 → 502
+#   → 必须同时指定国内镜像
+export RUSTUP_DIST_SERVER=https://mirrors.tuna.tsinghua.edu.cn/rustup
+export RUSTUP_UPDATE_ROOT=https://mirrors.tuna.tsinghua.edu.cn/rustup/rustup
+sh rustup-init.sh -y --default-toolchain stable --profile minimal --no-modify-path
+```
+
+装好后：`rustc 1.99.1` / `cargo 1.99.1`。
+
+### 12.3 ★★ 五个编译错误 —— 每一个都是「从没编译过」的直接后果
+
+| # | 错误 | 根因 | 修法 |
+|---|---|---|---|
+| 1 | `no method named kill_on_drop` | 那是 **`tokio::process::Command`** 的方法，代码用的是 `std::process::Command` | 整体换成 tokio 版本 |
+| 2 | `ChildStderr: AsyncRead` 不满足 | 缺 `AsyncRead` trait 约束 | 改用 tokio 的异步读 |
+| 3 | `expected u32, found Option<u32>` | **`tokio::process::Child::id()` 返回 `Option<u32>`**（std 版返回 `u32`） | 直接用 `pid` 不再包 `Some` |
+| 4 | `struct Stdio is private` | `tokio::process::Stdio` 不是公开导出的 | 仍从 `std::process` 导入 |
+| 5 | `kill()`/`wait()` 类型不匹配 | tokio 的这两个方法是 **async** 的 | 加 `.await` |
+
+> **★ 这五个错误的共同点：都是「std 与 tokio 的 API 差异」**。
+> 作者写代码时按 std 的直觉写，但整个文件是 async 的。
+>
+> **→ 这类错误只有编译器能发现，人工审查发现不了。**
+> 没有编译器 ≠ 代码是对的，只是**没人验证过**。
+
+### 12.4 ★★★ 顺带测出一个真实逻辑缺陷
+
+编译通过后跑单元测试，**立刻测出**：
+
+```rust
+// 分类器的关键词表
+s.contains("outofdevicememory")   // ← 全小写、无后缀
+
+// Vulkan 的真实报错文本
+"vk::error: OutOfDeviceMemoryError"   // ← 驼峰、带 Error 后缀
+```
+
+→ **`classify_start_error` 永远匹配不上**。
+用户的显存不足会被报成「推理引擎未能启动」——
+而正确提示是「请关闭其他占用显存的程序，或切换到 CPU 模式」。
+
+**修法**：同时匹配驼峰与全小写形态。
+
+> **★ 这就是「每个错误码都要有对应文案」的测试的价值** ——
+> 不是检查文案存在，而是检查**分类器真的能认出真实的 stderr 文本**。
+
+### 12.5 ★★★ 模块分层：让「可测」成为设计约束
+
+原来的 `sidecar.rs` 一个文件塞了三类东西，导致它必须依赖
+tauri / serde / tokio / reqwest 全家桶才能编译 —— 于是没法单独测。
+
+**拆成三层**：
+
+| 模块 | 依赖 | 可独立测 | 职责 |
+|---|---|---|---|
+| `hw.rs` | serde | ✅ | 硬件分档、错误分类、端口、密钥 |
+| `permission.rs` | 无 | ✅ | 目录授权、路径安全、读写 |
+| `sidecar.rs` | tauri/tokio/reqwest | ⚠️ | llama-server 生命周期 |
+
+**「可测」从此成为模块划分的约束，而不是事后补救。**
+
+### 12.6 ★★★ 权限层：真正的安全边界（消除风险 R13）
+
+TS 侧的 `tools.ts` 有路径检查，但那**不是安全边界** ——
+浏览器侧的 JS 可以被绕过。安全边界必须在 Rust 侧。
+
+```rust
+// ★ 用 Path::starts_with —— 它比较的是路径组件而非字符串
+//   所以 /Users/foo/bar2 不会被判成在 /Users/foo/bar 内。
+//   （这是 Rust 标准库帮我们避开的坑；TS 侧得自己写。）
+pub fn is_granted(&self, target: &Path) -> bool {
+    let t = normalize(target);
+    self.granted.iter().any(|root| t.starts_with(root))
+}
+```
+
+三道检查，缺一不可：
+
+| 检查 | 实现 | 挡住的攻击 |
+|---|---|---|
+| 绝对路径 | `target.is_absolute()` | 相对路径依赖 CWD，语义随工作目录漂移 |
+| 路径穿越 | 拒绝 `Component::ParentDir` | `../../.ssh/id_rsa` |
+| 授权目录 | `Path::starts_with` | 越权访问未授权目录 |
+
+**★ 一个刻意的设计决定**：`grant()` **不要求目录已存在**。
+用户授权的是「我打算在这个位置工作」的**意图**，
+而写入场景下目标目录常常还没建。真正执行时由 `write_file` 建目录并报错。
+
+### 12.7 ★ 错误分类的完整映射
+
+| 错误码 | 触发条件 | 用户提示 |
+|---|---|---|
+| `GPU_OOM` | Vulkan 显存不足 | 关闭占用显存的程序，或切 CPU |
+| `BACKEND_UNSUPPORTED` | 后端不可用 | 切换后端（Vulkan / CPU） |
+| `MODEL_CORRUPTED` | 文件损坏 | **删除后重新下载** |
+| `MODEL_LOAD_FAILED` | 版本不兼容 | 重新下载模型 |
+| `SIDECAR_START_FAILED` | 兜底 | 通用提示 |
+
+**★ `MODEL_CORRUPTED` 是本轮新增的** —— 之前损坏与加载失败共用一个码，
+但两者的用户动作完全不同（重新下载 vs 检查版本）。
+
+`every_code_has_a_hint` 测试保证**每个错误码都有文案**，
+不会出现「前端显示新错误码但文案是旧的」。
+
+### 12.8 测试结果
+
+```
+cargo test --lib    16/16 通过
+  hw.rs         12 项 —— 分档边界、8GB 绝不被配 4B、错误分类、文案完整性
+  permission.rs  4 项 —— 授权树边界、相似前缀不放行、穿越拦截、空授权全拒
+```
+
+**最有价值的一条**：
+```rust
+#[test]
+fn eight_gb_never_gets_four_b_model() {
+    let tier = HardwareTier::detect(8);
+    assert!(tier.model_size_bytes() <= 1_400_000_000, "8GB 档不该超过 1.4GB");
+    assert_ne!(tier, HardwareTier::Performance);
+}
+```
+它把一条**产品承诺**（8GB 用户不能用 4B 模型）变成了可执行的断言。
+将来谁改了分档阈值，这条测试会立刻拦住。
+
+### 12.9 ★★★ 本轮的元教训（与第六轮呼应）
+
+> **第六轮的教训是「接线」；第七轮的教训是「没验证过 ≠ 是对的」。**
+>
+> `sidecar.rs` 有 587 行、注释详尽、逻辑看起来完全合理 ——
+> 但它**从未被编译过**。编译器 5 分钟就找出 5 个错误。
+>
+> 这跟第六轮的 `guardStructured` 是同一类问题：
+> **代码看起来对，但它与「真实世界」的契约从未被检验。**
+>
+> → **铁律：任何写了但没跑过的东西，都不算完成。**
+>   不管是「我觉得这段 Rust 没问题」还是「这个函数逻辑很清楚」。

@@ -821,7 +821,8 @@ agent/
 | R10 | 场景包被恶意利用 | 安全 | 场景包签名 + 静态扫描；P3 前不开放第三方 |
 | R11 | ★★★ 业务规则里的 `new Function` 拿到宿主全局对象 | 若开放第三方场景包，可执行任意代码 | **P3 前只允许内置场景包**；开放前必须换成 QuickJS / Worker 隔离（第六轮新增） |
 | R12 | ★★ 组件之间的「接线契约」被违反 | 守卫层/规则**静默失效**，用户拿到空结果 | 六条契约各有测试守着（§3.6）；每加组件必须补一条「接进真实链路」的测试 |
-| R13 | ★★ Rust 侧未实现等价的路径授权检查 | TS 侧检查形同虚设，越权读写 | Rust `commands.rs` 必须实现同等检查；M1 验收项 |
+| R13 | ~~Rust 侧未实现等价的路径授权检查~~ | TS 侧检查形同虚设，越权读写 | ✅ **已消除**（第七轮）：`app/src-tauri/src/permission.rs` 实现三道检查，`cargo test` 16/16 通过 |
+| R14 | ★★ 代码写了但从未跑过（无编译器/无测试） | 错误在用户手里才暴露 | **铁律：任何写了但没跑过的东西都不算完成**（第七轮教训） |
 
 ---
 
@@ -935,6 +936,12 @@ agent/
 #     → manifest-loader.ts / runner.ts / tools.ts
 #     → 端到端测试 59/59；连同旧测试合计 120/120
 #     → 修掉三个真实缺陷：守卫层返回值语义不一致 / branch 中文键失配 / branch 死循环
+# ✓ ★★★★ Rust 工具链安装 + src-tauri 首次编译验证（第七轮）
+#     → 装 Rust 1.99.1（清华镜像 + clash 代理），建 Cargo 工程
+#     → sidecar.rs 从未编译过 → 第一次编译就报出 5 个真实编译错误，全部修掉
+#     → 抽出 hw.rs / permission.rs 两层（零外部依赖，可独立测）
+#     → 顺带测出 classify_start_error 匹配不到 Vulkan 真实报错（OutOfDeviceMemoryError）
+#     → cargo test --lib 16/16 通过
 ```
 
 ### 11.2 待做
@@ -942,15 +949,16 @@ agent/
 ```bash
 # ★ 最高优先级
 #   ① 4B 模型实测（qwen3-4b-2507 / qwen3.5-4b），补全四档对比表
-#   ② Rust 侧实现等价的路径授权检查（风险 R13）
+#   ② ★ Tauri 应用的完整打包（main.rs / tauri.conf.json / commands.rs 尚未写）
+#      → sidecar.rs 只是库模块，还缺 Tauri 入口与 invoke 接口
 #   ③ 实现模型切换的 LRU 编排（多模型常驻，sidecar.rs 已有 --models-memory-margin）
 
 # ★ 场景包扩充
 #   ④ 按 12 个场景清单逐个实现（当前只有 resume-rewrite 一个跑通）
 
 # ★ 分发链路
-#   ⑤ Tauri 打包 + 签名公证（Rust 工具链未安装，sidecar.rs 至今无法编译验证）
-#   ⑥ Windows MSIX 打包（需要真实 8GB 机器实测数据 —— 风险 R1）
+#   ⑤ 签名公证 + Windows MSIX 打包
+#      （需要真实 8GB 机器实测数据 —— 风险 R1）
 ```
 
 ```bash
