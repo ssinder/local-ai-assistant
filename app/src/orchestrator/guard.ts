@@ -183,19 +183,28 @@ export function validateBusiness(
 
 /**
  * 第 ① + ② 层合并入口：模型输出 → 已校验的值
- * 返回 null 表示校验不通过，调用方应触发重试
+ *
+ * ★ 语义（第六轮修正）：
+ *   本函数**永远返回对象**，不返回 null。
+ *   判断成功与否请看 `ok` 字段，不要看 `value` 是否为 null ——
+ *   因为「value 为 null」和「校验失败」在类型上是两件事，
+ *   靠 value 做判断的调用方会在失败时误以为拿到了合法结果。
+ *   （第五轮遗留的 runner 就是这么写的，实测导致塌陷检测完全失效。）
+ *
+ *   ok=false 时，issues 里有具体原因，可直接回灌给模型重试。
  */
 export function guardStructured(
   rawContent: string,
   schema: JSONSchema,
   rules: RuleLike[] = [],
   ctx?: { upstream?: Record<string, unknown> },
-): { value: unknown; issues: ValidationIssue[] } | null {
+): { ok: boolean; value: unknown; issues: ValidationIssue[] } {
   let parsed: unknown
   try {
     parsed = JSON.parse(rawContent)
   } catch (e) {
     return {
+      ok: false,
       value: null,
       issues: [{ path: '$', message: `JSON 语法错误: ${(e as Error).message}`, level: 'error' }],
     }
@@ -205,8 +214,8 @@ export function guardStructured(
   const b = validateBusiness(parsed, rules, ctx)
   const issues = [...s.issues, ...b.issues]
 
-  if (!s.ok || !b.ok) return { value: null, issues }
-  return { value: parsed, issues }
+  if (!s.ok || !b.ok) return { ok: false, value: null, issues }
+  return { ok: true, value: parsed, issues }
 }
 
 /** 把校验问题转成给模型看的纠正提示（用于重试） */

@@ -1,0 +1,370 @@
+/**
+ * 场景包加载器 —— 把声明式 manifest.yaml 变成可执行的步骤
+ *
+ * 【为什么需要这个模块】
+ *
+ * 场景包是「声明式」的：manifest.yaml 里只有步骤的**元信息**，
+ * 三样东西要运行时才确定：
+ *
+ *   1. schema_ref  →  去 schemas/ 读 JSON Schema
+ *   2. prompt_ref  →  去 prompts/  读模板文本
+ *   3. businessRules[].check → **一段 JS 源码字符串**，要编译成函数
+ *
+ * 第 3 点是本模块的核心：业务规则写在 YAML 里是为了让场景包作者
+ * 不必碰 TypeScript 就能加语义校验。代价是这段代码必须被 eval。
+ *
+ * 【eval 的安全边界】
+ *
+ * 这段代码以**场景包作者**为信任边界 —— 不是用户输入。
+ * 场景包要么随应用内置，要么来自已签名的第三方包（M4 计划）。
+ * 里仍然做了三层收敛，让「手滑写错」不会变成「静默失效」：
+ *
+ *   ① 编译期捕获语法错误 → 加载时立刻报错，而不是运行时才发现规则没生效
+ *   ② 规则函数签名固定为 (value, ctx) => string | null
+ *   ③ 执行期捕获异常 → 异常记为 warning 而不是让整个流程崩掉
+ *
+ * ⚠️ 注意：new Function 拿到的是**宿主环境的全局对象**。
+ *   如果将来要支持「用户自己写场景包」，必须换成 QuickJS / Worker 隔离。
+ *   这一条已写进 docs/development-plan.md 的风险登记册。
+ *
+ * 【YAML → TS 的字段映射】
+ *
+ * manifest.yaml 用 snake_case（`schema_ref` / `prompt_ref` / `schema_name`），
+ * 因为它面向「非程序员也能读懂」的声明式场景；
+ * TS 侧用 camelCase。两者的转换只在这一处发生。
+ */
+
+import { readFileSync, readdirSync } from 'node:fs'
+import { isAbsolute, resolve } from 'node:path'
+import { parse as parseYaml } from 'yaml'
+
+import type {
+  BusinessRule,
+  JSONSchema,
+  LLMStep,
+  ScenarioManifest,
+  Step,
+} from './types'
+
+// ─────────────────────────────────────────────────────────────
+// 类型
+// ─────────────────────────────────────────────────────────────
+
+/** 已编译好业务规则的 LLM 步骤 */
+export interface LoadedLLMStep extends Omit<LLMStep, 'businessRules'> {
+  /** 编译后的业务规则 */
+  businessRules: CompiledRule[]
+  /** 原始 schema（已解析） */
+  resolvedSchema: JSONSchema
+  /** 原始 prompt 模板文本 */
+  resolvedPrompt: string
+}
+
+/** 编译后的业务规则 */
+export interface CompiledRule extends Omit<BusinessRule, 'check'> {
+  check: (value: unknown, ctx?: { upstream?: Record<string, unknown> }) => string | null
+  /** 编译时的源码，出错时用于定位 */
+  source: string
+}
+
+export type LoadedStep = LoadedLLMStep | Step
+
+export interface LoadedScenario {
+  /** 场景目录绝对路径 */
+  dir: string
+  /** 原始 manifest（已解析 YAML） */
+  manifest: ScenarioManifest
+  /** 步骤（已解析 schema / prompt / 规则） */
+  steps: LoadedStep[]
+}
+
+// ─────────────────────────────────────────────────────────────
+// 编译业务规则
+// ─────────────────────────────────────────────────────────────
+
+export class RuleCompileError extends Error {
+  constructor(ruleId: string, cause: unknown) {
+    super(
+      `业务规则「${ruleId}」编译失败: ${(cause as Error)?.message ?? String(cause)}\n` +
+      `  → check 必须是形如 (value, ctx) => { ... } 的箭头函数表达式。`,
+    )
+    this.name = 'RuleCompileError'
+  }
+}
+
+/**
+ * 把 YAML 里的 check 源码编译成可调用的函数。
+ *
+ * ★ 语义陷阱（已在 test_collapse_guard.ts 里踩过一次）：
+ *   new Function('value','ctx', 'return (' + src + ')')
+ *   返回的是**工厂** —— 调用它拿到的还是那个箭头函数，不是校验结果。
+ *   正确做法：工厂**不声明参数**，先无参调用一次拿到函数本体。
+ */
+export function compileRule(ruleId: string, src: string): CompiledRule {
+  let factory: () => CompiledRule['check']
+  try {
+    factory = new Function(`return (${src})`) as () => CompiledRule['check']
+  } catch (e) {
+    throw new RuleCompileError(ruleId, e)
+  }
+
+  let fn: CompiledRule['check']
+  try {
+    fn = factory()
+  } catch (e) {
+    throw new RuleCompileError(ruleId, e)
+  }
+
+  if (typeof fn !== 'function') {
+    throw new RuleCompileError(ruleId, new Error('check 求值后不是函数'))
+  }
+
+  return {
+    id: ruleId,
+    description: '',
+    check: fn,
+    source: src,
+  }
+}
+
+// ─────────────────────────────────────────────────────────────
+// 模板变量
+// ─────────────────────────────────────────────────────────────
+
+/**
+ * 运行时变量表 —— 模板里可以引用的所有名字
+ *
+ * 命名空间（与 manifest 里的写法一一对应）：
+ *   {{input.file}}        运行时输入
+ *   {{steps.read_resume.value}}  上游步骤的输出
+ *   {{output.path}}       输出参数（如导出路径）
+ *
+ * ★ 扁平兜底：像 {{raw_text}}、{{target_role}} 这种**不带前缀**的写法，
+ *   会在三个命名空间里依次查找（input → steps 的 output 名 → output）。
+ *   这是为了兼容 manifest 里已有的 prompt_ref 写法。
+ */
+export interface TemplateVars {
+  input: Record<string, unknown>
+  /** 步骤 id → 该步骤的输出变量名 */
+  stepOutputs: Record<string, string>
+  /** 步骤 id → 该步骤的输出值 */
+  stepValues: Record<string, unknown>
+  output: Record<string, unknown>
+}
+
+export interface TemplateResolution {
+  text: string
+  /** 没解析到的变量名 */
+  missing: string[]
+}
+
+/**
+ * 渲染模板。
+ *
+ * 未解析到的变量**保留原文**（不替换成空串）——
+ * 空串会让模型以为「这里没有值」，比留着 {{xxx}} 让它报错更糟。
+ * 同时把缺失名单返回给调用方，用于在执行前就报错。
+ */
+export function renderTemplate(tpl: string, vars: TemplateVars): TemplateResolution {
+  const missing: string[] = []
+  const text = tpl.replace(/\{\{\s*([^}]+?)\s*\}\}/g, (_m, expr: string) => {
+    const key = expr.trim()
+    const v = lookup(key, vars)
+    if (v === undefined) {
+      missing.push(key)
+      return `{{${key}}}`
+    }
+    return stringify(v)
+  })
+  return { text, missing }
+}
+
+function lookup(key: string, vars: TemplateVars): unknown {
+  // 显式命名空间
+  if (key.startsWith('input.')) return vars.input[key.slice('input.'.length)]
+  if (key.startsWith('output.')) return vars.output[key.slice('output.'.length)]
+  if (key.startsWith('steps.')) {
+    const rest = key.slice('steps.'.length)
+    const dot = rest.lastIndexOf('.')
+    if (dot < 0) return undefined
+    const stepId = rest.slice(0, dot)
+    const field = rest.slice(dot + 1)
+    if (field !== 'value') return undefined
+    if (!(stepId in vars.stepValues)) return undefined
+    return vars.stepValues[stepId]
+  }
+
+  // 扁平兜底：input 优先，其次步骤的 output 名
+  if (key in vars.input) return vars.input[key]
+  for (const [stepId, outName] of Object.entries(vars.stepOutputs)) {
+    if (outName === key) return vars.stepValues[stepId]
+  }
+  if (key in vars.output) return vars.output[key]
+  return undefined
+}
+
+function stringify(v: unknown): string {
+  if (typeof v === 'string') return v
+  if (v === null || v === undefined) return ''
+  if (typeof v === 'object') return JSON.stringify(v)
+  return String(v)
+}
+
+// ─────────────────────────────────────────────────────────────
+// 加载
+// ─────────────────────────────────────────────────────────────
+
+export interface LoadOptions {
+  /** 场景根目录（含各场景子目录） */
+  scenariosRoot: string
+}
+
+function readMaybe(file: string): string | null {
+  try {
+    return readFileSync(file, 'utf8')
+  } catch {
+    return null
+  }
+}
+
+/**
+ * 加载单个场景。
+ *
+ * @param scenarioId 场景目录名，如 'resume-rewrite'
+ */
+export function loadScenario(scenarioId: string, opts: LoadOptions): LoadedScenario {
+  const dir = isAbsolute(scenarioId)
+    ? scenarioId
+    : resolve(opts.scenariosRoot, scenarioId)
+
+  const manifestPath = resolve(dir, 'manifest.yaml')
+  const raw = readMaybe(manifestPath)
+  if (raw === null) throw new Error(`场景清单不存在: ${manifestPath}`)
+
+  const doc = parseYaml(raw) as Record<string, unknown>
+  if (!doc || typeof doc !== 'object') {
+    throw new Error(`场景清单不是合法的 YAML 对象: ${manifestPath}`)
+  }
+
+  const manifest = normalizeManifest(doc, manifestPath)
+  const steps = (manifest.steps as Step[]).map((s) => loadStep(s, dir))
+
+  return { dir, manifest, steps }
+}
+
+/** 列出所有场景 id（目录名） */
+export function listScenarios(opts: LoadOptions): string[] {
+  try {
+    return readdirSync(opts.scenariosRoot, { withFileTypes: true })
+      .filter((d) => d.isDirectory() && !d.name.startsWith('_'))
+      .map((d) => d.name)
+      .sort()
+  } catch {
+    return []
+  }
+}
+
+function normalizeManifest(doc: Record<string, unknown>, path: string): ScenarioManifest {
+  const required = ['id', 'name', 'version']
+  for (const k of required) {
+    if (!doc[k]) throw new Error(`场景清单缺少必填字段「${k}」: ${path}`)
+  }
+  if (!Array.isArray(doc.steps) || doc.steps.length === 0) {
+    throw new Error(`场景清单没有 steps: ${path}`)
+  }
+  return doc as unknown as ScenarioManifest
+}
+
+function loadStep(step: Step, dir: string): LoadedStep {
+  if (step.type === 'llm') {
+    // ★ manifest 里是 snake_case（面向非程序员的声明式场景），
+    //   TS 侧是 camelCase。转换只在这一处发生。
+    const llm = step as LLMStep & {
+      schema_ref?: string
+      prompt_ref?: string
+      schema_name?: string
+    }
+
+    const schemaRef = llm.schemaRef ?? llm.schema_ref
+    const promptRef = llm.promptRef ?? llm.prompt_ref
+    const schemaName = llm.schemaName ?? llm.schema_name
+
+    // schema
+    let schema: JSONSchema
+    if (schemaRef) {
+      const p = resolve(dir, schemaRef)
+      const txt = readMaybe(p)
+      if (txt === null) throw new Error(`schema 文件不存在: ${p}`)
+      schema = JSON.parse(txt) as JSONSchema
+    } else if (llm.schema) {
+      schema = llm.schema
+    } else {
+      throw new Error(`LLM 步骤「${llm.id}」既没有 schema 也没有 schema_ref`)
+    }
+
+    // prompt
+    let prompt: string
+    if (promptRef) {
+      const p = resolve(dir, promptRef)
+      const txt = readMaybe(p)
+      if (txt === null) throw new Error(`prompt 模板不存在: ${p}`)
+      prompt = txt
+    } else {
+      prompt = llm.user ?? ''
+    }
+
+    // 业务规则
+    const rules: CompiledRule[] = (llm.businessRules ?? []).map((r) => {
+      const src = typeof r.check === 'string' ? r.check : r.check.toString()
+      const compiled = compileRule(r.id, src)
+      compiled.description = r.description ?? ''
+      return compiled
+    })
+
+    const {
+      schema_ref: _sr,
+      prompt_ref: _pr,
+      schema_name: _sn,
+      ...rest
+    } = llm
+    return {
+      ...rest,
+      schema,
+      schemaName,
+      resolvedSchema: schema,
+      resolvedPrompt: prompt,
+      businessRules: rules,
+    } as LoadedLLMStep
+  }
+
+  return step
+}
+
+// ─────────────────────────────────────────────────────────────
+// 场景路由
+// ─────────────────────────────────────────────────────────────
+
+/**
+ * 按触发词把用户输入路由到场景。
+ *
+ * ★ 匹配规则：**最长触发词优先**。
+ *   简单遍历会让「简历」抢走「简历改写」，而后者才是用户真正想要的。
+ */
+export function routeScenario(
+  scenarios: { manifest: ScenarioManifest }[],
+  input: string,
+): ScenarioManifest | null {
+  const text = input.toLowerCase()
+  let best: { s: ScenarioManifest; len: number } | null = null
+
+  for (const { manifest } of scenarios) {
+    for (const trig of manifest.triggers ?? []) {
+      const t = trig.toLowerCase()
+      if (!text.includes(t)) continue
+      if (!best || t.length > best.len) {
+        best = { s: manifest, len: t.length }
+      }
+    }
+  }
+  return best?.s ?? null
+}

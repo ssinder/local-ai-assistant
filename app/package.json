@@ -1,0 +1,13 @@
+{
+  "name": "local-ai-assistant",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "本地 AI 助手 —— 编排层",
+  "scripts": {
+    "test": "node --experimental-strip-types ../scripts/test_runner.ts"
+  },
+  "dependencies": {
+    "yaml": "^2.9.1"
+  }
+}

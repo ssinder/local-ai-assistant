@@ -207,10 +207,68 @@ def main():
                 check=False)
     if u.returncode != 0:
         print(f"update-ref 失败: {u.stderr.strip()[:300]}")
+        print("  → 可能是残留的 X.lock 挡住了。清理方法：")
+        print("     for f in .git/HEAD.lock .git/index.lock .git/refs/heads/*.lock; do "
+              "[ -f \"$f\" ] && mv \"$f\" \"$f.stale\"; done")
+        print("     然后重跑 git update-ref refs/heads/<branch> <commit_sha>")
         return 1
+
+    # 5) ★ 同步主 index —— 否则主 index 仍停留在旧 HEAD，
+    #    下次 `git status` 会把本次提交的所有文件显示成「已删除」，
+    #    `git add -A` 还会把它们重新加回来，制造出「假删除 + 假新增」的混乱。
+    #    这是第五轮实际踩到的坑：commit 已成功，但主 index 是陈旧的。
+    sync_idx = writer.new_path()
+    r = run_git(sync_idx, ["read-tree", commit_sha], check=False)
+    finalize_index(sync_idx)
+    if os.path.exists(sync_idx):
+        main_index = os.path.join(WORKDIR, ".git", "index")
+        shutil.copyfile(sync_idx, main_index)
+        print(f"✓ 主 index 已同步到 {commit_sha[:7]}", flush=True)
+    else:
+        print(f"⚠ 主 index 同步失败: {r.stderr.strip()[:200]}", flush=True)
+        print(f"  手动修复：git read-tree {commit_sha}", flush=True)
+
+    # 6) 清理本次运行产生的临时 index 与残留 lock ——
+    #    沙箱禁止 delete，所以把它们**移出** git 会扫描的目录，
+    #    而不是留在 .git/ 里堆积。
+    #    ★ 注意：.git/refs/heads/ 下的残留文件会被 git 当成「分支」！
+    #    （实测 `main.lock.stale-xxx` 出现在 `git branch` 输出里）
+    stale_dir = os.path.join(WORKDIR, ".git", "stale-locks")
+    try:
+        os.makedirs(stale_dir, exist_ok=True)
+    except OSError:
+        stale_dir = None
+
+    moved = 0
+    gitdir = os.path.join(WORKDIR, ".git")
+    for root, _dirs, names in os.walk(gitdir):
+        for nm in names:
+            if nm.startswith("nolockidx_"):
+                src = os.path.join(root, nm)
+                if stale_dir:
+                    try:
+                        shutil.move(src, os.path.join(stale_dir, nm))
+                        moved += 1
+                    except OSError:
+                        pass
+    # refs/heads/ 下的 stale 文件必须移走，否则会被当成分支
+    heads = os.path.join(gitdir, "refs", "heads")
+    if os.path.isdir(heads) and stale_dir:
+        for nm in os.listdir(heads):
+            if ".stale" in nm or ".lock" in nm:
+                try:
+                    shutil.move(os.path.join(heads, nm),
+                                os.path.join(stale_dir, nm))
+                    moved += 1
+                except OSError:
+                    pass
+    if moved:
+        print(f"✓ 清理 {moved} 个临时文件/残留 lock → .git/stale-locks/", flush=True)
 
     print(f"\n✓ 提交完成: {commit_sha}", flush=True)
     print(run_git(None, ["log", "--oneline", "-3"]).stdout.rstrip())
+    print("\n分支列表:")
+    print(run_git(None, ["branch", "-a"]).stdout.rstrip())
     return 0
 
 

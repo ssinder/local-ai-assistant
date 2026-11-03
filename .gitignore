@@ -16,6 +16,8 @@ models/
 tmp/
 *.tmp
 .*.swp
+# 测试用的临时目录（编排层端到端测试用）
+/.tmp-test/
 
 # 沙箱/工具链产生的随机名临时文件（8 字符、4 字节、内容为环境标记）
 # ⚠️ gitignore 的 ? 会匹配 /，用通配符排除会误伤正常的目录名与文件，
@@ -75,6 +77,9 @@ tmp/
 
 # git 提交绕过脚本产生的临时 index
 /.git/nolockidx_*
+# 被挪出 git 扫描目录的残留 lock / stale 文件
+# ★ .git/refs/heads/ 下的残留会被 git 当成「分支」，必须挪走
+/.git/stale-locks/
 # Node
 node_modules/
 app/dist/

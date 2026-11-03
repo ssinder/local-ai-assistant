@@ -1,0 +1,620 @@
+/**
+ * 编排执行器 —— 把场景包的声明式步骤真正跑起来
+ *
+ * 【设计立场：为什么模型不参与流程控制】
+ *
+ * 第一性原理：这个产品要给**电脑小白**用。小白最怕的是「它有时候会乱来」。
+ * 而让模型决定下一步该做什么，恰恰是「乱来」的最大来源。
+ *
+ * 所以流程完全由 manifest 声明：
+ *   - script 步骤 → 确定性工具（读文件、写文件、正则抽取…）
+ *   - llm 步骤   → 约束解码 + 四层守卫，失败就重试，重试仍失败就报错
+ *   - branch 步骤 → 基于**上一步的结构化输出**做确定判断
+ *
+ * 模型唯一被允许「自由」的地方是它负责的那一步的**内容**，
+ * 而非**流程**。这是整个方案可靠性的来源。
+ *
+ * 【失败处理的三条铁律】
+ *
+ *   ① 校验不通过 → 回灌错误原因重试（最多 N 次），错误信息要具体到字段
+ *   ② 重试耗尽   → 返回明确错误，**绝不返回「部分成功」的空壳**
+ *   ③ 脚本步骤失败 → 立刻中止（脚本是确定性的，失败就是真失败）
+ *
+ * 【上游上下文】
+ *
+ * 业务规则需要跨步骤校验（"改写后工作经历条数 == 抽取出的条数"），
+ * 所以每一步执行时都要把上游步骤的输出组装成 ctx.upstream 传进去。
+ * 这是「空值传播塌陷检测」能工作的前提 ——
+ * 它需要拿 raw_text（步骤 1 的输出）去对照步骤 2 的结果。
+ */
+
+import {
+  guardStructured,
+  issuesToPrompt,
+  type ValidationIssue,
+} from './guard.ts'
+import { parseLooseJSON, stripCodeFence } from './model-compat.ts'
+import type { LLMClient } from './llm.ts'
+import type {
+  BranchStep,
+  LLMStep,
+  RunResult,
+  ScriptStep,
+  StepResult,
+} from './types'
+import type {
+  LoadedLLMStep,
+  LoadedScenario,
+  LoadedStep,
+  TemplateVars,
+} from './manifest-loader.ts'
+import { renderTemplate } from './manifest-loader.ts'
+
+// ─────────────────────────────────────────────────────────────
+// 类型
+// ─────────────────────────────────────────────────────────────
+
+/**
+ * 脚本工具注册表 —— 确定性能力的提供方
+ *
+ * 键名与 manifest 里的 `tool:` 对应。
+ * 实现在 Rust 侧（app/src-tauri/src/），这里只定义契约。
+ */
+export interface ScriptTool {
+  (args: Record<string, unknown>, ctx: ScriptToolContext): Promise<unknown>
+}
+
+export interface ScriptToolContext {
+  /** 已授权目录 */
+  grantedPaths: string[]
+  /** 需要用户确认 */
+  confirm?: (question: string, options: string[]) => Promise<string>
+  onProgress?: (msg: string, detail?: string) => void
+}
+
+export interface RunnerOptions {
+  /** LLM 客户端（结构化步骤用） */
+  llm: LLMClient
+  /** 脚本工具注册表 */
+  tools: Record<string, ScriptTool>
+  /** 运行时输入（对应 {{input.xxx}}） */
+  input?: Record<string, unknown>
+  /** 输出参数（对应 {{output.xxx}}） */
+  output?: Record<string, unknown>
+  /** 权限 */
+  grantedPaths?: string[]
+  confirm?: (question: string, options: string[]) => Promise<string>
+  onProgress?: (msg: string, detail?: string) => void
+  /** 单个 LLM 步骤的最大重试次数 */
+  maxRetries?: number
+}
+
+export interface RunnerEvent {
+  type: 'step_start' | 'step_ok' | 'step_fail' | 'step_retry' | 'scenario_end'
+  stepId?: string
+  message?: string
+  detail?: string
+}
+
+// ─────────────────────────────────────────────────────────────
+// 执行器
+// ─────────────────────────────────────────────────────────────
+
+export class Runner {
+  private opts: Required<Omit<RunnerOptions, 'confirm' | 'onProgress'>> & {
+    confirm?: RunnerOptions['confirm']
+    onProgress?: RunnerOptions['onProgress']
+  }
+
+  constructor(options: RunnerOptions) {
+    this.opts = {
+      llm: options.llm,
+      tools: options.tools ?? {},
+      input: options.input ?? {},
+      output: options.output ?? {},
+      grantedPaths: options.grantedPaths ?? [],
+      maxRetries: options.maxRetries ?? 2,
+      confirm: options.confirm,
+      onProgress: options.onProgress,
+    }
+  }
+
+  /**
+   * 执行整个场景。
+   *
+   * @param onEvent 事件回调（UI 用来显示进度）
+   */
+  async run(
+    scenario: LoadedScenario,
+    onEvent?: (e: RunnerEvent) => void,
+  ): Promise<RunResult> {
+    const t0 = Date.now()
+    const emit = (e: RunnerEvent) => {
+      try {
+        onEvent?.(e)
+      } catch {
+        /* UI 回调异常不能影响主流程 */
+      }
+      this.opts.onProgress?.(e.message ?? '', e.detail)
+    }
+
+    // 步骤输出登记表 —— 同时服务于模板渲染和 ctx.upstream
+    const stepValues: Record<string, unknown> = {}
+    const stepOutputs: Record<string, string> = {}
+    const results: StepResult[] = []
+
+    // 执行队列 —— branch 步骤会改写它
+    const queue: LoadedStep[] = [...scenario.steps]
+    let cursor = 0
+    let guard = 0
+
+    while (cursor < queue.length) {
+      if (++guard > 1000) {
+        return this.fail(
+          scenario,
+          results,
+          t0,
+          'RUNNER_LOOP',
+          '场景步骤超过 1000 次，可能是 branch 形成了死循环',
+        )
+      }
+
+      const step = queue[cursor]!
+      const stepId = step.id
+      emit({ type: 'step_start', stepId, message: `开始步骤 ${stepId}` })
+
+      const res = await this.runStep(step, scenario, stepValues, stepOutputs, emit)
+      results.push(res)
+
+      if (!res.ok) {
+        emit({
+          type: 'step_fail',
+          stepId,
+          message: `步骤 ${stepId} 失败`,
+          detail: res.error?.message,
+        })
+        return {
+          scenarioId: scenario.manifest.id,
+          ok: false,
+          steps: results,
+          error: res.error,
+          totalLatencyMs: Date.now() - t0,
+        }
+      }
+
+      // 登记输出
+      stepValues[stepId] = res.value
+      if (step.output) stepOutputs[stepId] = step.output
+
+      emit({
+        type: 'step_ok',
+        stepId,
+        message: `步骤 ${stepId} 完成`,
+        detail: `${res.latencyMs}ms${res.attempts > 1 ? `，重试 ${res.attempts - 1} 次` : ''}`,
+      })
+
+      // branch 步骤：改写队列
+      if (step.type === 'branch') {
+        const next = this.resolveBranch(step, res.value)
+        cursor = this.applyBranch(queue, step, cursor, next)
+        continue
+      }
+
+      cursor++
+    }
+
+    const last = results[results.length - 1]
+    emit({ type: 'scenario_end', message: '场景执行完成' })
+
+    return {
+      scenarioId: scenario.manifest.id,
+      ok: true,
+      steps: results,
+      finalValue: last?.value,
+      totalLatencyMs: Date.now() - t0,
+    }
+  }
+
+  // ── 单步执行 ───────────────────────────────────────────────
+
+  private async runStep(
+    step: LoadedStep,
+    scenario: LoadedScenario,
+    stepValues: Record<string, unknown>,
+    stepOutputs: Record<string, string>,
+    emit: (e: RunnerEvent) => void,
+  ): Promise<StepResult> {
+    const t0 = Date.now()
+    try {
+      if (step.type === 'script') {
+        const v = await this.runScript(step as ScriptStep, scenario, stepValues, stepOutputs)
+        return {
+          stepId: step.id,
+          ok: true,
+          value: v,
+          attempts: 1,
+          latencyMs: Date.now() - t0,
+          degraded: false,
+        }
+      }
+
+      if (step.type === 'branch') {
+        // branch 的判断依据来自 basedOn 指向的那一步的输出
+        const basedOn = (step as BranchStep).basedOn
+        const src = stepValues[basedOn.split('.')[0]!]
+        return {
+          stepId: step.id,
+          ok: true,
+          value: src,
+          attempts: 1,
+          latencyMs: Date.now() - t0,
+          degraded: false,
+        }
+      }
+
+      return await this.runLLM(step as LoadedLLMStep, scenario, stepValues, stepOutputs, emit)
+    } catch (e) {
+      return {
+        stepId: step.id,
+        ok: false,
+        error: { code: 'STEP_EXCEPTION', message: (e as Error).message },
+        attempts: 1,
+        latencyMs: Date.now() - t0,
+        degraded: false,
+      }
+    }
+  }
+
+  // ── 脚本步骤 ───────────────────────────────────────────────
+
+  private async runScript(
+    step: ScriptStep,
+    scenario: LoadedScenario,
+    stepValues: Record<string, unknown>,
+    stepOutputs: Record<string, string>,
+  ): Promise<unknown> {
+    const tool = this.opts.tools[step.tool]
+    if (!tool) {
+      throw new Error(
+        `未注册的工具「${step.tool}」—— 场景「${scenario.manifest.id}」的步骤「${step.id}」无法执行`,
+      )
+    }
+
+    // 权限门禁
+    if (step.requiresPermission && this.opts.confirm) {
+      const q = `步骤「${step.id}」需要${step.permission === 'write' ? '写入' : '访问'}：${
+        String(step.args?.path ?? '（未指定路径）')
+      }`
+      const ans = await this.opts.confirm(q, ['允许', '拒绝'])
+      if (ans !== '允许') {
+        throw new Error(`用户拒绝了步骤「${step.id}」的权限请求`)
+      }
+    }
+
+    // 模板渲染
+    const vars = this.buildVars(scenario, stepValues, stepOutputs)
+    const rendered: Record<string, unknown> = {}
+    const missing: string[] = []
+    for (const [k, v] of Object.entries(step.args ?? {})) {
+      if (typeof v === 'string') {
+        const r = renderTemplate(v, vars)
+        if (r.missing.length) missing.push(...r.missing)
+        rendered[k] = r.text
+      } else {
+        rendered[k] = v
+      }
+    }
+    if (missing.length) {
+      throw new Error(
+        `步骤「${step.id}」的模板变量未解析: ${missing.join('、')}\n` +
+        `  → 说明上游步骤没有产出这个变量，检查 manifest 的 output 命名。`,
+      )
+    }
+
+    return tool(rendered, {
+      grantedPaths: this.opts.grantedPaths,
+      confirm: this.opts.confirm,
+      onProgress: this.opts.onProgress,
+    })
+  }
+
+  // ── LLM 步骤 ───────────────────────────────────────────────
+
+  private async runLLM(
+    step: LoadedLLMStep,
+    scenario: LoadedScenario,
+    stepValues: Record<string, unknown>,
+    stepOutputs: Record<string, string>,
+    emit: (e: RunnerEvent) => void,
+  ): Promise<StepResult> {
+    const t0 = Date.now()
+
+    // 1) 渲染 prompt
+    const vars = this.buildVars(scenario, stepValues, stepOutputs)
+    const rendered = renderTemplate(step.resolvedPrompt || step.user || '', vars)
+    if (rendered.missing.length) {
+      throw new Error(
+        `步骤「${step.id}」的 prompt 模板变量未解析: ${rendered.missing.join('、')}\n` +
+        `  → 检查 manifest 的 input/output 声明与上游步骤的 output 名。`,
+      )
+    }
+
+    // 2) 组装 ctx.upstream —— 跨步骤业务校验的输入
+    const upstream: Record<string, unknown> = {}
+    for (const [stepId, outName] of Object.entries(stepOutputs)) {
+      upstream[outName] = stepValues[stepId]
+    }
+    // 原始输入也放进 upstream —— 业务规则常要拿它做交叉检测
+    Object.assign(upstream, this.opts.input)
+    const ctx = { upstream }
+
+    // 3) 调用 + 守卫 + 重试
+    let attempts = 0
+    let lastIssues: ValidationIssue[] = []
+    let lastErr = ''
+
+    for (let attempt = 0; attempt <= this.opts.maxRetries; attempt++) {
+      attempts = attempt + 1
+      const user =
+        attempt === 0
+          ? rendered.text
+          : `${rendered.text}\n\n${issuesToPrompt(lastIssues)}\n${lastErr}`
+
+      if (attempt > 0) {
+        emit({
+          type: 'step_retry',
+          stepId: step.id,
+          message: `步骤 ${step.id} 第 ${attempt} 次重试`,
+          detail: lastIssues.map((i) => i.message).join('; ').slice(0, 200),
+        })
+      }
+
+      const r = await this.opts.llm.chat({
+        system: step.system,
+        user,
+        schema: step.resolvedSchema,
+        schemaName: step.schemaName,
+        temperature: step.temperature,
+        maxTokens: step.maxTokens,
+      })
+
+      if (!r.ok) {
+        lastErr = r.error ?? '未知错误'
+        lastIssues = [{ path: '$', message: lastErr, level: 'error' }]
+        continue
+      }
+
+      // ★★ 关键：不要直接用 llm.ts 里 JSON.parse 的结果。
+      //   小模型会输出 ```json ... ``` 包裹（实测 MiniCPM5 系必现），
+      //   直接 parse 会抛错。guardStructured 也只认裸 JSON。
+      //   → 统一在这里剥离代码块后再交给守卫层。
+      const cleaned = stripCodeFence(r.content)
+      const guarded = guardStructured(
+        cleaned,
+        step.resolvedSchema,
+        step.businessRules as never,
+        ctx,
+      )
+      if (!guarded.ok) {
+        lastIssues = guarded.issues.length
+          ? guarded.issues
+          : [{ path: '$', message: '校验未通过', level: 'error' }]
+        lastErr = lastIssues.map((i) => i.message).join('; ')
+        continue
+      }
+
+      return {
+        stepId: step.id,
+        ok: true,
+        value: guarded.value,
+        attempts,
+        latencyMs: Date.now() - t0,
+        degraded: false,
+      }
+    }
+
+    return {
+      stepId: step.id,
+      ok: false,
+      error: {
+        code: 'VALIDATION_FAILED',
+        message:
+          `步骤「${step.id}」重试 ${this.opts.maxRetries} 次仍未通过校验。\n` +
+          `最后一次的问题：\n` +
+          lastIssues.map((i) => `  - ${i.path}: ${i.message}`).join('\n') +
+          (lastErr ? `\n模型返回：${lastErr.slice(0, 300)}` : ''),
+      },
+      attempts,
+      latencyMs: Date.now() - t0,
+      degraded: false,
+    }
+  }
+
+  // ── branch ────────────────────────────────────────────────
+
+  /**
+   * 解析分支条件。
+   *
+   * ★ basedOn 支持两种写法：
+   *   basedOn: judge         → 用 judge 这一步的**整体输出**做判断
+   *   basedOn: judge.匹配    → 用 judge 输出里的**某个字段**做判断（更常用）
+   *
+   * ★★★ 匹配顺序：先按**原始字符串**精确匹配，再做归一化。
+   *
+   *   这点很关键 —— 归一化表里 '是'/'否' 会被映射成 'true'/'false'，
+   *   但 manifest 里 branches 的键往往就写着中文：
+   *       branches: { 是: yes_path, 否: no_path }
+   *   如果直接归一化再查表，'是' → 'true' → 查不到 → 落空 → 顺序执行两条路。
+   *   实测踩到：分支判断全部失效，两条路径都跑了一遍。
+   *
+   *   所以：原始值优先，命中不了才归一化。
+   */
+  private resolveBranch(step: BranchStep, value: unknown): string | null {
+    const raw = pickBranchValue(step, value)
+    const rawKey = rawToKey(raw)
+    if (rawKey !== null && rawKey in step.branches) return step.branches[rawKey]!
+
+    const normKey = truthyKey(raw)
+    if (normKey in step.branches) return step.branches[normKey]!
+
+    return step.branches.default ?? null
+  }
+
+  /**
+   * 应用一次分支跳转。
+   *
+   * ★ 语义：branch 之后的步骤是**互斥的并行路径**。
+   *   选中 yes_path 后，no_path 那一整段都不应该执行。
+   *
+   * ★ 路径边界的判定规则（声明式、无歧义）：
+   *   把 branch 之后、下一个 branch 之前的这一段叫「候选区」。
+   *   候选区里所有被任何 branch 声明过的目标，按其在队列中的先后顺序排列：
+   *       yes_path, no_path
+   *   每个目标**拥有**从它自己到下一个目标之前的全部步骤。
+   *   最后一个目标拥有到候选区末尾。
+   *
+   *   于是 yes_path 拥有 [yes_path, no_path) 这段，no_path 拥有 [no_path, 区末)。
+   *   选中谁就只执行谁那段。
+   */
+  private applyBranch(
+    queue: LoadedStep[],
+    branchStep: BranchStep,
+    cursor: number,
+    target: string | null,
+  ): number {
+    if (!target) {
+      // 没有匹配到任何分支 → 没有 default 定义就顺序继续
+      return cursor + 1
+    }
+
+    const targetIdx = queue.findIndex((s) => s.id === target)
+    if (targetIdx < 0) {
+      throw new Error(
+        `分支指向了不存在的步骤「${target}」（可跳转的步骤: ${queue.map((s) => s.id).join('、')}）`,
+      )
+    }
+
+    // 候选区：cursor 之后、下一个 branch 之前
+    let regionEnd = queue.length
+    for (let i = cursor + 1; i < queue.length; i++) {
+      if (queue[i]!.type === 'branch') {
+        regionEnd = i
+        break
+      }
+    }
+
+    // 候选区里所有被声明过的分支目标
+    const candidates = new Set<string>()
+    for (let i = cursor + 1; i < regionEnd; i++) {
+      const s = queue[i]!
+      if (s.type === 'branch') {
+        for (const t of Object.values(s.branches)) candidates.add(t)
+      }
+    }
+    // 当前 branch 自己声明的目标也算
+    for (const t of Object.values(branchStep.branches)) candidates.add(t)
+
+    // 按在队列中的位置排序
+    const ordered = [...candidates]
+      .map((id) => ({ id, idx: queue.findIndex((s) => s.id === id) }))
+      .filter((x) => x.idx >= cursor + 1 && x.idx < regionEnd)
+      .sort((a, b) => a.idx - b.idx)
+
+    // 选中目标拥有的区间
+    const selPos = ordered.findIndex((x) => x.id === target)
+    const selStart = ordered[selPos]?.idx ?? targetIdx
+    const selEnd = selPos >= 0 && selPos + 1 < ordered.length ? ordered[selPos + 1]!.idx : regionEnd
+
+    const selected = queue.slice(selStart, selEnd)
+    const rest = [
+      ...queue.slice(0, cursor + 1),
+      ...queue.slice(regionEnd),
+    ]
+
+    // ★★★ 重排队列时**必须保持 cursor 的语义不变**。
+    //   把选中路径插到 cursor 之前会致「已经跑过的 judge 被重新执行」，
+    //   形成死循环（实测：yes_path 被重复执行上千次）。
+    //
+    //   正确做法：把选中路径**替换掉** cursor+1..regionEnd 这一段，
+    //   cursor 原地不动，下一步就是选中路径的第一段。
+    const head = queue.slice(0, cursor + 1)
+    const tail = queue.slice(regionEnd)
+    queue.length = 0
+    queue.push(...head, ...selected, ...tail)
+    return cursor + 1
+  }
+
+  // ── 辅助 ──────────────────────────────────────────────────
+
+  private buildVars(
+    scenario: LoadedScenario,
+    stepValues: Record<string, unknown>,
+    stepOutputs: Record<string, string>,
+  ): TemplateVars {
+    return {
+      input: this.opts.input,
+      stepOutputs,
+      stepValues,
+      output: this.opts.output,
+    }
+  }
+
+  private fail(
+    scenario: LoadedScenario,
+    steps: StepResult[],
+    t0: number,
+    code: string,
+    message: string,
+  ): RunResult {
+    return {
+      scenarioId: scenario.manifest.id,
+      ok: false,
+      steps,
+      error: { code, message },
+      totalLatencyMs: Date.now() - t0,
+    }
+  }
+}
+
+/**
+ * 原始值的字符串键 —— null 表示无法作为键使用
+ *
+ * 保留原样（不归一化），供 resolveBranch 做第一轮精确匹配。
+ */
+function rawToKey(v: unknown): string | null {
+  if (v === null || v === undefined) return null
+  if (typeof v === 'boolean') return String(v)
+  if (typeof v === 'number') return String(v)
+  if (Array.isArray(v)) return v.length ? 'true' : 'empty'
+  const s = String(v).trim()
+  return s === '' ? null : s
+}
+
+/** 把任意值映射成 branch 的键 */
+function truthyKey(v: unknown): string {
+  if (v === true) return 'true'
+  if (v === false) return 'false'
+  if (v === null || v === undefined) return 'empty'
+  if (Array.isArray(v)) return v.length ? 'true' : 'empty'
+  const s = String(v).trim()
+  if (s === '') return 'empty'
+  if (['true', '1', 'yes', '是', '高', 'pass'].includes(s.toLowerCase())) return 'true'
+  if (['false', '0', 'no', '否', '低', 'fail'].includes(s.toLowerCase())) return 'false'
+  return s
+}
+
+/**
+ * 按 basedOn 取出用于判断的值。
+ *
+ *   basedOn: judge        → 整个输出（对象本身）
+ *   basedOn: judge.匹配   → 输出里的「匹配」字段
+ */
+function pickBranchValue(step: BranchStep, value: unknown): unknown {
+  const dot = step.basedOn.indexOf('.')
+  if (dot < 0) return value
+  const field = step.basedOn.slice(dot + 1)
+  if (value && typeof value === 'object') {
+    return (value as Record<string, unknown>)[field]
+  }
+  return undefined
+}

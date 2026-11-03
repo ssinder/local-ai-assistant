@@ -20,12 +20,16 @@
  *     中 "description" 出现 0 次，schema 只被转成 GBNF 语法约束，描述文字永远不会
  *     进入模型上下文（实测：带 2000+ token schema 的请求，prompt eval 仅 13 token）。
  *     → 必须由代码把 description 渲染进 prompt（见 schema-prompt.ts）
+ *  8. ★★ 解析结构化输出必须用 parseLooseJSON 而不是 JSON.parse ——
+ *     MiniCPM5 系在无 GBNF 约束时输出 ```json ... ``` 包裹，
+ *     直接 JSON.parse 会把「模型答对了」误判成失败（实测踩坑）。
  */
 
 import type { JSONSchema } from './types'
 // 注：这里用 .ts 后缀是为了让 node --experimental-strip-types 能直接跑测试；
 // Vite/TS 编译器同样接受该写法。
 import { appendFieldNotes, hasSemanticNotes } from './schema-prompt.ts'
+import { parseLooseJSON } from './model-compat.ts'
 
 /**
  * 模型档位 —— 决定默认温度与默认 token 预算
@@ -238,12 +242,16 @@ export class LLMClient {
       }
 
       // 结构化输出：解析并校验
+      // ★ 用 parseLooseJSON 而不是 JSON.parse ——
+      //   MiniCPM5 系在无 GBNF 约束时习惯输出 ```json ... ```，
+      //   直接 JSON.parse 会抛「JSON 解析失败」，把「模型其实答对了」误判成失败。
       if (opts.schema) {
-        try {
-          result.value = JSON.parse(content)
-        } catch (e) {
+        const parsed = parseLooseJSON(content)
+        if (parsed === null) {
           result.ok = false
-          result.error = `JSON 解析失败: ${(e as Error).message}; 原始输出: ${content.slice(0, 200)}`
+          result.error = `JSON 解析失败: 原始输出: ${content.slice(0, 200)}`
+        } else {
+          result.value = parsed
         }
       }
       return result
