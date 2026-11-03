@@ -74,6 +74,16 @@ tmp/
 /xd0jyk_m
 /xinb9j4v
 /yduvuyyq
+/doer7jka
+/edk9ipio
+/kccgb9w6
+/lem2u8u8
+/mc15uugm
+/no_zjofd
+/o5n32hpc
+/oolu5i6i
+/x5m6q5re
+/zs4hm5is
 
 # git 提交绕过脚本产生的临时 index
 /.git/nolockidx_*
@@ -88,6 +98,10 @@ app/.vite/
 # Rust / Tauri
 app/src-tauri/target/
 app/src-tauri/gen/
+# ★ llama.cpp 运行时二进制（40MB，含 .dylib/.dll）
+#   不进版本库 —— 由 scripts/setup_sidecar_binaries.py 按平台下载/拷贝，
+#   打包时通过 tauri.conf.json 的 resources 打进安装包
+app/src-tauri/binaries/
 
 # 系统
 .DS_Store

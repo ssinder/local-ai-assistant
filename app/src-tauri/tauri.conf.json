@@ -1,0 +1,38 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "本地 AI 助手",
+  "version": "0.1.0",
+  "identifier": "com.localai.assistant",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:5173",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "本地 AI 助手",
+        "width": 1100,
+        "height": 760,
+        "minWidth": 900,
+        "minHeight": 600,
+        "resizable": true,
+        "fullscreen": false
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; connect-src 'self' http://127.0.0.1:* ipc: http://ipc.localhost; img-src 'self' data: asset: http://asset.localhost; style-src 'self' 'unsafe-inline'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["dmg", "nsis", "app"],
+    "icon": ["icons/icon.png"],
+    "resources": ["binaries/*"],
+    "copyright": "Local AI Assistant",
+    "category": "Productivity",
+    "shortDescription": "完全离线运行的本地 AI 助手",
+    "longDescription": "基于本地大模型的桌面助手，数据不出本机。"
+  }
+}

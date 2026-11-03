@@ -71,59 +71,26 @@ pub struct SidecarManager {
     status: Mutex<SidecarStatus>,
 }
 
-impl SidecarManager {
-    pub fn new() -> Self {
-        Self {
-            child: Mutex::new(None),
-            config: Mutex::new(None),
-            status: Mutex::new(SidecarStatus {
-                running: false,
-                pid: None,
-                port: 0,
-                model: None,
-                tier: HardwareTier::Standard,
-                backend: Backend::Cpu,
-                last_error: None,
-                last_error_code: None,
-            }),
-        }
-    }
-
-    /// sidecar 二进制的完整路径（Tauri 会在打包时放到资源目录）
-    fn resolve_binary(app: &tauri::AppHandle) -> Result<PathBuf, String> {
-        let resource_dir = app
-            .path()
-            .resource_dir()
-            .map_err(|e| format!("无法定位资源目录: {e}"))?;
-        let exe = if cfg!(target_os = "windows") {
-            "llama-server.exe"
-        } else {
-            "llama-server"
-        };
-        Ok(resource_dir.join("binaries").join(exe))
-    }
-
-    /// 启动 llama-server
-    pub async fn start(&self, app: &tauri::AppHandle, cfg: SidecarConfig) -> Result<SidecarStatus, String> {
-        // 已有实例则先停掉
-        self.stop().await;
-
-        // 端口检查
-        if !port_available(cfg.port) {
-            let msg = format!("端口 {} 已被占用，请释放后重试", cfg.port);
-            self.set_error("PORT_CONFLICT", &msg);
-            return Err(msg);
-        }
-
-        let binary = Self::resolve_binary(app)?;
-        if !binary.exists() {
-            let msg = format!("推理引擎不存在: {}", binary.display());
-            self.set_error("MODEL_LOAD_FAILED", &msg);
-            return Err(msg);
-        }
-
-        let mut args: Vec<String> = vec![
-            "--model".into(),
+    /// ★★★ 构造 llama-server 的启动参数（纯函数，可独立测试）★★★
+    ///
+    /// ## 为什么要抽成纯函数
+    ///
+    /// 原来这些参数是直接写在 `start()` 里的 `vec![...]` 字面量。
+    /// 后果是：**参数拼错、漏掉、顺序错了都没人发现** ——
+    ///
+    /// 只有真正把 llama-server 跑起来才知道不对，而那时已经太晚了
+    /// （要下载模型、要 60 秒健康检查、要手动点按钮）。
+    ///
+    /// 抽成纯函数后，`cargo test` 就能断言：
+    ///   - `--api-key` 一定在（少了 → 401）
+    ///   - `--parallel` 一定跟着档位走（多了 → 8GB 机器 OOM）
+    ///   - `--reasoning off` 一定在（少了 → 思考 3907 字、content 为空）
+    ///   - `--cors-origins` 一定不是 `*`
+    ///
+    /// 这就是「让可测成为模块划分的约束」——
+    /// 不是「为了写测试而改结构」，而是「改结构让它变得可测」。
+    pub fn build_llama_args(cfg: &SidecarConfig) -> Vec<String> {
+        let mut args: Vec<String> = vec![        "--model".into(),
             cfg.model_path.to_string_lossy().to_string(),
             "--host".into(),
             "127.0.0.1".into(),
@@ -174,19 +141,90 @@ impl SidecarManager {
             args.push(cfg.memory_margin_mb.to_string());
         }
 
-        // ★ 注意：以下参数刻意不加
-        //   --tools   会开启 exec_shell_command，绕过沙箱
-        //   --props   允许运行时改全局参数（虽然实测未启用时不可写，但不应依赖这个默认值）
-        //   --api-key 之外的鉴权手段不需要
+        args
+    }
 
-        let mut cmd = Command::new(&binary);
-        cmd.args(&args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            // ★ 必须捕获 stderr：Vulkan 显存不足时 llama-server 直接报错退出，
-            //   错误原文只在 stderr 里。丢掉它用户只能看到「启动超时」。
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+    /// 取得某个 flag 的下一个参数值
+    ///
+    /// ★ 只在测试里用 —— 生产代码不需要「读回参数」的能力。
+    ///   加 `cfg(test)` 是为了让「这个 helper 只服务于断言」这件事在类型上可见。
+    #[cfg(test)]
+    fn arg_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+        args.iter()
+            .position(|a| a == flag)
+            .and_then(|i| args.get(i + 1))
+            .map(|s| s.as_str())
+    }
+
+    /// 是否存在某个 flag
+    #[cfg(test)]
+    fn has_flag(args: &[String], flag: &str) -> bool {
+        args.iter().any(|a| a == flag)
+    }
+
+
+impl SidecarManager {
+    pub fn new() -> Self {
+        Self {
+            child: Mutex::new(None),
+            config: Mutex::new(None),
+            status: Mutex::new(SidecarStatus {
+                running: false,
+                pid: None,
+                port: 0,
+                model: None,
+                tier: HardwareTier::Standard,
+                backend: Backend::Cpu,
+                last_error: None,
+                last_error_code: None,
+            }),
+        }
+    }
+
+    /// sidecar 二进制的完整路径（Tauri 会在打包时放到资源目录）
+    fn resolve_binary(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+        let resource_dir = app
+            .path()
+            .resource_dir()
+            .map_err(|e| format!("无法定位资源目录: {e}"))?;
+        let exe = if cfg!(target_os = "windows") {
+            "llama-server.exe"
+        } else {
+            "llama-server"
+        };
+        Ok(resource_dir.join("binaries").join(exe))
+    }
+
+
+/// 启动 llama-server
+pub async fn start(&self, app: &tauri::AppHandle, cfg: SidecarConfig) -> Result<SidecarStatus, String> {
+    // 已有实例则先停掉
+    self.stop().await;
+
+    // 端口检查
+    if !port_available(cfg.port) {
+        let msg = format!("端口 {} 已被占用，请释放后重试", cfg.port);
+        self.set_error("PORT_CONFLICT", &msg);
+        return Err(msg);
+    }
+
+    let binary = Self::resolve_binary(app)?;
+    if !binary.exists() {
+        let msg = format!("推理引擎不存在: {}", binary.display());
+        self.set_error("MODEL_LOAD_FAILED", &msg);
+        return Err(msg);
+    }
+
+    let args = build_llama_args(&cfg);
+
+    let mut cmd = Command::new(&binary);
+    cmd.args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        // ★ 必须捕获 stderr：Vulkan 显存不足时 llama-server 直接报错退出，
+        //   错误原文只在 stderr 里。丢掉它用户只能看到「启动超时」。
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
 
         // macOS: 避免 App Nap 降低推理进程优先级
         #[cfg(target_os = "macos")]
@@ -257,6 +295,18 @@ impl SidecarManager {
 
     pub fn status(&self) -> SidecarStatus {
         self.status.lock().unwrap().clone()
+    }
+
+    /// ★ 当前的 API Key —— 前端需要它才能调 LLM
+    ///
+    /// 没有这个就拿不到 key，引擎启动后前端无从连接。
+    pub fn api_key(&self) -> String {
+        self.config
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|c| c.api_key.clone())
+            .unwrap_or_default()
     }
 
     fn set_error(&self, code: &str, msg: &str) {
@@ -446,4 +496,136 @@ static SIDECAR_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::On
 
 pub fn sidecar_lock() -> &'static tokio::sync::Mutex<()> {
     SIDECAR_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg_for(tier: HardwareTier) -> SidecarConfig {
+        SidecarConfig {
+            model_path: PathBuf::from("/tmp/model.gguf"),
+            port: 8310,
+            api_key: "test-key".into(),
+            tier,
+            backend: Backend::Cpu,
+            app_origin: "tauri://localhost".into(),
+            template_path: None,
+            memory_margin_mb: 512,
+        }
+    }
+
+    // ── 启动参数 ─────────────────────────────────────────────
+    //
+    // ★ 这一组测试的价值：把「实测得出的结论」变成断言。
+    //   之前这些参数是硬编码的字面量，没有任何东西守着它们 ——
+    //   有人重构时删掉 --api-key 或 --reasoning off，测试全绿，
+    //   但用户会遇到 401 或「回答为空」。
+
+    /// ★ 鉴权必须有 —— 实测无 key 返回 401
+    #[test]
+    fn always_passes_api_key() {
+        let args = build_llama_args(&cfg_for(HardwareTier::Standard));
+        assert_eq!(arg_value(&args, "--api-key"), Some("test-key"));
+    }
+
+    /// ★ CORS 必须收窄 —— llama-server 默认是 `*`
+    #[test]
+    fn cors_is_never_wildcard() {
+        let args = build_llama_args(&cfg_for(HardwareTier::Standard));
+        let cors = arg_value(&args, "--cors-origins").unwrap();
+        assert_ne!(cors, "*", "CORS 不能是通配符");
+        assert_eq!(cors, "tauri://localhost");
+    }
+
+    /// ★★★ 思考必须关闭 —— 这是实测踩过的最痛的坑
+    ///   不加 --reasoning off：reasoning 3907 字 / content 为空 / 耗时 5.82s
+    #[test]
+    fn reasoning_is_always_off() {
+        let args = build_llama_args(&cfg_for(HardwareTier::Standard));
+        assert_eq!(arg_value(&args, "--reasoning"), Some("off"));
+    }
+
+    /// ★ 内置 WebUI 是攻击面 —— 必须禁用
+    #[test]
+    fn webui_is_disabled() {
+        let args = build_llama_args(&cfg_for(HardwareTier::Standard));
+        assert!(has_flag(&args, "--no-webui"));
+    }
+
+    /// ★ 只监听回环地址
+    #[test]
+    fn binds_loopback_only() {
+        let args = build_llama_args(&cfg_for(HardwareTier::Standard));
+        assert_eq!(arg_value(&args, "--host"), Some("127.0.0.1"));
+    }
+
+    /// ★★ 并发数必须跟着档位走 —— 8GB 机器多开会 OOM
+    #[test]
+    fn parallel_follows_tier() {
+        let minimal = build_llama_args(&cfg_for(HardwareTier::Minimal));
+        assert_eq!(arg_value(&minimal, "--parallel"), Some("1"));
+
+        let standard = build_llama_args(&cfg_for(HardwareTier::Standard));
+        assert_eq!(arg_value(&standard, "--parallel"), Some("1"));
+
+        let perf = build_llama_args(&cfg_for(HardwareTier::Performance));
+        assert_eq!(arg_value(&perf, "--parallel"), Some("2"));
+    }
+
+    /// ctx 必须跟着档位走
+    #[test]
+    fn ctx_follows_tier() {
+        for (tier, want) in [
+            (HardwareTier::Minimal, "4096"),
+            (HardwareTier::Standard, "8192"),
+            (HardwareTier::Performance, "16384"),
+        ] {
+            let args = build_llama_args(&cfg_for(tier));
+            assert_eq!(arg_value(&args, "--ctx-size"), Some(want));
+        }
+    }
+
+    /// ★ 刻意不加的参数 —— 加了就有安全/稳定性风险
+    #[test]
+    fn dangerous_flags_are_absent() {
+        let args = build_llama_args(&cfg_for(HardwareTier::Standard));
+        // --tools 会开启 exec_shell_command，绕过沙箱
+        assert!(!has_flag(&args, "--tools"));
+        // --props 允许运行时改全局参数
+        assert!(!has_flag(&args, "--props"));
+    }
+
+    /// 模型路径必须原样传给 llama-server
+    #[test]
+    fn model_path_is_passed_through() {
+        let mut c = cfg_for(HardwareTier::Standard);
+        c.model_path = PathBuf::from("/models/qwen3.5-2b-q4km.gguf");
+        let args = build_llama_args(&c);
+        assert_eq!(
+            arg_value(&args, "--model"),
+            Some("/models/qwen3.5-2b-q4km.gguf")
+        );
+    }
+
+    /// 模板文件不存在时不应传 --chat-template-file（传了会启动失败）
+    #[test]
+    fn missing_template_is_skipped() {
+        let mut c = cfg_for(HardwareTier::Standard);
+        c.template_path = Some(PathBuf::from("/nonexistent/template.jinja"));
+        let args = build_llama_args(&c);
+        assert!(!has_flag(&args, "--chat-template-file"));
+    }
+
+    /// LRU 内存余量在开启时要传
+    #[test]
+    fn memory_margin_is_passed_when_enabled() {
+        let args = build_llama_args(&cfg_for(HardwareTier::Standard));
+        assert_eq!(arg_value(&args, "--models-memory-margin"), Some("512"));
+
+        let mut c = cfg_for(HardwareTier::Standard);
+        c.memory_margin_mb = 0;
+        let args2 = build_llama_args(&c);
+        assert!(!has_flag(&args2, "--models-memory-margin"));
+    }
 }

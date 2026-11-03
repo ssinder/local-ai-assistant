@@ -1673,3 +1673,229 @@ fn eight_gb_never_gets_four_b_model() {
 >
 > → **铁律：任何写了但没跑过的东西，都不算完成。**
 >   不管是「我觉得这段 Rust 没问题」还是「这个函数逻辑很清楚」。
+
+---
+
+## 13. ★★★★ 第八轮：Rust 侧第一次「真的跑起来」
+
+第七轮把 `sidecar.rs` **编译**通过了 —— 但编译通过 ≠ 能跑。
+本轮的目标只有一个：**让 Rust 侧的 sidecar 真刀真枪地启动一次 llama-server。**
+
+结果：又挖出 **1 个静默逻辑 bug + 5 个编译错误**，并建成了一条**可重复执行**的端到端验证链路。
+
+### 13.1 本轮交付
+
+| 文件 | 变化 | 作用 |
+|---|---:|---|
+| `app/src-tauri/src/commands.rs` | 新建 | Tauri invoke 接口（13 个命令） |
+| `app/src-tauri/src/main.rs` | 新建 | 应用入口 + 命令注册 |
+| `app/src-tauri/src/lib.rs` | 新建 | 模块分层声明 |
+| `app/src-tauri/src/hw.rs` | +90 | `parse_df_available_gb` 纯函数 + 4 项测试 |
+| `app/src-tauri/src/sidecar.rs` | +150 | `build_llama_args` 纯函数 + 11 项测试 |
+| `app/src-tauri/examples/sidecar_smoke.rs` | 新建 | ★ 端到端冒烟测试 |
+| `scripts/setup_sidecar_binaries.py` | 新建 | sidecar 二进制的可复现准备流程 |
+
+### 13.2 ★★★★ 缺陷：`df` 解析取错列 → 「任何模型都启动不了」
+
+**这是本轮最重要的发现**，而且**编译器抓不到**。
+
+`commands.rs` 里原本这样取磁盘可用空间：
+
+```rust
+// macOS 的 df -g 输出倒数第二列是「可用」
+for line in text.lines().skip(1).rev() {
+    let cols: Vec<&str> = line.split_whitespace().collect();
+    if cols.len() >= 4 {
+        if let Ok(v) = cols[cols.len() - 2].parse::<u64>() {   // ← 错
+            return v;
+        }
+    }
+}
+```
+
+**实测 `df -g` 的真实输出**：
+
+```text
+Filesystem     1G-blocks Used Available Capacity iused     ifree %iused  Mounted on
+/dev/disk3s1s1       460   10        31    25%  426713 331804720    0%   /
+```
+
+`cols[len-2]` 取到的是 **`%iused` 列**（值是 `"0%"`，带 `%`）——
+`parse::<u64>()` 必然失败 → 一路 fallthrough → `return 0`。
+
+**后果链**：
+
+```text
+free_disk_gb() 恒返回 0
+  → start_sidecar 的磁盘检查 free(0) < need 永远成立
+  → 任何模型都启动不了
+  → 错误信息还写着「当前只剩 0 GB」—— 用户完全看不懂
+```
+
+**为什么编译器抓不到**：类型完全正确（`parse::<u64>()` 返回 `Result`），
+只是**取错了列**。这类 bug 只能靠「真的跑一次」或「用真实数据写测试」发现。
+
+**修法**：
+
+1. 抽成纯函数 `hw::parse_df_available_gb()` —— **按列名定位**，不按下标
+2. 返回 `Option<u64>`，`None` 表示「探测失败」→ 调用方**跳过检查**而不是误拦
+3. 加 4 项测试，其中一项**直接调本机真实的 `df`**：
+
+```rust
+#[test]
+fn df_parse_works_on_real_machine_output() {
+    let out = std::process::Command::new("df").arg("-g").output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let avail = parse_df_available_gb(&text);
+    assert!(avail.is_some(), "真实 df 输出必须能解析出可用空间");
+    assert!(avail.unwrap() > 0, "可用空间不该是 0（旧实现恒返回 0）");
+}
+```
+
+> **★★★ 教训：凡是「解析外部命令输出」的代码，都必须用真实输出写测试。**
+> 构造样本可能与真实格式有偏差 —— 只有真实数据能证明整条链路是对的。
+
+### 13.3 ★★★ 缺陷：`#[cfg]` 平台分支的返回值类型不一致
+
+```rust
+#[cfg(target_os = "macos")]
+{
+    ...
+    Ok(Some(text))        // ← 没有 return
+}
+#[allow(unreachable_code)]
+Ok(None)                  // ← 函数体类型变成 ()
+```
+
+**编译报错**：`expected (), found Result<Option<String>, _>`
+
+**根因**：`#[cfg]` 平台分支是**编译期**互斥的，但函数体里两个分支都会先被类型检查。
+macOS 分支里的 `Ok(Some(text))` 不是 `return`，会「落」到函数末尾的 `Ok(None)`，
+于是整个块的值类型变成 `()`。
+
+**修法**：每个平台分支**显式 `return`**，函数末尾只留兜底。
+
+### 13.4 ★★ 编译错误：`Lines` 不是 `ExactSizeIterator`
+
+```rust
+for line in text.lines().skip(1).rev() {   // ← Lines 不实现 ExactSizeIterator
+```
+
+`std::str::Lines` 是 `DoubleEndedIterator` 但**不是** `ExactSizeIterator`，
+所以 `.rev()` 之后的 `.skip()` 组合不成立。
+（这是 `df` 解析那段的连带错误 —— 修 bug 时顺手把整个函数重写了。）
+
+### 13.5 ★★ 编译错误：`find_available_port` 搬错了模块
+
+第七轮把 `find_available_port` 从 `sidecar.rs` 抽到了 `hw.rs`，
+但 `commands.rs` 里还在调 `crate::sidecar::find_available_port` → 找不到符号。
+
+**这类错误的教训**：**模块重构后必须全仓搜一遍旧路径**。
+编译器只会报「找不到」，不会告诉你「你搬家了」。
+
+### 13.6 ★★★★ 把「启动参数」变成可测对象
+
+第七轮留下的最大隐患：`start()` 里的启动参数是**硬编码的字面量**：
+
+```rust
+let mut args: Vec<String> = vec![
+    "--model", ..., "--api-key", ..., "--reasoning", "off", ...
+];
+```
+
+**没有任何东西守着它们**。将来有人重构时删掉 `--api-key` 或 `--reasoning off`，
+测试全绿，但用户会遇到 401 或「回答为空」。
+
+**修法**：抽成纯函数 `build_llama_args(&SidecarConfig) -> Vec<String>`，
+把每一条**实测结论**都变成断言：
+
+| 测试 | 守住的实测结论 | 违反后的用户症状 |
+|---|---|---|
+| `always_passes_api_key` | 无 key 返回 401 | 推理请求全失败 |
+| `cors_is_never_wildcard` | llama-server 默认 CORS 是 `*` | 本机任意网页可调模型 |
+| `reasoning_is_always_off` | 不加则 reasoning 3907 字、content 为空 | **回答是空的** |
+| `webui_is_disabled` | 内置 WebUI 是攻击面 | 多一个可被利用的入口 |
+| `binds_loopback_only` | 只监听回环 | 模型暴露到局域网 |
+| `parallel_follows_tier` | 8GB 机器并发必须为 1 | OOM / Metal error state |
+| `ctx_follows_tier` | ctx 随档位 | 8GB 机器显存不足 |
+| `dangerous_flags_are_absent` | `--tools` 开沙箱、`--props` 开全局改写 | 沙箱逃逸 |
+| `missing_template_is_skipped` | 模板文件不存在时不能传 | 引擎启动失败 |
+
+> **★★ 这才是「实测结论的正确归宿」** ——
+> 不是写在注释里，而是写成**会失败的断言**。
+> 注释会被后人删掉，断言不会。
+
+### 13.7 ★★★★ 端到端冒烟测试：Rust 侧第一次真的跑起来
+
+**这是本轮最核心的成果。**
+
+`sidecar.rs` 的 `start()` 依赖 `tauri::AppHandle`，所以**在 `cargo test` 里根本跑不了** ——
+这正是 R14（「代码写了但从未跑过」）能活到第八轮的结构性原因。
+
+**解法**：新增 `examples/sidecar_smoke.rs`，绕开 Tauri，
+直接用 `build_llama_args()` + `tokio::process` 启动**真实的** llama-server：
+
+```
+$ cargo run --example sidecar_smoke -- qwen3.5-2b-q4km.gguf
+
+▶ 启动参数: ["--model", ".../qwen3.5-2b-q4km.gguf", "--host", "127.0.0.1",
+  "--port", "8399", "--ctx-size", "8192", "--parallel", "1", "--threads", "6",
+  "--api-key", "smoke-test-key", "--cors-origins", "tauri://localhost",
+  "--no-webui", "--jinja", "--reasoning", "off", "--models-memory-margin", "512"]
+▶ pid = Some(44566), port = 8399
+✓ 健康检查通过（16.6s）
+✓ HTTP 200 OK  (0.1s)
+✓ content = "好"
+✓ reasoning 为空 —— 思考已正确关闭
+✓ 无 api-key 请求被拒（401）—— 鉴权生效
+✓ 端口已释放
+
+★ sidecar 端到端冒烟测试完成
+```
+
+**它一次性验证了 5 件事**：
+1. `build_llama_args` 拼出的参数**真的能让引擎起来**
+2. `/health` 轮询逻辑正确
+3. `--reasoning off` 在真实服务上生效（reasoning 为空）
+4. api-key 鉴权在真实服务上生效（无 key → 401）
+5. `kill()` 之后端口正确释放（不留僵尸进程）
+
+**没有模型文件时自动跳过**（返回 0）—— 这样 CI 上不会因为缺模型而红。
+
+> **★★★ R14 从此被「消除」，而不是被「登记」。**
+> 上一轮我们只是把风险写进登记表；这一轮建成了**可重复执行的验证路径**。
+> 区别在于：登记风险靠人记得看，消除风险靠机器每次都跑。
+
+### 13.8 ★★★ 测试总量
+
+```
+cargo test --lib                32/32   （第七轮 16 → 本轮 32）
+  hw.rs        16 项 —— 分档、8GB 铁律、错误分类、df 解析（含真实机器验证）
+  permission.rs  4 项 —— 授权树边界、穿越拦截
+  sidecar.rs   11 项 —— 启动参数（api-key / CORS / reasoning / 并发 / 危险参数）
+
+scripts/test_runner.ts          59/59
+scripts/test_orchestrator.ts    42/42
+scripts/test_collapse_guard.ts  10/10
+scripts/test_model_compat_probe.ts 9/9
+────────────────────────────────────────
+合计                           152/152
+```
+
+### 13.9 ★★ 本轮元教训
+
+> **第八轮的教训是「编译通过 ≠ 跑得起来」。**
+>
+> 第七轮我们以为「编译过了就等于验证过了」，其实只是**从语法层进入了类型层**。
+> 真正的运行期契约（参数对不对、鉴权生不生效、思考关没关）一个都没验证。
+>
+> 与第六轮（接线契约）、第七轮（没编译过）连起来看，是同一条主线：
+>
+> | 轮次 | 层次 | 缺陷类型 | 发现手段 |
+> |---|---|---|---|
+> | 六 | 组件间 | 契约不一致 | 端到端编排测试 |
+> | 七 | 语法层 | 从未编译 | `cargo build` |
+> | 八 | 运行期 | 参数/行为错误 | **真跑一次** |
+>
+> → **铁律升级：不是「写了但没跑过」，而是「跑过但没验到位」也不算数。**
+>   编译通过只是入场券；**必须让被测对象在真实环境里动起来**。

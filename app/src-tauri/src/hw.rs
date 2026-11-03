@@ -179,6 +179,66 @@ pub fn error_hint(code: &str) -> &'static str {
     }
 }
 
+// ─────────────────────────────────────────────────────────────
+// 磁盘空间解析
+// ─────────────────────────────────────────────────────────────
+
+/// ★★ 从 `df` 输出里解析「可用空间（GB）」
+///
+/// ## 为什么必须单独抽成函数并写测试
+///
+/// 原实现写在 `commands.rs` 里，直接取 `cols[cols.len() - 2]`。
+/// 这在 macOS 上**永远返回 0** —— 因为 `df -g` 的列是：
+///
+/// ```text
+/// Filesystem  1G-blocks  Used  Available  Capacity  iused  ifree  %iused  Mounted on
+/// /dev/disk3s1s1  460     10    31        25%       426713 331804720  0%    /
+/// ```
+///
+/// `cols[len-2]` 取到的是 **`%iused` 列**（值是 `"0%"`，带 `%`），
+/// `parse::<u64>()` 必然失败 → 一路 fallthrough 到 `return 0`。
+///
+/// **后果**：`free_disk_gb()` 恒为 0 → `start_sidecar` 的磁盘检查
+/// `free < need` 永远成立 → **任何模型都启动不了**，错误信息还写着
+/// 「当前只剩 0 GB」，用户完全看不懂。
+///
+/// 这个 bug 编译器抓不到 —— 类型是对的，只是取错了列。
+/// 它能活下来的唯一原因是：**这段代码从未被真实执行过**。
+///
+/// ## 正确解析方式
+///
+/// 按**列名**定位而不是按下标 —— `df` 的输出格式跨平台、跨版本会变，
+/// 下标解析在 Windows 上直接错位。
+///
+/// ★ 只依赖 `Available` 一列，不依赖 `Capacity`：
+///   macOS 的 `df -g` 表头是 `Capacity`，Linux 是 `Use%`，
+///   两者不同 —— 如果把 `Capacity` 当成必需项，Linux 上会直接解析失败。
+pub fn parse_df_available_gb(df_output: &str) -> Option<u64> {
+    let mut lines = df_output.lines();
+    let header = lines.next()?;
+    let cols: Vec<&str> = header.split_whitespace().collect();
+
+    // 按列名定位「Available」—— 这是唯一必须存在的列
+    let avail_idx = cols.iter().position(|c| *c == "Available")?;
+
+    for line in lines {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if f.len() <= avail_idx {
+            continue;
+        }
+        // 某些虚拟文件系统的可用列是 "-" —— 跳过这行而不是整体失败
+        match f[avail_idx].parse::<u64>() {
+            Ok(v) => return Some(v),
+            Err(_) => continue,
+        }
+    }
+    None
+}
+
+// ─────────────────────────────────────────────────────────────
+// 端口
+// ─────────────────────────────────────────────────────────────
+
 /// 端口占用检查 —— 避免启动失败
 pub fn port_available(port: u16) -> bool {
     std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
@@ -248,6 +308,80 @@ mod tests {
     fn ctx_increases_with_tier() {
         assert!(HardwareTier::Minimal.ctx_size() < HardwareTier::Standard.ctx_size());
         assert!(HardwareTier::Standard.ctx_size() < HardwareTier::Performance.ctx_size());
+    }
+
+    // ── 磁盘空间解析 ──────────────────────────────────────────
+    //
+    // ★ 这组测试是在一次「静默逻辑 bug」之后补的。
+    //   原实现按下标取列，取到了 `%iused`（值带 `%`）→ parse 必失败
+    //   → free_disk_gb() 恒为 0 → 任何模型都启动不了。
+    //   编译器抓不到（类型正确），只有测试能抓到。
+
+    /// macOS `df -g` 的真实输出形态
+    #[test]
+    fn parses_df_available_on_macos() {
+        let out = "Filesystem     1G-blocks Used Available Capacity iused     ifree %iused  Mounted on\n\
+                   /dev/disk3s1s1       460   10        31    25%  426713 331804720    0%   /\n\
+                   devfs                  0    0         0  100%     705         0  100%   /dev\n";
+        assert_eq!(parse_df_available_gb(out), Some(31));
+    }
+
+    /// ★ 关键回归：可用列不能被误认成容量列（"0%" 带 % 号）
+    ///   旧实现在这里会返回 None（进而返回 0）
+    #[test]
+    fn df_available_is_not_capacity_column() {
+        let out = "Filesystem     1G-blocks Used Available Capacity iused     ifree %iused  Mounted on\n\
+                   /dev/disk3s1s1       460   10        31    25%  426713 331804720    0%   /\n";
+        let avail = parse_df_available_gb(out).unwrap();
+        assert_eq!(avail, 31, "可用空间应是 31GB，不是容量百分比");
+        assert!(avail > 0, "可用空间绝不该是 0 —— 那会让磁盘检查永远失败");
+    }
+
+    /// Linux `df -g` 形态（列名一致，少了 iused/ifree 也要能解析）
+    #[test]
+    fn parses_df_available_on_linux() {
+        let out = "Filesystem     1G-blocks  Used Available Use% Mounted on\n\
+                   /dev/sda1          100     50      50  50% /\n";
+        assert_eq!(parse_df_available_gb(out), Some(50));
+    }
+
+    /// 空输入 / 无表头 → None，而不是 panic
+    #[test]
+    fn df_parse_handles_garbage() {
+        assert_eq!(parse_df_available_gb(""), None);
+        assert_eq!(parse_df_available_gb("not a df output"), None);
+    }
+
+    /// ★★★ 端到端：用**本机真实的 df 输出**跑一遍
+    ///
+    /// 这是本轮「静默逻辑 bug」的最终防线 ——
+    /// 单元测试用构造样本，构造样本可能与真实格式有偏差；
+    /// 只有真实输出才能证明整条链路（调命令 → 解析 → 拿到可用空间）是对的。
+    ///
+    /// 旧实现在这里会得到 0，于是「任何模型都启动不了」。
+    #[test]
+    fn df_parse_works_on_real_machine_output() {
+        #[cfg(target_os = "macos")]
+        let out = std::process::Command::new("df").arg("-g").output().unwrap();
+        #[cfg(target_os = "windows")]
+        let out = std::process::Command::new("wmic")
+            .args(["logicaldisk", "get", "freespace"])
+            .output()
+            .unwrap();
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let out = std::process::Command::new("df").arg("-g").output().unwrap();
+
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        let avail = parse_df_available_gb(&text);
+        assert!(
+            avail.is_some(),
+            "真实 df 输出必须能解析出可用空间：\n{text}"
+        );
+        let gb = avail.unwrap();
+        assert!(
+            gb > 0,
+            "真实机器的可用空间不该是 0（旧实现恒返回 0，会导致所有模型都启动不了）：\n{text}"
+        );
     }
 
     // ── 错误分类 ──────────────────────────────────────────────
