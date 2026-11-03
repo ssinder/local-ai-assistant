@@ -483,16 +483,24 @@ MiniCPM5-2B 宣称中文平均分 53.9 vs Qwen3.5-2B 的 28.0，
 >
 > ⚠️ **第五轮实测推翻了调研报告的推荐结论** —— 详见下方「实测修正」。
 
-| 模型 | 仓库 | Q4_K_M | 思考 | 许可 | 定位 | **第五轮实测** |
+| 模型 | 仓库 | Q4_K_M | 思考 | 许可 | 定位 | **实测结果** |
 |---|---|---:|---|---|---|---|
-| **Qwen3.5-2B** | `unsloth/Qwen3.5-2B-GGUF` | 1.192 GiB | 否 | Apache-2.0 | **8GB 主推** | ✅ **79.9%**（最佳） |
-| Qwen3.5-0.8B | `unsloth/Qwen3.5-0.8B-GGUF` | 0.508 GiB | 否 | Apache-2.0 | 最低档兜底 | ✅ **75.7%**，173 tok/s |
+| **Qwen3-4B-Instruct-2507** | `unsloth/Qwen3-4B-Instruct-2507-GGUF` | 2.326 GiB | 否 | Apache-2.0 | **16GB 主推** | ✅ **83.3%**（当前最高），60.6 tok/s，12/12 JSON 合法 |
+| **Qwen3.5-2B** | `unsloth/Qwen3.5-2B-GGUF` | 1.192 GiB | 否 | Apache-2.0 | **8GB 主推** | ✅ **79.9%**，102.2 tok/s |
+| Qwen3.5-0.8B | `unsloth/Qwen3.5-0.8B-GGUF` | 0.508 GiB | 否 | Apache-2.0 | 最低档兜底 | ✅ **75.7%**，173.1 tok/s |
 | MiniCPM5-1B | `openbmb/MiniCPM5-1B-GGUF` | 0.641 GiB | 否 | Apache-2.0 | ~~备选兜底~~ | ❌ **50.7%** —— **模板填充** |
 | **MiniCPM5-2B** | `openbmb/MiniCPM5-2B-GGUF` | 1.454 GiB | 否 | Apache-2.0 | ~~8GB 主推~~ | ⚠️ **55.6%** —— **塌陷** |
-| **Qwen3-4B-Instruct-2507** | `unsloth/Qwen3-4B-Instruct-2507-GGUF` | 2.326 GiB | 否 | Apache-2.0 | 16GB 质量档 | 待测（下载中） |
 | **Qwen3.5-4B** | `unsloth/Qwen3.5-4B-GGUF` | 2.553 GiB | **是** ⚠️ | Apache-2.0 | 16GB 质量档 | 待测（下载中） |
 | Qwen3.5-4B UD-IQ3_XXS | 同上 | 1.815 GiB | 是 ⚠️ | Apache-2.0 | 8GB 高质量（待实测） | 待测 |
 | Qwen3-4B-2507 UD-IQ2_XXS | 同上 | 1.169 GiB | 否 | Apache-2.0 | 8GB 高质量（待实测） | 待测 |
+
+**★★★ 第八轮实测改变了档位映射** —— Qwen3-4B-2507 以 **83.3%** 超过 Qwen3.5-2B 的 79.9%，
+成为 16GB 档首选。但它**不能**下放到 8GB 档：
+8GB 轻薄本跑 2.33GB 模型时，统一内存（模型 + KV cache + 系统）已接近上限，
+**3.4 个百分点不值得拿「随时 OOM」去换**。
+
+→ **8GB 档仍是 Qwen3.5-2B，16GB 档换成 Qwen3-4B-2507。**
+  这正是「档位 → 模型」映射按**实测**而非按**参数量直觉**确定的例子。
 
 **★★ 三类失败模式（第五轮方法论沉淀）** —— 同样是「结构化抽取」失败，性质完全不同：
 
