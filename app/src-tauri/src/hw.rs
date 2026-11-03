@@ -55,11 +55,46 @@ impl HardwareTier {
     }
 
     /// 该档位推荐的模型文件大小（字节）—— 用于磁盘与内存检查
+    ///
+    /// ★ 数值全部来自**实际下载并校验过 SHA-256 的文件**（不是文档标称值）：
+    ///   Minimal    qwen3.5-0.8b-q4km.gguf  = 532,517,120 字节
+    ///   Standard   qwen3.5-2b-q4km.gguf    = 1,280,835,840 字节
+    ///   Performance qwen3.5-4b-q4km.gguf   = 2,740,937,888 字节
+    ///
+    ///   ↑ 比 Q4_K_M 的「标称 2.74GB」更精确 —— 用实测字节数做磁盘检查，
+    ///   不会在临界值上误判「空间不足」。
     pub fn model_size_bytes(&self) -> u64 {
         match self {
-            HardwareTier::Minimal => 600_000_000,      // Qwen3.5-0.8B Q4_K_M = 0.53GB
-            HardwareTier::Standard => 1_350_000_000,    // Qwen3.5-2B Q4_K_M = 1.28GB
-            HardwareTier::Performance => 2_850_000_000, // Qwen3.5-4B Q4_K_M = 2.74GB
+            HardwareTier::Minimal => 532_517_120,     // Qwen3.5-0.8B Q4_K_M
+            HardwareTier::Standard => 1_280_835_840,  // Qwen3.5-2B Q4_K_M
+            HardwareTier::Performance => 2_740_937_888, // Qwen3.5-4B Q4_K_M
+        }
+    }
+
+    /// 该档位推荐的主推模型文件名 —— 前端据此高亮「推荐」
+    ///
+    /// ★ 第八轮实测定的档（字段正确率）：
+    ///   Minimal    75.7%
+    ///   Standard   79.9%
+    ///   Performance 91.7%（反类型样本满分）
+    pub fn recommended_model_name(&self) -> &'static str {
+        match self {
+            HardwareTier::Minimal => "qwen3.5-0.8b-q4km.gguf",
+            HardwareTier::Standard => "qwen3.5-2b-q4km.gguf",
+            HardwareTier::Performance => "qwen3.5-4b-q4km.gguf",
+        }
+    }
+
+    /// 该档位模型的实测抽取准确率（百分比）—— 用于给用户显示「这台电脑能做到什么水平」
+    ///
+    /// ★ 为什么要显示这个：
+    ///   8GB 机器只能到 79.9%，16GB 能到 91.7%。
+    ///   **诚实地告诉用户这个差距**，比让他以为「本地 AI 就这样」更有价值。
+    pub fn measured_accuracy_percent(&self) -> u8 {
+        match self {
+            HardwareTier::Minimal => 76,    // 实测 75.7%
+            HardwareTier::Standard => 80,   // 实测 79.9%
+            HardwareTier::Performance => 92, // 实测 91.7%
         }
     }
 
@@ -308,6 +343,100 @@ mod tests {
     fn ctx_increases_with_tier() {
         assert!(HardwareTier::Minimal.ctx_size() < HardwareTier::Standard.ctx_size());
         assert!(HardwareTier::Standard.ctx_size() < HardwareTier::Performance.ctx_size());
+    }
+
+    // ── 第九轮新增：档位 ↔ 实测结论的绑定 ────────────────────
+    //
+    // ★ 为什么这几条必须是「断言」而不是「注释」：
+    //   第八轮六模型实测（docs/benchmarks.md §10.12）得到的结论是
+    //   0.8B=75.7% / 2B=79.9% / 4B=91.7%。这个结论一旦被写进
+    //   产品，就成了对用户的承诺。注释会被后人删掉、refactor 时丢掉，
+    //   断言不会 —— 它每次构建都会失败。
+    //
+    //   换句话说：**实测结论的正确归宿是断言，不是注释。**
+
+    /// 三档位的实测准确率必须严格单调递增
+    ///
+    /// 若不成立，说明有人改错了档位映射 —— 用户会拿到比预期差的模型。
+    #[test]
+    fn measured_accuracy_increases_with_tier() {
+        let minimal = HardwareTier::Minimal.measured_accuracy_percent();
+        let standard = HardwareTier::Standard.measured_accuracy_percent();
+        let performance = HardwareTier::Performance.measured_accuracy_percent();
+        assert!(
+            minimal < standard && standard < performance,
+            "实测准确率必须随档位递增，实际 {minimal} / {standard} / {performance}"
+        );
+    }
+
+    /// 每档的准确率数字必须与第八轮实测一致（防止随手改数字）
+    #[test]
+    fn measured_accuracy_matches_benchmark() {
+        assert_eq!(HardwareTier::Minimal.measured_accuracy_percent(), 76); // 实测 75.7%
+        assert_eq!(HardwareTier::Standard.measured_accuracy_percent(), 80); // 实测 79.9%
+        assert_eq!(HardwareTier::Performance.measured_accuracy_percent(), 92); // 实测 91.7%
+    }
+
+    /// 推荐模型文件名必须与实际发布的 GGUF 文件名一致
+    ///
+    /// 前端按文件名精确匹配来高亮「推荐」—— 名字对不上，
+    /// 推荐标记就会落到错误的模型上。
+    #[test]
+    fn recommended_model_names_are_exact() {
+        assert_eq!(
+            HardwareTier::Minimal.recommended_model_name(),
+            "qwen3.5-0.8b-q4km.gguf"
+        );
+        assert_eq!(
+            HardwareTier::Standard.recommended_model_name(),
+            "qwen3.5-2b-q4km.gguf"
+        );
+        assert_eq!(
+            HardwareTier::Performance.recommended_model_name(),
+            "qwen3.5-4b-q4km.gguf"
+        );
+    }
+
+    /// 每档推荐模型名必须唯一 —— 否则前端推荐标记会指向多个模型
+    #[test]
+    fn recommended_model_names_are_unique() {
+        let names = [
+            HardwareTier::Minimal.recommended_model_name(),
+            HardwareTier::Standard.recommended_model_name(),
+            HardwareTier::Performance.recommended_model_name(),
+        ];
+        let mut sorted = names;
+        sorted.sort_unstable();
+        for i in 0..sorted.len() {
+            for j in (i + 1)..sorted.len() {
+                assert_ne!(sorted[i], sorted[j], "推荐模型名重复：{}", sorted[i]);
+            }
+        }
+    }
+
+    /// 模型体积必须随档位单调递增
+    #[test]
+    fn model_size_increases_with_tier() {
+        assert!(
+            HardwareTier::Minimal.model_size_bytes() < HardwareTier::Standard.model_size_bytes()
+        );
+        assert!(
+            HardwareTier::Standard.model_size_bytes() < HardwareTier::Performance.model_size_bytes()
+        );
+    }
+
+    /// ★ 体积必须是「实测字节数」而非标称值
+    ///
+    /// 标称值（如 "2B"）与真实 GGUF 大小常有 30% 偏差，
+    /// 会导致磁盘检查误判 —— 要么拦死能装下的用户，要么放行装不下的用户。
+    #[test]
+    fn model_size_is_measured_not_nominal() {
+        // 第八轮实测：Qwen3.5-4B Q4_K_M = 2.553 GiB
+        assert_eq!(HardwareTier::Performance.model_size_bytes(), 2_740_937_888);
+        // 第八轮实测：Qwen3.5-2B Q4_K_M = 1.192 GiB
+        assert_eq!(HardwareTier::Standard.model_size_bytes(), 1_280_835_840);
+        // 第八轮实测：Qwen3.5-0.8B Q4_K_M = 0.508 GiB
+        assert_eq!(HardwareTier::Minimal.model_size_bytes(), 532_517_120);
     }
 
     // ── 磁盘空间解析 ──────────────────────────────────────────

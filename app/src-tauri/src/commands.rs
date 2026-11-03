@@ -50,6 +50,14 @@ pub struct HardwareProfile {
     pub backend: Backend,
     /// ★ 磁盘剩余空间（GB）—— 装不下模型时要提前拦
     pub free_disk_gb: u64,
+    /// ★ 主推模型文件名 —— 前端据此高亮「推荐」
+    pub recommended_model_name: String,
+    /// ★ 该档位模型的实测抽取准确率（百分比）
+    ///
+    ///   用于告诉用户「你这台电脑能做到什么水平」——
+    ///   8GB 只能到 80%，16GB 能到 92%。
+    ///   **诚实地呈现设备限制，比让用户以为「本地 AI 就这样」更有价值。**
+    pub measured_accuracy_percent: u8,
 }
 
 /// 探测硬件并给出模型档位建议
@@ -69,6 +77,8 @@ pub fn detect_hardware() -> Result<HardwareProfile, String> {
         recommended_parallel: tier.parallel(),
         backend,
         free_disk_gb,
+        recommended_model_name: tier.recommended_model_name().to_string(),
+        measured_accuracy_percent: tier.measured_accuracy_percent(),
     })
 }
 

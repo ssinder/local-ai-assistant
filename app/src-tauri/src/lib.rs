@@ -18,6 +18,7 @@ pub mod commands;
 pub mod hw;
 pub mod permission;
 pub mod sidecar;
+pub mod smoke;
 
 pub use commands::AppState;
 pub use hw::{Backend, HardwareTier};

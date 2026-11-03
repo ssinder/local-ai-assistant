@@ -105,3 +105,22 @@ app/src-tauri/binaries/
 
 # 系统
 .DS_Store
+
+# ★ 第九轮：受限环境下的构建产物
+# .tmp-build/ 是 scripts/rustc_direct_build.sh 的输出目录（时间戳命名，永不覆盖）
+.tmp-build/
+# 受限环境下为绕开 cargo 尝试过的备用 target 目录
+# ★ 用目录名通配而不是逐个列举 —— cargo 会生成带随机后缀的目录名
+#   （target-fresh7SDkGl、target-relIcFaGQ…），列举永远追不上
+app/src-tauri/target-*/
+# 沙箱产生的临时文件（8 字符随机名，无扩展名）
+#   三重确认：8 字符 + 无扩展名 + 4 字节内容
+[0-9a-z_][0-9a-z_][0-9a-z_][0-9a-z_][0-9a-z_][0-9a-z_][0-9a-z_][0-9a-z_]
+
+# ★ 沙箱/工具层产生的临时文件（8 字符随机名 + 4 字节内容）
+#   模式形如 0esmmhse / 1_n3_2o4 / _vruzqky
+/?[0-9a-z_][0-9a-z_][0-9a-z_][0-9a-z_][0-9a-z_][0-9a-z_][0-9a-z_][0-9a-z_]
+/app/src-tauri/?[0-9a-z_][0-9a-z_][0-9a-z_][0-9a-z_][0-9a-z_][0-9a-z_][0-9a-z_][0-9a-z_]
+# 探测用临时文件
+/probe.txt
+/app/src-tauri/probe.txt
