@@ -38,6 +38,11 @@ def run_git(idx, args, check=True):
     env = dict(os.environ)
     if idx:
         env["GIT_INDEX_FILE"] = idx
+    # ★ 不转义非 ASCII 文件名 —— 否则自检报错时中文路径显示成八进制，
+    #   错误信息完全无法阅读（实测："\346\234\254..." 这种）
+    env["GIT_CONFIG_COUNT"] = "1"
+    env["GIT_CONFIG_KEY_0"] = "core.quotepath"
+    env["GIT_CONFIG_VALUE_0"] = "false"
     r = subprocess.run(["git"] + args, cwd=WORKDIR, env=env,
                        capture_output=True, text=True)
     if check and r.returncode != 0:
