@@ -109,6 +109,10 @@ app/src-tauri/binaries/
 # ★ 第九轮：受限环境下的构建产物
 # .tmp-build/ 是 scripts/rustc_direct_build.sh 的输出目录（时间戳命名，永不覆盖）
 .tmp-build/
+# .tmp-npm/ 是 npm 的本地 cache + 日志目录
+#   —— 沙箱里 npm 默认写 ~/.npm/_logs/，旧日志需要删除 → 触发删除拦截 → SIGTERM。
+#   把 cache 指到项目内即可绕开（见 docs/benchmarks.md §14.11）
+.tmp-npm/
 # 受限环境下为绕开 cargo 尝试过的备用 target 目录
 # ★ 用目录名通配而不是逐个列举 —— cargo 会生成带随机后缀的目录名
 #   （target-fresh7SDkGl、target-relIcFaGQ…），列举永远追不上

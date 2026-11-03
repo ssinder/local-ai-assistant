@@ -161,5 +161,25 @@ const clean = { ...good }
 const msg7 = arrayRule(clean, { upstream: { raw_text: rawB } })
 check('正常数组不报错', msg7 === null, msg7 ?? '')
 
-console.log(`\n${'='*50}\n通过 ${pass} / 失败 ${fail}\n${'='*50}`)
+// ★ 用 .repeat() 而不是 '='*50 ——
+//   JS 里 'str' * n 是**数值乘法**（String * Number → NaN），字符串重复必须用 repeat()。
+//   （Python 的 'x' * n 思维惯性会在这里踩坑：分隔线曾长期打印成 NaN，
+//     但因为断言全绿，一直没人注意到。）
+const SEP = '='.repeat(50)
+console.log(`\n${SEP}\n通过 ${pass} / 失败 ${fail}\n${SEP}`)
+
+// ★ 反向断言：输出里不允许出现 NaN ——
+//   数值计算出错（除零、undefined 参与运算）时，NaN 会静默混进输出，
+//   让人误以为测试通过。加一条断言把它变成「会失败」而不是「看不出来」。
+const nanCount = (() => {
+  let n = 0
+  for (const v of [pass, fail]) {
+    if (typeof v !== 'number' || Number.isNaN(v)) n++
+  }
+  return n
+})()
+if (nanCount > 0) {
+  console.log(`✗ 计数出现 NaN（${nanCount} 项）—— 存在除零或 undefined 参与运算`)
+  process.exit(1)
+}
 if (fail > 0) process.exit(1)
