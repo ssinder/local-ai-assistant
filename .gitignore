@@ -5,6 +5,13 @@ q35_*
 models/
 .models/
 
+# 模型下载的中间产物（第五轮）
+# *.corrupt / *.corrupt2 —— 校验失败后改名保留的旧文件（已确认损坏，无信息价值）
+*.corrupt
+*.corrupt2
+# *.dl.lock —— 下载器的独占锁文件
+*.dl.lock
+
 # 临时文件
 tmp/
 *.tmp

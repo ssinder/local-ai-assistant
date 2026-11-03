@@ -102,6 +102,51 @@ steps:
             }
             return null;
           }
+      # ★★ 空值传播塌陷检测（第五轮实测，docs/benchmarks.md §10）
+      #   某些模型（如 MiniCPM5-2B）在 schema 里遇到一个「原文不存在」的字段
+      #   输出 [] 之后，会把空值状态错误传播，把相邻及后续的结构化字段一起清空。
+      #   实测：简历B（极简）下 12 字段只填了 3 个（姓名/所在城市/职责描述），
+      #   教育与工作字段全部变成 []，而这些信息原文里明确写着。
+      #
+      #   ★ 关键：这种错误「JSON 语法合法、schema 完全合规」，
+      #     守卫层第 ①② 层（语法 + schema）**都拦不住** ——
+      #     只有第 ③ 层与原文交叉检测才能发现。
+      #
+      #   本规则检测「原文里明明有、却输出空」的字段：
+      #     - 原文含「就读于/毕业于」→ 学校/专业/学历/毕业时间 不该全空
+      #     - 原文含「任职于/就职于」→ 公司/职位/工作时间 不该全空
+      #   命中即判定塌陷 → 触发重试（换 prompt 或换模型）。
+      - id: detect_empty_propagation_collapse
+        description: 原文里明确存在的结构化信息，不允许整段输出为空
+        check: |
+          (value, ctx) => {
+            const v = value || {};
+            const upstream = (ctx && ctx.upstream) || {};
+            const raw = upstream['raw_text'];
+            if (typeof raw !== 'string' || raw.length === 0) return null;
+            const flat = raw.replace(/\s+/g, '');
+            const isEmpty = (f) => {
+              const a = v[f];
+              if (!Array.isArray(a)) return true;
+              return a.length === 0 || a.every(x => !String(x || '').trim());
+            };
+            // 教育段
+            if (/(就读于|毕业于|入学)/.test(flat)) {
+              const eduEmpty = ['学校', '专业', '学历', '毕业时间'].filter(isEmpty);
+              // 只要有 2 个以上教育字段被清空，就高度疑似空值传播塌陷
+              if (eduEmpty.length >= 2) {
+                return `检测到空值传播塌陷：原文含教育经历，但「${eduEmpty.join('、')}」被输出为空，请重试`;
+              }
+            }
+            // 工作段
+            if (/(任职于|就职于|工作于|担任)/.test(flat)) {
+              const jobEmpty = ['公司', '职位', '工作时间'].filter(isEmpty);
+              if (jobEmpty.length >= 2) {
+                return `检测到空值传播塌陷：原文含工作经历，但「${jobEmpty.join('、')}」被输出为空，请重试`;
+              }
+            }
+            return null;
+          }
 
   # ── 3. 按岗位改写（模型 + 约束解码）────────────────────────
   - id: rewrite

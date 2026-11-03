@@ -18,71 +18,170 @@ def head_size(url):
         return int(r.headers.get("Content-Length", 0))
 
 def range_get(url, start, end, path, idx, done):
-    want = end - start + 1
+    """下载 [start, end] 区间到 path 的对应偏移。
+
+    ★★ 第四轮实测定位到的真 bug（此前一直让下载结果「大小对但内容损坏」）：
+
+    原实现：
+        want = end - start + 1        ← want 从不更新
+        done[idx] = pos - start       ← 相对「当前 start」的量
+        start = start + done[idx]     ← start 前移后，want 仍是旧值
+
+    续传一次后，done[idx] 变成「相对新 start 的量」，永远达不到 want，
+    于是 start 不断前移、写入越界 → 各分片内容错位。
+    表现：文件总大小完全正确，但 SHA-256 不匹配；
+          llama-server 能正常加载、tok/s 也正常，但输出是乱码碎片。
+
+    修复：用 base 固定本分片起点，got 始终是「从 base 起的累计下载量」，
+         每次重试从 base+got 继续，want 不变。
+         另外严格限制单次写入长度，防止代理返回超量数据导致越界。
+    """
+    base = start                    # 本分片原始起点（全局坐标）
+    want = end - base + 1           # 本分片总长度（固定）
+    got = 0                         # 已下载量（从 base 起算）
     for attempt in range(10):
         try:
+            req_start = base + got
+            if req_start > end:
+                return
             req = urllib.request.Request(url, headers={
-                "User-Agent": UA, "Range": f"bytes={start}-{end}"})
+                "User-Agent": UA, "Range": f"bytes={req_start}-{end}"})
             with opener().open(req, timeout=180) as r:
                 if r.status != 206:
                     raise RuntimeError(f"expected 206, got {r.status}")
                 cr = r.headers.get("Content-Range", "")
-                if not cr.startswith(f"bytes {start}-{end}/"):
+                if not cr.startswith(f"bytes {req_start}-{end}/"):
                     raise RuntimeError(f"bad Content-Range: {cr!r}")
                 with open(path, "r+b") as f:
-                    f.seek(start)
-                    pos = start
+                    f.seek(req_start)
+                    pos = req_start
                     while pos <= end:
-                        buf = r.read(1 << 20)
+                        # ★ 严格限制写入长度 —— 代理可能返回超量数据
+                        remain = end - pos + 1
+                        buf = r.read(min(1 << 20, remain))
                         if not buf:
                             break
                         f.write(buf)
                         pos += len(buf)
-                        done[idx] = pos - start
-            if done[idx] >= want:
+                        got = pos - base
+                        done[idx] = got
+            if got >= want:
                 return
-            start = start + done[idx]
         except Exception as e:
             sys.stderr.write(f"  part{idx} retry {attempt}: {e}\n")
             time.sleep(3)
     raise RuntimeError(f"part {idx} failed")
 
+def hf_sha256(repo, fname):
+    """从 HF API 拉取文件的官方 SHA-256（lfs.oid）。
+
+    ★ 这是必须的：分段并行下载在代理返回 200（忽略 Range）时会静默写错偏移，
+      文件大小正确但内容损坏 —— 尾部非零校验查不出来，只有 SHA-256 能查。
+    """
+    import json
+    url = f"https://huggingface.co/api/models/{repo}/tree/main"
+    req = urllib.request.Request(url, headers={"User-Agent": UA})
+    with opener().open(req, timeout=60) as r:
+        tree = json.load(r)
+    for node in tree:
+        if node.get("path") == fname:
+            lfs = node.get("lfs") or {}
+            return lfs.get("oid") or ""
+    return ""
+
+
+def sha256_of(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for blk in iter(lambda: f.read(1 << 22), b""):
+            h.update(blk)
+    return h.hexdigest()
+
+
 def download(repo, fname, out, nthreads=8, expect_sha=None):
+    # ★★ 独占锁：防止两个下载进程同时写同一个目标文件。
+    #
+    #   第五轮实测踩到的坑：上一轮遗留的后台下载任务没被清理，
+    #   与新一轮重下并行运行、同时写同一个 .gguf —— 结果两个进程
+    #   各自的 Range 分段互相覆盖，最终文件「大小完全正确、
+    #   SHA-256 不匹配」。而且这种损坏在下载日志里完全看不出来
+    #   （两个任务都报 "downloaded in XXXs"）。
+    #
+    #   这与「续传逻辑 bug」是两种不同的损坏机制，但结果一样：
+    #   靠 SHA-256 才能发现。所以除了校验，必须**从源头防止并发写**。
+    lock_path = out + ".dl.lock"
+    lock_fd = None
+    try:
+        lock_fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        os.write(lock_fd, f"pid={os.getpid()}\n".encode())
+    except FileExistsError:
+        raise RuntimeError(
+            f"✗ 目标文件正在被另一个下载进程占用: {out}\n"
+            f"  锁文件: {lock_path}\n"
+            f"  → 请先停掉那个任务（或确认它已退出后删除该锁文件）再重试。\n"
+            f"  ★ 并发写同一文件会产生「大小对但内容损坏」的假象，SHA-256 必然不匹配。")
+
+    try:
+        _download_locked(repo, fname, out, nthreads, expect_sha)
+    finally:
+        try:
+            os.close(lock_fd)
+        except Exception:
+            pass
+        try:
+            os.remove(lock_path)
+        except Exception:
+            pass
+
+
+def _download_locked(repo, fname, out, nthreads, expect_sha):
     url = f"https://huggingface.co/{repo}/resolve/main/{fname}"
     total = head_size(url)
     print(f"target {total/1e9:.3f} GB -> {out}", flush=True)
-    if not (os.path.exists(out) and os.path.getsize(out) == total):
+
+    # ★ 自动取官方 SHA-256（除非显式传入）。不校验就会踩「大小对但内容损坏」的坑。
+    if expect_sha is None:
+        expect_sha = hf_sha256(repo, fname)
+        if expect_sha:
+            print(f"  官方 sha256: {expect_sha}", flush=True)
+        else:
+            print("  ⚠ 无法从 HF API 取到 sha256 —— 只能靠尾部检查，"
+                  "分段下载损坏风险仍在", flush=True)
+
+    # 已有文件且大小一致 → 复用，但仍要校验 sha256
+    reuse = os.path.exists(out) and os.path.getsize(out) == total
+
+    if not reuse:
         with open(out, "wb") as f:
             f.truncate(total)
-    chunk = total // nthreads + 1
-    done = [0] * nthreads
-    ths = []
-    for i in range(nthreads):
-        s, e = i * chunk, min(total - 1, (i + 1) * chunk - 1)
-        if s > e:
-            continue
-        t = threading.Thread(target=range_get, args=(url, s, e, out, i, done))
-        t.start()
-        ths.append(t)
-    t0 = time.time()
-    while any(t.is_alive() for t in ths):
-        time.sleep(5)
-        got = sum(done)
-        el = max(time.time() - t0, 1)
-        print(f"  {got/1e6:.0f}/{total/1e6:.0f} MB  {got/el/1e6:.1f} MB/s", flush=True)
-    for t in ths:
-        t.join()
-    print(f"  downloaded in {time.time()-t0:.0f}s", flush=True)
+        chunk = total // nthreads + 1
+        done = [0] * nthreads
+        ths = []
+        for i in range(nthreads):
+            s, e = i * chunk, min(total - 1, (i + 1) * chunk - 1)
+            if s > e:
+                continue
+            t = threading.Thread(target=range_get, args=(url, s, e, out, i, done))
+            t.start()
+            ths.append(t)
+        t0 = time.time()
+        while any(t.is_alive() for t in ths):
+            time.sleep(5)
+            got = sum(done)
+            el = max(time.time() - t0, 1)
+            print(f"  {got/1e6:.0f}/{total/1e6:.0f} MB  {got/el/1e6:.1f} MB/s", flush=True)
+        for t in ths:
+            t.join()
+        print(f"  downloaded in {time.time()-t0:.0f}s", flush=True)
+    else:
+        print("  文件已存在且大小一致，复用（仍会校验 sha256）", flush=True)
 
     if expect_sha:
-        h = hashlib.sha256()
-        with open(out, "rb") as f:
-            for blk in iter(lambda: f.read(1 << 22), b""):
-                h.update(blk)
-        got = h.hexdigest()
+        got = sha256_of(out)
         print(f"  sha256 {got}")
         if got != expect_sha:
-            raise RuntimeError(f"sha256 mismatch: got {got}, want {expect_sha}")
+            raise RuntimeError(f"sha256 mismatch: got {got}, want {expect_sha}\n"
+                               f"  → 文件内容损坏，必须删除后重新下载")
         print("  sha256 OK")
 
     # 尾部非零校验 —— 预分配但未写入的文件会全零
