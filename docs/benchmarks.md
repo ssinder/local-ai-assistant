@@ -1285,3 +1285,233 @@ MiniCPM5-1B（0.641 GiB，SHA-256 校验通过）跑同一套评测：
 
 这与 §10.11 的结论完全一致 —— 简历B（会计学/出纳）、简历C（临床医学/住院医师）
 之所以要用「反类型」内容设计，就是为了暴露这两类问题。
+
+---
+
+## 11. ★★★★ 第六轮：编排层从「声明」到「能跑」
+
+前五轮把「模型选型」和「输出守卫」这两件事做到了极致，但编排层本身一直只有类型定义
+（`types.ts`）—— 场景包是声明式的，**却没有执行器**。
+这一轮补上执行器，结果**又挖出三个真实缺陷**。
+
+### 11.1 本轮交付
+
+| 文件 | 行数 | 职责 |
+|---|---:|---|
+| `app/src/orchestrator/manifest-loader.ts` | 370 | YAML → 可执行步骤 |
+| `app/src/orchestrator/runner.ts` | 620 | 步骤执行器 |
+| `app/src/orchestrator/tools.ts` | 141 | 确定性脚本工具（读/写文件） |
+| `scripts/test_runner.ts` | 710 | 端到端测试（**59/59 通过**） |
+
+### 11.2 ★★ 缺陷一：`guardStructured` 的返回类型与实现不一致
+
+**这是本轮最重要的发现** —— 一个「看起来完全正常」的接口，语义却是反的。
+
+```typescript
+// 类型声明（types.ts 时代的注释）
+//   返回 null 表示校验不通过，调用方应触发重试
+export function guardStructured(...): { value, issues } | null
+```
+
+但**实现从来没有返回过 null**：
+
+```typescript
+if (!s.ok || !b.ok) return { value: null, issues }   // ← 返回对象，不是 null
+return { value: parsed, issues }
+```
+
+**后果**（实测）：
+```typescript
+const guarded = guardStructured(...)
+if (!guarded) { /* 重试 */ }        // ← 永远不成立！
+// guarded.ok=false 时 guarded 是真值 → 直接当成功用了
+```
+
+→ **塌陷检测完全失效**。业务规则明明报出了
+「检测到空值传播塌陷：学校、专业、学历、毕业时间被输出为空」，
+调用方却当它通过了。
+
+**这个缺陷为什么能活到第六轮**：
+它只在「校验失败」这条路径上出现。而前五轮的测试主要测
+「校验通过时返回什么」，**从没测过「校验失败时调用方会不会重试」**。
+
+**修复**：把成功/失败显式化 —— 返回 `{ ok, value, issues }`，统一用 `ok` 判断。
+
+> **★ 教训**：一个函数的「失败表示」必须有且只有一种。
+> 返回 `null` / 返回 `value: null` / 返回 `ok: false` 三种混用时，
+> 早晚会有人用错那一种。本轮踩的是第三种。
+
+### 11.3 ★★ 缺陷二：branch 条件归一化吃掉了中文键
+
+```typescript
+// truthyKey：把 '是' 映射成 'true'
+if (['true','1','yes','是',...].includes(s.toLowerCase())) return 'true'
+
+// branches 的键往往写着中文
+branches: { 是: 'yes_path', 否: 'no_path' }
+```
+
+**执行链**：`'是'` → `truthyKey` → `'true'` → `branches['true']` → **undefined** →
+落空 → **两条路径都执行了**。
+
+实测输出：`seen = ['yes', 'no']`，而模型明明只回答了「是」。
+
+**修复**：**原始字符串优先，命中不了才归一化**。
+
+```typescript
+const rawKey = rawToKey(raw)
+if (rawKey !== null && rawKey in step.branches) return step.branches[rawKey]!
+const normKey = truthyKey(raw)
+if (normKey in step.branches) return step.branches[normKey]!
+```
+
+> **★ 教训**：归一化是「兜底」，不是「首选」。
+> 先按用户/作者写的样子匹配，匹配不上再放宽。
+
+### 11.4 ★★ 缺陷三：branch 队列重排导致死循环
+
+修好缺陷二后，分支走向对了，但出现了新问题：`yes_path` 被**重复执行了 1080 次**。
+
+**根因**：重排队列时把选中路径插到了 `cursor` **之前**，
+导致已经执行过的 `judge` 步骤被重新执行 → 又触发一次 branch → 又重排……
+
+**修复**：**原地替换** `cursor+1 .. regionEnd` 区间，`cursor` 语义保持不变。
+
+```typescript
+const head  = queue.slice(0, cursor + 1)
+const tail  = queue.slice(regionEnd)
+queue.length = 0
+queue.push(...head, ...selected, ...tail)
+return cursor + 1
+```
+
+**分支区间的判定规则**（声明式、无歧义）：
+> branch 之后、下一个 branch 之前的这一段叫「候选区」。
+> 候选区里所有被任何 branch 声明过的目标，按其在队列中的先后顺序排列；
+> 每个目标**拥有**从它自己到下一个目标之前的全部步骤。
+> 选中谁就只执行谁那段。
+
+### 11.5 ★★ branch 的互斥语义（比「跳转」更强）
+
+第三轮做 branch 时，实现的是「跳转」—— 从当前步跳到目标步，
+**目标步之后的步骤继续执行**。这在有两条互斥路径时是错的：
+
+```
+judge → branch → [yes_path | no_path] → export
+```
+
+正确的语义是 **branch 之后的步骤是互斥的并行路径**：
+选中 `yes_path` 后，`no_path` 那一整段都不应该执行。
+
+这与 `types.ts` 里 `BranchStep` 的定义是矛盾的 —— 类型上没表达「互斥」，
+实现上也没实现。**现已补上**，并用「候选区 + 目标归属区间」的规则落地。
+
+### 11.6 ★ `llm.ts` 的 JSON 解析必须容错
+
+```typescript
+// 之前
+result.value = JSON.parse(content)     // MiniCPM5 系输出 ```json ``` 包裹 → 抛错
+
+// 之后
+const parsed = parseLooseJSON(content)  // 裸 JSON / ```json / ``` / 前后有文字 都兼容
+```
+
+§10.6 已定位到这个现象，但当时只修了 `model-compat.ts`，
+**`llm.ts` 这条主链路没同步**。现在统一走 `parseLooseJSON`。
+
+### 11.7 ★★ 脚本工具层：为什么必须有
+
+**第一性原理**：模型擅长「从文字里挑出信息」，不擅长「精确地读写文件」。
+读文件时的编码、路径转义、权限检查 —— 交给模型就是让概率系统做确定性工作。
+
+所以架构是：**模型只负责它擅长的那一步，其余全部走脚本**。
+
+`tools.ts` 实现了两个工具与三道安全检查：
+
+| 工具 | 行为 |
+|---|---|
+| `read_file` | 绝对路径校验 + 授权目录检查 + 穿越拦截 + 长度截断（默认 20000 字） |
+| `write_file` | 同上 + 自动建目录 + **read-after-write 回读校验** |
+
+**路径授权的边界**（实测）：
+```typescript
+isPathGranted('/tmp/x/a.txt',  ['/tmp/x'])   // true
+isPathGranted('/tmp/y/a.txt',  ['/tmp/x'])   // false
+isPathGranted('/tmp/x2/a.txt', ['/tmp/x'])   // false  ← 相似前缀不算授权
+isPathGranted('/tmp/x/a.txt',  [])          // false  ← 未授权一律拒绝
+```
+
+> `/tmp/x2` 那一行是关键 —— 直接用 `startsWith` 判前缀会误放行。
+
+### 11.8 ★★ 场景包加载器：把「声明」变成「可执行」
+
+`manifest.yaml` 是面向非程序员的声明式格式，运行时才确定三样东西：
+
+| YAML 字段 | 运行时动作 |
+|---|---|
+| `schema_ref` | 读 `schemas/*.json` → 解析成 JSONSchema |
+| `prompt_ref` | 读 `prompts/*.tmpl` → 模板文本 |
+| `businessRules[].check` | **一段 JS 源码字符串** → 编译成函数 |
+
+**snake_case ↔ camelCase 映射只在一处发生**（`loadStep`）：
+manifest 用 `schema_ref`（面向人），TS 用 `schemaRef`（面向编译器）。
+
+**规则的 eval 安全边界**：
+这段代码以「场景包作者」为信任边界，**不是用户输入**。
+但仍做了三层收敛，让「手滑写错」不会变成「静默失效」：
+
+1. **编译期捕获语法错误** → 加载时立刻报错，而不是运行时才发现规则没生效
+2. 签名固定为 `(value, ctx) => string | null`
+3. **执行期捕获异常** → 记为 warning，不让整个流程崩掉
+
+> ⚠️ **已知风险**：`new Function` 拿到的是宿主环境的全局对象。
+> 如果将来要支持「用户自己写场景包」，必须换成 QuickJS / Worker 隔离。
+> 这一条已写进 `docs/development-plan.md` 的风险登记册。
+
+### 11.9 ★★★ 模板变量：未解析的变量必须保留原文
+
+```typescript
+// {{input.file}} / {{steps.<id>.value}} / {{output.path}} + 扁平兜底
+renderTemplate('原文：{{raw_text}}', vars)
+// → { text: '原文：{{raw_text}}', missing: ['raw_text'] }
+```
+
+**为什么保留 `{{xxx}}` 而不是替换成空串**：
+空串会让模型以为「这里没有值」，从而编造或跳过；
+留着 `{{xxx}}` 让它报错，反而更容易被发现。
+
+**执行器在调模型之前就检查 missing** —— 实测「模型一次都没被调用」，
+避免把坏 prompt 送出去浪费 10 秒推理时间。
+
+### 11.10 本轮测试结果
+
+```
+scripts/test_runner.ts          59/59 通过
+scripts/test_orchestrator.ts    42/42 通过   （无回归）
+scripts/test_collapse_guard.ts  10/10 通过   （无回归）
+scripts/test_model_compat_probe.ts 9/9 通过  （无回归）
+────────────────────────────────────────
+合计                            120/120
+```
+
+其中最有价值的三个断言：
+
+1. **真实 manifest 能被正确加载** —— schema 12 字段 / prompt 模板 / 4 条业务规则全部就位
+2. **真实场景包 + 真实文件工具端到端跑通** —— 4 个步骤、导出文件真的写出来了
+3. **真实塌陷输出被真实业务规则拦下** —— 错误信息点名「学校」被清空
+
+### 11.11 ★★★ 本轮的元教训
+
+> **前五轮都在优化「模型」这一个变量，第六轮才发现真正的瓶颈在「接线」。**
+>
+> 守卫层写对了、规则写对了、塌陷检测也定位了 —— 但因为一个
+> `if (!guarded)` 的判断写法，**所有这些努力都不会生效**。
+>
+> 这暴露了一个系统性的盲区：我们的测试策略一直是
+> **「验证单个组件在理想输入下的行为」**，
+> 而不是 **「验证组件之间的契约」**。
+>
+> 缺陷一（返回值语义不一致）就是典型的「契约缺陷」：
+> 每个组件单独看都对，接起来就错。
+>
+> **→ 后续每加一个组件，都必须有一条「把它接进真实链路」的测试。**
