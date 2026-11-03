@@ -11,94 +11,21 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 
-use serde::{Deserialize, Serialize};
+use tokio::process::{Child, Command};
+// ★ Stdio 仍从 std 导入 —— tokio::process::Stdio 不是公开导出的
+use std::process::Stdio;
+
+use serde::Serialize;
 use tauri::Manager;
 
-/// 机器档位 —— 决定运行时参数
-///
-/// ★ 新基线（2026-11）：模型从 Qwen3 迁到 Qwen3.5，因为目标是
-/// 「让大多数人的设备都能流畅使用」。档位描述随之整体改写：
-/// 旧注释（8GB 跑 4B / 16GB 跑 8B / 24GB+ 跑 14B）已全部过时。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum HardwareTier {
-    /// 4-8GB：跑 0.8B（0.53GB），并发必须为 1
-    Minimal,
-    /// 8-16GB：跑 2B（1.28GB），主流档
-    Standard,
-    /// 16GB+：跑 4B（2.74GB）/ 9B（5.68GB）
-    Performance,
-}
-
-/// 可用的计算后端
-///
-/// 依据 research/本地AI助手-目标硬件基线调研.md：
-/// - 中国 65%-80% 在用 PC 是纯核显 → Vulkan 是 Windows 主力路径
-/// - DirectML 已死：llama.cpp 17 个后端里没有 DirectML，微软已移入 maintenance mode
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Backend {
-    /// NVIDIA 独显
-    Cuda,
-    /// Vulkan（Intel/AMD 核显、AMD 独显通用；Win11 自带 runtime）
-    Vulkan,
-    /// Apple Silicon 统一内存
-    Metal,
-    /// 纯 CPU（兜底，显存不足时降级用）
-    Cpu,
-}
-
-impl HardwareTier {
-    /// 根据物理内存判定档位
-    pub fn detect(total_memory_gb: u32) -> Self {
-        match total_memory_gb {
-            0..=7 => HardwareTier::Minimal,
-            8..=15 => HardwareTier::Standard,
-            _ => HardwareTier::Performance,
-        }
-    }
-
-    /// 该档位推荐的模型文件大小（字节）—— 用于磁盘与内存检查
-    pub fn model_size_bytes(&self) -> u64 {
-        match self {
-            HardwareTier::Minimal => 0_600_000_000,     // Qwen3.5-0.8B Q4_K_M = 0.53GB
-            HardwareTier::Standard => 1_350_000_000,    // Qwen3.5-2B Q4_K_M = 1.28GB
-            HardwareTier::Performance => 2_850_000_000, // Qwen3.5-4B Q4_K_M = 2.74GB
-        }
-    }
-
-    pub fn ctx_size(&self) -> u32 {
-        match self {
-            HardwareTier::Minimal => 4096,
-            HardwareTier::Standard => 8192,
-            HardwareTier::Performance => 16384,
-        }
-    }
-
-    /// ★ 关键：并发数直接决定 KV cache 占用
-    ///
-    /// 实测 Qwen3.5 的 KV cache 很小（0.8B 与 2B 在 ctx 4096 均为 48MiB，
-    /// ctx 8192 均为 96MiB），但本应用是单用户串行场景，
-    /// 并发只带来延迟抖动，没有吞吐收益 —— 保持保守。
-    pub fn parallel(&self) -> u32 {
-        match self {
-            HardwareTier::Minimal => 1,
-            HardwareTier::Standard => 1,
-            HardwareTier::Performance => 2,
-        }
-    }
-
-    pub fn threads(&self) -> u32 {
-        match self {
-            HardwareTier::Minimal => 4,
-            HardwareTier::Standard => 6,
-            HardwareTier::Performance => 8,
-        }
-    }
-}
+// ★ 硬件分档与错误分类已抽到 hw.rs —— 那里可以独立编译测试
+//   （本文件依赖 tauri/serde/tokio/reqwest，没有完整 Cargo 工程就无法验证）。
+//   本文件只保留与 Tauri 生命周期相关的部分。
+use crate::hw::{
+    classify_start_error, error_hint, port_available, Backend, HardwareTier,
+};
 
 /// sidecar 配置
 #[derive(Debug, Clone)]
@@ -142,11 +69,6 @@ pub struct SidecarManager {
     child: Mutex<Option<Child>>,
     config: Mutex<Option<SidecarConfig>>,
     status: Mutex<SidecarStatus>,
-}
-
-/// 端口占用检查 —— 避免启动失败
-fn port_available(port: u16) -> bool {
-    std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
 }
 
 impl SidecarManager {
@@ -275,6 +197,7 @@ impl SidecarManager {
         let child = cmd
             .spawn()
             .map_err(|e| format!("启动推理引擎失败: {e}"))?;
+        // ★ tokio::process::Child::id() 返回 Option<u32>（std 版返回 u32）
         let pid = child.id();
 
         *self.child.lock().unwrap() = Some(child);
@@ -287,20 +210,7 @@ impl SidecarManager {
             let (exit_hint, stderr_tail) = self.diagnose_exit().await;
             self.stop().await;
             let code = classify_start_error(&stderr_tail);
-            let hint = match code {
-                "GPU_OOM" => {
-                    "显存不足。请关闭其他占用显存的程序，或在设置中切换到 CPU 模式。\n\
-                     提示：Windows 核显机型可改用 Vulkan；纯 CPU 模式速度会慢但不会失败。"
-                }
-                "BACKEND_UNSUPPORTED" => {
-                    "当前设备不支持所选计算后端。请在设置中切换后端（Vulkan / CPU）。"
-                }
-                "MODEL_LOAD_FAILED" => {
-                    "模型文件无法加载，可能已损坏或与当前推理引擎版本不兼容。\n\
-                     请重新下载模型。"
-                }
-                _ => "推理引擎未能启动。",
-            };
+            let hint = error_hint(code);
             let msg = format!(
                 "{}\n退出码：{}\n{}",
                 hint,
@@ -319,7 +229,7 @@ impl SidecarManager {
 
         let status = SidecarStatus {
             running: true,
-            pid: Some(pid),
+            pid,
             port: cfg.port,
             model: cfg
                 .model_path
@@ -336,8 +246,9 @@ impl SidecarManager {
 
     pub async fn stop(&self) {
         if let Some(mut child) = self.child.lock().unwrap().take() {
-            let _ = child.kill();
-            let _ = child.wait();
+            // ★ tokio::process::Child 的 kill/wait 都是 async 的
+            let _ = child.kill().await;
+            let _ = child.wait().await;
         }
         let mut st = self.status.lock().unwrap();
         st.running = false;
@@ -427,17 +338,6 @@ async fn wait_healthy(port: u16, timeout: std::time::Duration) -> bool {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     }
     false
-}
-
-/// 端口选择：优先用默认端口，冲突时向上寻找
-pub fn find_available_port(preferred: u16, range: u16) -> u16 {
-    for offset in 0..range {
-        let p = preferred + offset;
-        if port_available(p) {
-            return p;
-        }
-    }
-    preferred
 }
 
 /// 读取物理内存（GB）
@@ -531,42 +431,6 @@ pub fn detect_backend() -> Backend {
     }
     #[allow(unreachable_code)]
     Backend::Cpu
-}
-
-/// ★ 错误分类 —— 把 llama-server 的 stderr 原文映射成前端可操作的提示
-///
-/// Vulkan 显存不足时 llama.cpp **不会**自动回退 CPU，而是直接报错退出。
-/// 没有分类，用户只能看到「启动超时」这种无法自诊断的信息。
-pub fn classify_start_error(stderr_tail: &str) -> &'static str {
-    let s = stderr_tail.to_lowercase();
-    if s.contains("outofdevicememory")
-        || s.contains("out of memory")
-        || s.contains("insufficient memory")
-        || s.contains("vk::error")
-    {
-        "GPU_OOM"
-    } else if s.contains("unsupported backend") || s.contains("failed to find backend") {
-        "BACKEND_UNSUPPORTED"
-    } else if s.contains("failed to load model")
-        || s.contains("unknown architecture")
-        || s.contains("not within the file bounds")
-        || s.contains("model is corrupted")
-    {
-        "MODEL_LOAD_FAILED"
-    } else {
-        "SIDECAR_START_FAILED"
-    }
-}
-
-/// 生成随机会话 API Key —— 防止本机其他进程访问推理服务
-pub fn generate_api_key() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let pid = std::process::id();
-    format!("{:x}{:x}", ts, pid)
 }
 
 #[allow(dead_code)]
