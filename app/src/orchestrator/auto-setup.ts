@@ -41,7 +41,7 @@
 
 import { verifyCandidates, verifyModelFlow, type FlowVerifyResult } from './verify-flow.ts'
 import { LLMClient, type ModelTier } from './llm.ts'
-import type { AutoConfigureResult, Selection } from './types.ts'
+import type { AutoConfigureResult, LimitingFactor, Selection } from './types.ts'
 
 /**
  * ★ 硬件档位 → LLM 档位 的映射
@@ -228,4 +228,78 @@ export async function verifySingleModel(
   modelName: string,
 ): Promise<FlowVerifyResult> {
   return verifyModelFlow(client, { modelName })
+}
+
+// ─────────────────────────────────────────────────────────────
+// 用户提示文案（第十一轮新增）
+// ─────────────────────────────────────────────────────────────
+
+/**
+ * ★★★ 生成「上限受限」的提示文案
+ *
+ * ★★★ 为什么这段逻辑要放在**可测试的模块**里，而不是写在渲染函数里：
+ *   渲染函数（`main.ts` 的 `renderAutoReport`）没有测试环境，
+ *   写在那里的逻辑等于**没有测试覆盖** ——
+ *   而这段文案恰恰决定用户能不能多拿 16pp 准确率。
+ *
+ *   原则：**界面层不该有业务规则**（dev-plan 的分层约定）。
+ *   这里只生成「纯文本」，前端拿去做渲染。
+ *
+ * @param limitingFactor Rust 侧给出的受限类型
+ * @param device        设备画像（用于把数字说清楚）
+ * @returns 提示文案；没有受限因素时返回空字符串
+ */
+export function buildLimitingHint(
+  limitingFactor: LimitingFactor | undefined,
+  device: { availableMemoryGb: number; freeDiskGb: number },
+): string {
+  if (!limitingFactor) return ''
+
+  switch (limitingFactor) {
+    case 'diskSpace':
+      return (
+        `💡 磁盘空间只剩 ${device.freeDiskGb} GB。` +
+        `清出一些空间后，还能换成更准的大模型（准确率可达 92%）。`
+      )
+    case 'memory':
+      return (
+        `💡 当前可用内存只有 ${device.availableMemoryGb} GB。` +
+        `关掉一些占内存的程序后，还能换成更准的大模型。`
+      )
+    case 'memoryAndDisk':
+      return (
+        `💡 内存和磁盘都比较紧张` +
+        `（可用 ${device.availableMemoryGb} GB 内存 / ${device.freeDiskGb} GB 磁盘）。` +
+        `清理一下后可以换成更准的大模型。`
+      )
+    default:
+      return ''
+  }
+}
+
+/**
+ * ★★★ 生成「未实测」提示文案
+ *
+ * ★★★ 这条不能省：
+ *   用户自己下载的模型我们**没测过**，
+ *   准确率只是排序用的**占位值**。
+ *   如果界面显示「实测 60%」，就是在**编造我们没做过的测量**。
+ *
+ * ★ 用户对这个项目的要求里明确写着「不要夸大数字」。
+ */
+export function buildUnmeasuredNote(measured: boolean): string {
+  if (measured) return ''
+  return '这个模型我们还没实测过准确率，首次使用时会自动检测是否正常。'
+}
+
+/**
+ * ★★★ 把准确率渲染成用户能懂的文案 —— 区分实测与未实测
+ *
+ * ★ 没有实测数据时**不显示数字** ——
+ *   显示一个占位数字比不显示更糟：
+ *   用户会把它当成真实测量结果。
+ */
+export function formatAccuracy(measuredAccuracy: number, measured: boolean): string {
+  if (!measured) return '未实测'
+  return `${measuredAccuracy}%`
 }

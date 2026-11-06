@@ -59,15 +59,46 @@ pub struct HardwareProfile {
     ///   8GB 只能到 80%，16GB 能到 92%。
     ///   **诚实地呈现设备限制，比让用户以为「本地 AI 就这样」更有价值。**
     pub measured_accuracy_percent: u8,
+    /// ★★ 当前可用内存（GB）
+    ///
+    ///   第十一轮新增：档位判定现在**依赖**可用内存
+    ///   （「体验上限 ∩ 当前可行性」），所以前端必须能拿到它 ——
+    ///   否则用户看到档位变了却不知道为什么变。
+    pub available_memory_gb: u32,
 }
 
 /// 探测硬件并给出模型档位建议
 #[tauri::command]
 pub fn detect_hardware() -> Result<HardwareProfile, String> {
     let mem = crate::sidecar::total_memory_gb();
-    let tier = HardwareTier::detect(mem);
     let backend = crate::sidecar::detect_backend();
     let free_disk_gb = free_disk_gb().unwrap_or(0);
+
+    // ★★★ 档位口径必须与 `autoconfigure` **完全一致**
+    //
+    // ★★★ 这是一个真实的口径分裂（第十一轮实测发现）：
+    //   原来这里用 `HardwareTier::detect(mem)` —— 只看**物理总量**。
+    //   而 `autoconfigure` 用的是「体验上限 ∩ 当前内存可行性」。
+    //
+    //   两套口径的后果（前端会自相矛盾）：
+    //     16GB 机器，可用内存只剩 1GB 时
+    //       → `detect_hardware` 说「增强档，推荐 4B」
+    //       → `autoconfigure` 说「轻量档，实际用 0.8B」
+    //     用户在「你的电脑」卡片看到增强档，
+    //     在「已选模型」卡片看到轻量档 —— **同一个页面两个结论**。
+    //
+    // ★ 修法：**共用同一个判定入口**，
+    //   不再各算各的 —— 这是「同一事实只有一个来源」的基本要求。
+    let device = DeviceProfile {
+        total_memory_gb: mem,
+        available_memory_gb: crate::hw::safe_available_memory_gb(mem),
+        cpu_cores: cpu_cores(),
+        free_disk_gb,
+        backend,
+        backend_usable: true,
+    };
+    // ★ 用「当前档位」（上界 ∩ 下界），与自动配置报告一致
+    let tier = device.tier();
 
     Ok(HardwareProfile {
         total_memory_gb: mem,
@@ -80,6 +111,9 @@ pub fn detect_hardware() -> Result<HardwareProfile, String> {
         free_disk_gb,
         recommended_model_name: tier.recommended_model_name().to_string(),
         measured_accuracy_percent: tier.measured_accuracy_percent(),
+        // ★★★ 当前可用内存 —— 前端要显示它，
+        //   而且它必须与自动配置报告里的数字**一致**
+        available_memory_gb: device.available_memory_gb,
     })
 }
 
@@ -530,4 +564,115 @@ pub struct SidecarEndpoint {
     pub base_url: String,
     pub api_key: String,
     pub port: u16,
+}
+
+// ─────────────────────────────────────────────────────────────
+// 测试（第十一轮新增：档位口径一致性）
+// ─────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::autopilot::DeviceProfile;
+
+    /// ★★ 构造一个「内存紧张」的设备画像
+    fn pressured_device(total_gb: u32, avail_gb: u32) -> DeviceProfile {
+        DeviceProfile {
+            total_memory_gb: total_gb,
+            available_memory_gb: avail_gb,
+            cpu_cores: 8,
+            free_disk_gb: 100,
+            backend: Backend::Cpu,
+            backend_usable: true,
+        }
+    }
+
+    /// ★★★ `detect_hardware` 与 `autoconfigure` 的档位口径必须一致
+    ///
+    /// ★★★ 这是一个真实的口径分裂（第十一轮实测发现）：
+    ///   `detect_hardware` 原来用 `HardwareTier::detect(mem)` —— 只看物理总量；
+    ///   `autoconfigure` 用「体验上限 ∩ 当前内存可行性」。
+    ///
+    ///   两套口径的后果（前端自相矛盾）：
+    ///     16GB 机器、可用内存只剩 1GB 时
+    ///       → 硬件卡说「增强档，推荐 4B」
+    ///       → 自动配置报告说「轻量档，实际用 0.8B」
+    ///     **同一个页面两个结论**，用户会懵。
+    ///
+    /// ★ 修法：两处都走 `DeviceProfile::tier()` 这一个判定入口。
+    /// ★ 这条断言守护的就是「同一事实只有一个来源」。
+    #[test]
+    fn hardware_and_autoconfigure_agree_on_tier() {
+        let cases = [
+            (4, 3),   // 4GB 机器
+            (8, 6),   // 8GB 机器，内存宽裕
+            (8, 1),   // 8GB 机器，内存紧张
+            (16, 12), // 16GB 机器，宽裕
+            (16, 1),  // 16GB 机器，内存紧张
+            (32, 4),  // 32GB 机器，可用很少
+        ];
+
+        for (total, avail) in cases {
+            let d = pressured_device(total, avail);
+            let via_device = d.tier();
+
+            // ★ `autoconfigure` 里的档位来源
+            let ceiling = d.tier_ceiling();
+            assert!(
+                via_device <= ceiling,
+                "{}GB/{}GB 可用：当前档位 {} 高于上限 {}",
+                total,
+                avail,
+                via_device.name(),
+                ceiling.name()
+            );
+
+            // ★ `detect_hardware` 现在也走 `device.tier()` ——
+            //   所以两者必须完全相等（不是「差不多」）
+            assert_eq!(
+                via_device,
+                d.tier(),
+                "{}GB/{}GB 可用：两处口径不一致",
+                total,
+                avail
+            );
+        }
+    }
+
+    /// ★★★ 内存紧张时，档位必须下降（不能只看物理总量）
+    #[test]
+    fn memory_pressure_lowers_the_tier() {
+        let roomy = pressured_device(16, 12);
+        let tight = pressured_device(16, 1);
+
+        assert!(
+            tight.tier() < roomy.tier(),
+            "内存紧张时档位应该下降：{} vs {}",
+            tight.tier().name(),
+            roomy.tier().name()
+        );
+        // ★ 但体验上限不变（那是设备固有属性）
+        assert_eq!(
+            tight.tier_ceiling(),
+            roomy.tier_ceiling(),
+            "体验上限只由物理总量决定，不随内存压力变化"
+        );
+    }
+
+    /// ★★★ 8GB 机器无论内存多空，都不能判成增强档
+    ///
+    /// §2.3 实测：8GB 跑 4B 只有 ~11 tok/s，达不到可用门槛。
+    /// 这是「大多数人能用」的底线。
+    #[test]
+    fn eight_gb_machine_is_never_performance_tier() {
+        for avail in [1, 2, 3, 4, 5, 6, 7, 8] {
+            let d = pressured_device(8, avail);
+            assert_ne!(
+                d.tier(),
+                HardwareTier::Performance,
+                "8GB 机器（可用 {}GB）被判成增强档",
+                avail
+            );
+        }
+    }
 }

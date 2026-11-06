@@ -39,6 +39,23 @@ pub mod smoke;
 #[path = "../tests/real_device.rs"]
 mod real_device;
 
+/// ★★★ 弱机场景验收测试（第十一轮新增）
+///
+/// ★ 为什么单独一个文件：
+///   `real_device.rs` 验证「本机探测准不准」，
+///   而这个文件验证「**一台弱机器从头到尾会发生什么**」。
+///
+/// ★ 为什么弱机是重点：
+///   用户的原话是「需要让大多数人的设备都能流畅使用」——
+///   大多数人的设备就是 8GB 内存的轻薄本。
+///   大机器上一切正常不代表产品成立。
+///
+/// ★ 验收标准不是「选出了某个模型」，而是：
+///   **小白用户看完这句话，知道下一步该干什么。**
+#[cfg(test)]
+#[path = "../tests/weak_device.rs"]
+mod weak_device;
+
 pub use commands::AppState;
 pub use hw::{Backend, HardwareTier};
 pub use permission::Permissions;

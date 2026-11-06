@@ -213,6 +213,43 @@ export interface RejectedModel {
   reason: string
 }
 
+/**
+ * ★★ 阻塞类型 —— 让前端能分别渲染内存/磁盘提示
+ *
+ * ★ 内存不足与磁盘不足的**解法完全不同**：
+ *   内存 → 关掉其他程序
+ *   磁盘 → 清理磁盘空间
+ * 而且**可能同时发生** —— 必须能分开呈现，不能合并成一句话。
+ */
+export type BlockedKind =
+  | 'memory'
+  | 'disk'
+  | 'memoryAndDisk'
+  | 'noModel'
+  | 'backendUnavailable'
+
+/** ★ 结构化的阻塞信息 */
+export interface BlockedInfo {
+  kind: BlockedKind
+  requiredMemoryGb: number
+  availableMemoryGb: number
+  requiredDiskGb: number
+  freeDiskGb: number
+  /** 面向小白的一句话说明 */
+  message: string
+}
+
+/**
+ * ★★★ 上限受限的原因
+ *
+ * ★★★ 即使现在能跑，也要告诉用户「什么卡住了上限」：
+ *   磁盘只剩 1GB 时选型器会挑 0.8B（装得下），
+ *   但**磁盘快满这件事不能只藏在折叠列表里** ——
+ *   用户默认不会展开那个区域，等于信息丢失。
+ *   清一下磁盘就能用 4B（92% vs 76%），这个价值必须主动说出来。
+ */
+export type LimitingFactor = 'diskSpace' | 'memory' | 'memoryAndDisk'
+
 /** 选型结果 */
 export interface Selection {
   fileName: string
@@ -222,6 +259,13 @@ export interface Selection {
   reason: string
   /** 实测准确率（百分比） */
   measuredAccuracy: number
+  /**
+   * ★★ 这个准确率是实测得来的吗？
+   *
+   * ★ 为 false 时 `measuredAccuracy` 是**占位值**，
+   *   前端**不得**说「实测 X%」—— 那是在编造我们没做过的测量。
+   */
+  measured: boolean
   /** ★ 降级说明 */
   degradedNote: string
   /** ★ 被排除的候选 */
@@ -230,6 +274,10 @@ export interface Selection {
   canRun: boolean
   /** ★ 跑不起来的原因 */
   blockedReason: string
+  /** ★ 结构化的阻塞信息（可选） */
+  blocked?: BlockedInfo
+  /** ★★★ 是什么限制了这台电脑的上限（可选） */
+  limitingFactor?: LimitingFactor
 }
 
 /** `autoconfigure` 命令的完整返回值 */

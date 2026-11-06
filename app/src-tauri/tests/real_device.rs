@@ -213,4 +213,84 @@ fn tier_mapping_is_consistent_at_real_boundaries() {
         crate::hw::HardwareTier::Performance
     );
 }
+
+/// ★★★ 真机探测的数字代入「弱机画像」后，行为必须正确
+///
+/// ★★★ 这是第十一轮新增的交叉验证：
+///   `real_device.rs` 验证「探测准不准」，
+///   `weak_device.rs` 验证「弱机会怎样」——
+///   但中间缺一环：**用真机探测出的量级去构造弱机画像**，
+///   看两套逻辑接起来会不会打架。
+///
+/// ★ 典型它能抓到的 bug：
+///   真机探测出「可用内存 8GB」，但某个换算把它当成 80GB
+///   → 弱机画像失真 → 档位判定全错。
+#[test]
+fn real_probe_values_make_sense_as_weak_device_input() {
+    let total = total_memory_gb();
+    let available = safe_available_memory_gb(total);
+
+    // ★ 真机探测出的可用内存必须占总量的一定比例
+    //   （否则说明单位或解析错了）
+    assert!(
+        available <= total,
+        "可用内存 {} 超过总内存 {}",
+        available,
+        total
+    );
+
+    // ★ 把真机探测到的「总量 + 可用量」缩放成一台 8GB 弱机，
+    //   可用量按同样比例缩放 —— 模拟「同款机器内存更少」
+    let real_ratio = if total > 0 {
+        available as f64 / total as f64
+    } else {
+        0.5
+    };
+    let weak_avail = (8.0 * real_ratio).round() as u32;
+
+    let weak = DeviceProfile {
+        total_memory_gb: 8,
+        available_memory_gb: weak_avail,
+        cpu_cores: 4,
+        free_disk_gb: 28,
+        backend: crate::hw::Backend::Cpu,
+        backend_usable: true,
+    };
+
+    let ceiling = weak.tier_ceiling();
+    let current = weak.tier();
+
+    println!(
+        "真机比例缩放的 8GB 弱机：可用 {}GB → 档位 {}（上限 {}）",
+        weak_avail,
+        current.name(),
+        ceiling.name()
+    );
+
+    // ★ 8GB 机器的体验上限必须是标准档
+    assert_eq!(
+        ceiling,
+        crate::hw::HardwareTier::Standard,
+        "8GB 机器的体验上限应该是标准档"
+    );
+    // ★ 当前档位不能高于体验上限
+    assert!(
+        current <= ceiling,
+        "当前档位 {} 高于体验上限 {}",
+        current.name(),
+        ceiling.name()
+    );
+
+    // ★★★ 关键：按真机比例缩放后，8GB 机器绝不能选 4B
+    let candidates: Vec<(String, u64)> = vec![
+        ("qwen3.5-0.8b-q4km.gguf".into(), 532_517_120),
+        ("qwen3.5-2b-q4km.gguf".into(), 1_280_835_840),
+        ("qwen3.5-4b-q4km.gguf".into(), 2_740_937_888),
+    ];
+    let s = Selector::new(&candidates, weak).select();
+    assert_ne!(
+        s.file_name, "qwen3.5-4b-q4km.gguf",
+        "8GB 机器选了 4B —— 实测只有 11 tok/s"
+    );
+}
 } // mod real_device_tests

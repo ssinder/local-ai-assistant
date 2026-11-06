@@ -6,7 +6,14 @@
  *
  * 用法：node --experimental-strip-types scripts/test_auto_setup.ts
  */
-import { runAutoSetup, toModelTier, TIER_TO_MODEL_TIER } from '../app/src/orchestrator/auto-setup.ts'
+import {
+  runAutoSetup,
+  toModelTier,
+  TIER_TO_MODEL_TIER,
+  buildLimitingHint,
+  buildUnmeasuredNote,
+  formatAccuracy,
+} from '../app/src/orchestrator/auto-setup.ts'
 import { LLMClient } from '../app/src/orchestrator/llm.ts'
 import type { AutoConfigureResult } from '../app/src/orchestrator/types.ts'
 
@@ -245,6 +252,61 @@ section('3. 边界情形')
     },
   })
   check('摘要提到引擎/文件', /引擎|文件|无法完成检测/.test(r.summary), r.summary)
+}
+
+// ── 4. 用户提示文案（第十一轮新增）──────────────────────
+//
+// ★★★ 这组测试守护的是「信息不丢失」与「不编造数据」：
+//   上限受限的提示必须出现（用户要靠它知道清磁盘能更强），
+//   未实测的模型不得显示成「实测 X%」（那是编造我们没做过的测量）。
+
+section('上限受限提示')
+
+{
+  const device = { availableMemoryGb: 6, freeDiskGb: 1 }
+
+  // 磁盘受限
+  const diskHint = buildLimitingHint('diskSpace', device)
+  check('磁盘受限时给出提示', diskHint.length > 0)
+  check('磁盘提示说明了剩余空间', diskHint.includes('1 GB'), diskHint)
+  check('磁盘提示给出可操作建议', /清理|清出/.test(diskHint), diskHint)
+  check('磁盘提示提到能换更准的模型', /更准|大模型|92/.test(diskHint), diskHint)
+
+  // 内存受限
+  const memHint = buildLimitingHint('memory', device)
+  check('内存受限时给出提示', memHint.length > 0)
+  check('内存提示说明了可用内存', memHint.includes('6 GB'), memHint)
+  check('内存提示给出可操作建议', /关掉|关闭/.test(memHint), memHint)
+
+  // 两者都受限
+  const bothHint = buildLimitingHint('memoryAndDisk', device)
+  check('两者都受限时给出提示', bothHint.length > 0)
+  check('两者都受限的提示提到内存', /内存/.test(bothHint), bothHint)
+  check('两者都受限的提示提到磁盘', /磁盘/.test(bothHint), bothHint)
+
+  // 没有受限因素 → 不给建议（避免无意义的打扰）
+  check('无受限因素时不提示', buildLimitingHint(undefined, device) === '')
+}
+
+section('未实测模型不得显示成实测')
+
+{
+  check('实测模型不显示额外提示', buildUnmeasuredNote(true) === '')
+
+  const note = buildUnmeasuredNote(false)
+  check('未实测模型给出提示', note.length > 0)
+  check('未实测提示说明会自动检测', /自动检测/.test(note), note)
+  check('未实测提示不含百分比', !note.includes('%'), note)
+}
+
+section('准确率展示')
+
+{
+  check('实测显示百分比', formatAccuracy(92, true) === '92%')
+  check('实测显示实测值', formatAccuracy(76, true) === '76%')
+  // ★★★ 关键：未实测时**不能**显示占位数字
+  check('未实测不显示数字', formatAccuracy(60, false) === '未实测')
+  check('未实测不显示百分号', !formatAccuracy(60, false).includes('%'))
 }
 
 // ── 汇总 ──────────────────────────────────────────────────

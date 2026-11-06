@@ -21,6 +21,11 @@
  *   **界面层不该有业务规则**，前端只负责展示决策报告。
  */
 import { invoke } from '@tauri-apps/api/core'
+// ★★ 用户提示文案来自可测试的模块 —— 界面层不写业务规则
+import {
+  buildLimitingHint,
+  buildUnmeasuredNote,
+} from './orchestrator/auto-setup.ts'
 
 // ── 类型（与 Rust 侧 serde 输出对应）─────────────────────────
 
@@ -35,6 +40,8 @@ interface HardwareProfile {
   freeDiskGb: number
   recommendedModelName: string
   measuredAccuracyPercent: number
+  /** ★ 当前可用内存 —— 第十一轮新增，与自动配置报告口径一致 */
+  availableMemoryGb: number
 }
 
 interface ModelFile {
@@ -75,6 +82,21 @@ interface RejectedModel {
   reason: string
 }
 
+/** ★★ 阻塞类型 —— 内存与磁盘的解法完全不同，必须分开渲染 */
+type BlockedKind = 'memory' | 'disk' | 'memoryAndDisk' | 'noModel' | 'backendUnavailable'
+
+interface BlockedInfo {
+  kind: BlockedKind
+  requiredMemoryGb: number
+  availableMemoryGb: number
+  requiredDiskGb: number
+  freeDiskGb: number
+  message: string
+}
+
+/** ★★★ 上限受限的原因 —— 即使能跑也要主动告知 */
+type LimitingFactor = 'diskSpace' | 'memory' | 'memoryAndDisk'
+
 interface Selection {
   fileName: string
   sizeBytes: number
@@ -82,6 +104,11 @@ interface Selection {
   /** ★ 为什么选它 —— 展示给用户，不做黑盒 */
   reason: string
   measuredAccuracy: number
+  /**
+   * ★★ 这个准确率是实测得来的吗？
+   * 为 false 时是占位值 —— 前端**不得**说「实测 X%」。
+   */
+  measured: boolean
   /** ★ 降级说明 */
   degradedNote: string
   /** ★ 被排除的候选 —— 让用户知道「为什么不是别的」 */
@@ -90,6 +117,10 @@ interface Selection {
   canRun: boolean
   /** ★ 跑不起来的原因（用户可操作） */
   blockedReason: string
+  /** ★ 结构化的阻塞信息 */
+  blocked?: BlockedInfo
+  /** ★★★ 是什么限制了这台电脑的上限 */
+  limitingFactor?: LimitingFactor
 }
 
 interface AutoConfigureResult {
@@ -164,6 +195,10 @@ function render(): void {
       <div class="hw-row">
         <span class="hw-label">内存</span>
         <span class="hw-value">${hw.totalMemoryGb} GB</span>
+      </div>
+      <div class="hw-row">
+        <span class="hw-label">当前可用</span>
+        <span class="hw-value">${hw.availableMemoryGb} GB</span>
       </div>
       <div class="hw-row">
         <span class="hw-label">推荐档位</span>
@@ -260,6 +295,35 @@ function renderAutoReport(): void {
     </div>
   `
 
+  // ★★★ 上限受限提示 —— 即使现在能跑，也要主动告诉用户
+  //
+  //   ★★★ 为什么必须有这个（第十一轮实测抓出来的真缺陷）：
+  //     16GB 机器，磁盘只剩 1GB → 选型器挑 0.8B（装得下）→ 能跑。
+  //     但磁盘快满这件事如果只藏在「被排除候选」的折叠列表里，
+  //     用户根本不会看到 —— 他会以为「我这电脑只能跑小模型」。
+  //
+  //     实际上清一下磁盘就能用 4B（92% vs 76%）。
+  //     **主动告知** 和 **藏在折叠区** 的差别，是用户能不能多拿 16pp 准确率。
+  //
+  // ★ 文案生成放在 `auto-setup.ts`（可测试），前端只负责渲染。
+  const limitingHint = buildLimitingHint(sel.limitingFactor, device)
+  const limiting = limitingHint
+    ? `<div class="decision-hint">${esc(limitingHint)}</div>`
+    : ''
+
+  // ★★ 阻塞信息分块渲染 —— 内存与磁盘的解法完全不同
+  const blocked = !sel.canRun
+    ? `<div class="decision-blocked">${esc(sel.blockedReason)}</div>`
+    : ''
+
+  // ★★★ 准确率展示必须区分「实测」与「未实测」
+  //
+  //   用户自己下载的模型没测过 —— 说「实测 60%」是编造我们没做过的测量。
+  const accuracyNote = buildUnmeasuredNote(sel.measured)
+  const accuracyBlock = accuracyNote
+    ? `<div class="decision-hint">${esc(accuracyNote)}</div>`
+    : ''
+
   const decision = `
     <div class="decision">
       <div class="decision-title">
@@ -267,7 +331,9 @@ function renderAutoReport(): void {
       </div>
       <div class="decision-why">${esc(sel.reason)}</div>
       ${sel.degradedNote ? `<div class="decision-degraded">${esc(sel.degradedNote)}</div>` : ''}
-      ${!sel.canRun ? `<div class="decision-blocked">${esc(sel.blockedReason)}</div>` : ''}
+      ${accuracyBlock}
+      ${limiting}
+      ${blocked}
     </div>
     ${metrics}
   `

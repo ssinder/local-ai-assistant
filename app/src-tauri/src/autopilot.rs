@@ -74,7 +74,24 @@ pub struct ModelProfile {
     ///
     /// ★ 六模型横评实测值（docs/benchmarks.md §10.12）。
     ///   选型器直接用它排序 —— 这是「实测结论驱动选型」的核心。
+    ///
+    /// ★★ 对于**知识库里没有**的模型（用户自己下的），
+    ///   这个值是**占位的中性值**（60），不是测量结果。
+    ///   展示时必须配合 `measured` 标志区分 ——
+    ///   对用户说「实测准确率 60%」是**编造实测结论**。
     pub measured_accuracy: u8,
+    /// ★★ 这个准确率是**实测得来**的吗？
+    ///
+    /// ★★★ 为什么必须区分：
+    ///   知识库里的 6 个模型：实测值（92 / 83 / 80 / 76 / 56 / 51）。
+    ///   用户自己下载的模型：**没测过**，只能给中性占位值 60。
+    ///
+    ///   如果不区分，文案会写「实测准确率最高（60%）」——
+    ///   这是在**编造我们没做过的测量**，而且是对用户的承诺。
+    ///
+    /// ★ 用户对这个项目的要求里有一条：不要夸大数字。
+    ///   「未实测」和「实测 60%」是完全不同的两件事。
+    pub measured: bool,
     /// ★ 是否会在约束解码下发生「空值传播塌陷」
     ///
     ///   实测结论（docs/benchmarks.md §10.9）：
@@ -103,6 +120,7 @@ pub const MODEL_CATALOG: &[ModelProfile] = &[
         size_bytes: 2_740_937_888,
         min_tier: HardwareTier::Performance,
         measured_accuracy: 92, // 实测 91.7%
+        measured: true,
         collapses_on_schema: false,
         known_issue: "",
         measured_tps: 50.4,
@@ -113,6 +131,7 @@ pub const MODEL_CATALOG: &[ModelProfile] = &[
         size_bytes: 2_497_280_736,
         min_tier: HardwareTier::Performance,
         measured_accuracy: 83, // 实测 83.3%
+        measured: true,
         collapses_on_schema: false,
         known_issue: "",
         measured_tps: 60.6,
@@ -123,6 +142,7 @@ pub const MODEL_CATALOG: &[ModelProfile] = &[
         size_bytes: 1_280_835_840,
         min_tier: HardwareTier::Standard,
         measured_accuracy: 80, // 实测 79.9%
+        measured: true,
         collapses_on_schema: false,
         known_issue: "",
         measured_tps: 102.2,
@@ -133,6 +153,7 @@ pub const MODEL_CATALOG: &[ModelProfile] = &[
         size_bytes: 532_517_120,
         min_tier: HardwareTier::Minimal,
         measured_accuracy: 76, // 实测 75.7%
+        measured: true,
         collapses_on_schema: false,
         known_issue: "",
         measured_tps: 173.1,
@@ -143,6 +164,7 @@ pub const MODEL_CATALOG: &[ModelProfile] = &[
         size_bytes: 1_561_318_368,
         min_tier: HardwareTier::Standard,
         measured_accuracy: 56, // 实测 55.6%
+        measured: true,
         collapses_on_schema: true,
         known_issue: "结构化抽取时整段字段塌陷（实测 2/6 分）",
         measured_tps: 96.5,
@@ -153,6 +175,7 @@ pub const MODEL_CATALOG: &[ModelProfile] = &[
         size_bytes: 688_065_920,
         min_tier: HardwareTier::Minimal,
         measured_accuracy: 51, // 实测 50.7%
+        measured: true,
         collapses_on_schema: true,
         known_issue: "会按训练语料里的典型简历套模板，不是抽取原文",
         measured_tps: 199.0,
@@ -601,6 +624,48 @@ pub struct RejectedModel {
     pub reason: String,
 }
 
+/// ★★★ 阻塞的类型 —— 让前端能分别展示不同的解法
+///
+/// ★★★ 为什么要有这个枚举，而不是只靠文案区分：
+///   「内存不足」和「磁盘不足」的**解法完全不同**
+///   （关程序 vs 清磁盘），而且**可能同时发生**。
+///   只给一段文本，前端就没法把两个提示分开渲染 ——
+///   用户会看到一句混合的「内存不足或磁盘不足」，等于让他自己猜。
+///
+/// ★ 前端据此把两类提示渲染成两块不同的卡片。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BlockedKind {
+    /// 内存不够 —— 解法是关闭其他程序
+    Memory,
+    /// 磁盘空间不够 —— 解法是清理磁盘
+    Disk,
+    /// 两者都不够 —— 两个解法都要给
+    MemoryAndDisk,
+    /// 没有模型文件 —— 解法是下载模型
+    NoModel,
+    /// 后端不可用 —— 解法是检查运行环境
+    BackendUnavailable,
+}
+
+/// ★★★ 结构化的阻塞信息
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlockedInfo {
+    /// ★ 阻塞的类型 —— 前端据此分别渲染
+    pub kind: BlockedKind,
+    /// 需要多少内存（GB）—— 仅 Memory / MemoryAndDisk 有值
+    pub required_memory_gb: f64,
+    /// 当前可用内存（GB）
+    pub available_memory_gb: u32,
+    /// 需要多少磁盘空间（GB）—— 仅 Disk / MemoryAndDisk 有值
+    pub required_disk_gb: u64,
+    /// 当前磁盘剩余（GB）
+    pub free_disk_gb: u64,
+    /// ★ 面向小白的一句话说明
+    pub message: String,
+}
+
 /// 选型结果
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -614,7 +679,11 @@ pub struct Selection {
     /// ★ 为什么要选它 —— 展示给用户，不做黑盒
     pub reason: String,
     /// 实测准确率（百分比）
+    ///
+    /// ★★ 看 `measured` 标志 —— 为 false 时这是**占位值**，不是测量结果。
     pub measured_accuracy: u8,
+    /// ★★ 这个准确率是实测得来的吗？—— false 时前端不得说「实测」
+    pub measured: bool,
     /// ★ 降级说明（如果做了降级，告诉用户降到了什么程度）
     pub degraded_note: String,
     /// 被排除的候选 —— 让用户知道「为什么不是别的」
@@ -623,6 +692,42 @@ pub struct Selection {
     pub can_run: bool,
     /// 预检不通过的原因（用户可操作）
     pub blocked_reason: String,
+    /// ★★★ 结构化的阻塞信息（可选）—— 前端据此分别渲染内存/磁盘提示
+    ///
+    /// ★ 为什么是 `Option`：不是所有阻塞都有结构化形式
+    ///   （比如后端不可用只需要一句话）。
+    ///   保留 `blocked_reason` 作为**向后兼容**的纯文本字段。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<BlockedInfo>,
+    /// ★★★ 是什么限制了这台电脑的上限（可选）
+    ///
+    /// ★★★ 为什么必须有这个字段：
+    ///   场景 —— 16GB 机器，内存充足，但**磁盘只剩 1GB**。
+    ///   选型器挑了 0.8B（532MB，装得下）→ `can_run: true`。
+    ///
+    ///   表面上看没问题，但用户会收到「你的电脑适合增强档」这种提示，
+    ///   而**磁盘快满这件事一个字都没提** ——
+    ///   用户以为电脑只能这样，实际上清一下磁盘就能用 4B。
+    ///
+    ///   这属于**信息丢失**：诊断信息存在，但被丢在了
+    ///   「被排除候选」的列表里（用户默认不会展开那个折叠区）。
+    ///
+    ///   所以这里显式记录「上限被什么卡住了」，
+    ///   让前端能主动提示「清一下磁盘还能更强」。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limiting_factor: Option<LimitingFactor>,
+}
+
+/// ★★★ 上限受限的原因
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LimitingFactor {
+    /// ★ 磁盘空间不够 —— 清一下磁盘就能用更大的模型
+    DiskSpace,
+    /// ★ 内存不够 —— 关掉其他程序就能用更大的模型
+    Memory,
+    /// 两者都受限
+    MemoryAndDisk,
 }
 
 /// ★★ 选型器 —— 核心逻辑
@@ -703,6 +808,9 @@ impl<'a> Selector<'a> {
                     min_tier: infer_tier(file_name, Some(*size_bytes))
                         .unwrap_or(HardwareTier::Performance),
                     measured_accuracy: 60, // 未实测，给中性值
+                    // ★★ 关键：这是**占位值**，不是测量结果。
+                    //   展示时必须说「未实测」，不能说「实测 60%」。
+                    measured: false,
                     collapses_on_schema: false, // 未实测 → 不排除它
                     known_issue: "",
                     measured_tps: 0.0,
@@ -734,6 +842,40 @@ impl<'a> Selector<'a> {
                 .then(a.2.cmp(&b.2))
         });
 
+        // ★★★ 追踪「是什么限制了这台电脑的上限」
+        //
+        // ★★★ 这是第十一轮实测抓出来的真缺陷。
+        //
+        //   场景：16GB 机器，内存充足，**磁盘只剩 1GB**。
+        //   选型器排序后挑第一个能跑的 —— 0.8B（532MB，装得下）。
+        //   于是 `can_run: true`，用户看到「你的电脑适合增强档」。
+        //
+        //   **但磁盘快满这件事一个字都没提。**
+        //   磁盘不足只出现在「被排除候选」的折叠列表里
+        //   （4B/2B 都写着「磁盘空间不足」）——
+        //   而那个折叠区用户默认不会展开。
+        //
+        //   后果：用户以为「我这电脑只能跑小模型」，
+        //   实际上清一下磁盘就能用 4B（准确率 92% vs 76%）。
+        //   这是**信息丢失**，不是判断错误 —— 诊断信息存在，但没送到用户眼前。
+        //
+        // ★ 所以这里记录两个事实：
+        //   `disk_blocked`：有没有候选**只**因为磁盘不够被排除
+        //   `mem_blocked`：有没有候选**只**因为内存不够被排除
+        //
+        //   只有当「存在一个更大的候选被磁盘卡住」时，
+        //   才提示用户「清磁盘还能更强」——
+        //   否则会给出无意义的建议。
+        let mut disk_blocked = false;
+        let mut mem_blocked = false;
+
+        // ★★★ 能跑通的候选（先收集，最后统一决定选谁）
+        //
+        // ★ 为什么要先收集再决定：
+        //   「找到第一个就 return」会让排在后面的候选**凭空消失** ——
+        //   既没被选中，也不在排除列表里，用户完全不知道自己下过的模型被无视了。
+        let mut runnable: Vec<(String, ModelProfile, u64)> = Vec::new();
+
         // ── 选第一个可跑的 ────────────────────────────────────
         //
         // ★★★ 关键设计：内存/磁盘不足**不是硬门槛**，只是「阻塞原因」。
@@ -756,6 +898,25 @@ impl<'a> Selector<'a> {
             let disk_ok = self.device.free_disk_gb * 1_000_000_000 >= *size;
 
             if !mem_ok || !disk_ok {
+                // ★★★ 记录「被哪个维度卡住」
+                //
+                //   ★★ 每个维度**独立**记录，不做「只因 X」的交叉判断：
+                //     `!mem_ok` → 内存维度受限
+                //     `!disk_ok` → 磁盘维度受限
+                //
+                //   两个维度同时受限时，两个标志都为 true，
+                //   最终提示里两个解法都会给。
+                //
+                //   ★ 第一版写成「只因磁盘被卡住」（要求内存够）——
+                //     结果在「内存和磁盘都不足」时磁盘提示整个消失。
+                //     **两个维度混在一起判断 = 同时不足时一个都检测不到。**
+                if !mem_ok {
+                    mem_blocked = true;
+                }
+                if !disk_ok {
+                    disk_blocked = true;
+                }
+
                 // 记下原因但**不排除** —— 留作 fallback 候选
                 rejected.push(RejectedModel {
                     file_name: file_name.clone(),
@@ -764,8 +925,29 @@ impl<'a> Selector<'a> {
                 continue;
             }
 
-            // ★ 找到了
+            // ★ 找到了 —— 但**不要立刻 return**
             //
+            // ★★★ 为什么不能立刻返回（第十一轮实测抓出来的真缺陷）：
+            //   候选是按「准确率 DESC → 体积 ASC」排好序的，
+            //   找到第一个能跑的就 return 的话，
+            //   **排在它后面的候选永远不会被评估** ——
+            //   它们既不会被选中，也**不会出现在排除列表里**。
+            //
+            //   后果实测可见：
+            //     候选 = [phi-3.5-mini(2.4GB, 未实测), qwen3.5-0.8b(0.53GB, 实测)]
+            //     排序后 0.8B 排前面（未知模型准确率 60 < 实测 76）
+            //     → 选中 0.8B → **phi 彻底消失**
+            //
+            //   用户视角：模型文件夹里明明有这个文件，
+            //   但报告里一个字都没提 —— **看起来像被无视了**。
+            //
+            // ★ 所以：先记下「这个能跑」，继续评估剩下的，
+            //   把没选中的候选**按原因**补进排除列表，最后统一返回。
+            runnable.push((file_name.clone(), profile.clone(), *size));
+        }
+
+        // ── 有能跑的 → 取准确率最高的那个 ────────────────────
+        if let Some((file_name, profile, size)) = runnable.first() {
             // ★★ 降级说明用 `ceiling` 比较，不是 `device_tier`：
             //   `device_tier` 会因当前内存紧张而下降，
             //   那时候用户其实**拿到了这个机器能跑的最好模型**，
@@ -773,15 +955,50 @@ impl<'a> Selector<'a> {
             //   `ceiling` 才是「这台机器本来能到什么水平」。
             let degraded = if profile.min_tier != ceiling {
                 format!(
-                    "已自动降级：你的电脑适合 {} 档，这里用的是 {} 档（实测准确率 {}%，实测 {} tok/s）",
+                    "已自动降级：你的电脑适合 {} 档，这里用的是 {} 档（{}）",
                     tier_display_name(ceiling),
                     profile.size_label,
-                    profile.measured_accuracy,
-                    profile.measured_tps
+                    Self::accuracy_phrase(profile),
                 )
             } else {
                 String::new()
             };
+
+            // ★★★ 剩下的可运行候选也要有说法 ——
+            //   否则它们就凭空消失了（上面说的真缺陷）
+            //
+            // ★★★ 而且理由必须**针对这个候选**：
+            //   统一写「也能跑，但 X 的准确率更高」既啰嗦，
+            //   又暗示「你下的这个模型性能差」——
+            //   实际只是我们默认选了实测最准的那个。
+            for (other_name, other_profile, other_size) in runnable.iter().skip(1) {
+                let reason = if !other_profile.measured {
+                    // ★ 候选本身没实测过 —— 说清楚「没数据」而不是「更差」
+                    format!(
+                        "也能跑，但我们没有它的实测数据（准确率未知）；已自动选用 {}（实测准确率 {}%）",
+                        profile.file_name, profile.measured_accuracy
+                    )
+                } else if other_profile.measured_accuracy == profile.measured_accuracy {
+                    format!(
+                        "也能跑，准确率与 {} 相同（{}%），但 {} 更大，占用更多内存",
+                        profile.file_name,
+                        profile.measured_accuracy,
+                        other_name
+                    )
+                } else {
+                    format!(
+                        "也能跑，实测准确率 {}% 比选中的 {}（{}%）低一些",
+                        other_profile.measured_accuracy,
+                        profile.file_name,
+                        profile.measured_accuracy
+                    )
+                };
+                let _ = other_size;
+                rejected.push(RejectedModel {
+                    file_name: other_name.clone(),
+                    reason,
+                });
+            }
 
             return Selection {
                 file_name: file_name.clone(),
@@ -789,18 +1006,23 @@ impl<'a> Selector<'a> {
                 // ★ tier = 被选中模型的档位 —— 它直接决定 ctx / 并发等运行时参数
                 tier: profile.min_tier,
                 reason: format!(
-                    "你的电脑是 {} 档（{}GB 内存，{}GB 可用），{} 在该档位实测准确率最高（{}%），且不会出错",
+                    "你的电脑是 {} 档（{}GB 内存，{}GB 可用），{} 在该档位{}，且不会出错",
                     tier_display_name(ceiling),
                     self.device.total_memory_gb,
                     self.device.available_memory_gb,
                     profile.size_label,
-                    profile.measured_accuracy
+                    Self::selection_phrase(profile),
                 ),
                 measured_accuracy: profile.measured_accuracy,
+                measured: profile.measured,
                 degraded_note: degraded,
                 rejected,
                 can_run: true,
                 blocked_reason: String::new(),
+                blocked: None,
+                // ★★★ 带上「上限被什么卡住」——
+                //   即使现在能跑，也要告诉用户「清一下磁盘还能更强」
+                limiting_factor: Self::limiting_factor(disk_blocked, mem_blocked),
             };
         }
 
@@ -819,8 +1041,37 @@ impl<'a> Selector<'a> {
 
         match fallback {
             Some((file_name, profile, size)) => {
-                let mem_ok = self.device.fits_in_memory(profile);
-                let disk_ok = self.device.free_disk_gb * 1_000_000_000 >= *size;
+                // ★★★ 阻塞诊断必须**汇总所有因素**，不能只看选中的这一个模型
+                //
+                // ★★★ 这是第十一轮实测抓出来的真缺陷：
+                //
+                //   场景：16GB 机器，可用 1GB，磁盘剩 1GB。
+                //   全部候选都跑不动 → fallback 选中**最小**的 0.8B（532MB）。
+                //   对 0.8B 来说：内存不够（需 1.5GB），但**磁盘够**（532MB < 1GB）。
+                //   于是 `shortage_reason` 只报了「内存不足」。
+                //
+                //   **但磁盘其实也不够跑任何大模型** —— 2B 要 2GB、4B 要 3GB，
+                //   而磁盘只剩 1GB。用户清完内存还是跑不了 2B，
+                //   却**一个字都没提磁盘**。
+                //
+                //   这正是「可恢复阻塞必须给完整解法」的体现：
+                //   用户按提示关掉了所有程序，结果还是跑不起来 ——
+                //   因为真正的拦路虎是磁盘。
+                //
+                // ★ 所以诊断要**看全集**：只要有**任何一个**候选被磁盘卡住，
+                //   就必须把磁盘写进提示里。
+                let disk_needed = disk_blocked
+                    || Self::any_blocked_by_disk(&viable, &self.device);
+                let mem_needed = mem_blocked
+                    || Self::any_blocked_by_memory(&viable, &self.device);
+
+                let (_, blocked) = Self::blocked_info(
+                    profile,
+                    *size,
+                    &self.device,
+                    mem_needed,
+                    disk_needed,
+                );
 
                 Selection {
                     file_name: file_name.clone(),
@@ -831,17 +1082,14 @@ impl<'a> Selector<'a> {
                         file_name
                     ),
                     measured_accuracy: profile.measured_accuracy,
+                    measured: profile.measured,
                     degraded_note: "已降到最低配置。实测准确率会明显下降，复杂任务可能出错。"
                         .to_string(),
                     rejected,
                     can_run: false,
-                    blocked_reason: Self::shortage_reason(
-                        profile,
-                        *size,
-                        &self.device,
-                        mem_ok,
-                        disk_ok,
-                    ),
+                    blocked_reason: blocked.message.clone(),
+                    blocked: Some(blocked),
+                    limiting_factor: Self::limiting_factor(disk_blocked, mem_blocked),
                 }
             }
             None => Selection {
@@ -850,17 +1098,171 @@ impl<'a> Selector<'a> {
                 tier: ceiling,
                 reason: "没有找到任何可用的模型文件".to_string(),
                 measured_accuracy: 0,
+                measured: false,
                 degraded_note: String::new(),
                 rejected,
                 can_run: false,
                 blocked_reason:
                     "模型文件夹里没有 .gguf 文件。\n→ 请下载一个模型（推荐 Qwen3.5 系列）后再试。"
                         .to_string(),
+                blocked: Some(BlockedInfo {
+                    kind: BlockedKind::NoModel,
+                    required_memory_gb: 0.0,
+                    available_memory_gb: self.device.available_memory_gb,
+                    required_disk_gb: 0,
+                    free_disk_gb: self.device.free_disk_gb,
+                    message:
+                        "模型文件夹里没有 .gguf 文件。\n→ 请下载一个模型（推荐 Qwen3.5 系列）后再试。"
+                            .to_string(),
+                }),
+                limiting_factor: None,
             },
         }
     }
 
-    /// ★★ 内存/磁盘不足的**精确**诊断文案
+    /// ★★ 有没有任何候选的**磁盘需求**超过了剩余空间
+    ///
+    /// ★★★ 注意这里**不要求**该候选的内存也够：
+    ///   内存和磁盘是**两个独立的维度**。
+    ///
+    ///   ★★★ 第一版写成「只因磁盘被卡住」（还要求内存够）——
+    ///     结果在「内存和磁盘都不足」的场景下**磁盘提示又丢了**：
+    ///     所有候选内存都不够 → 一个都不满足「只因磁盘」→ 返回 false。
+    ///
+    ///   这就是**两个维度混在一起判断**的典型后果：
+    ///   当两个维度**同时**不足时，反而一个都检测不出来。
+    ///
+    /// ★ 正确判据（每个维度独立判断）：
+    ///   磁盘维度：有没有候选的体积 > 剩余磁盘空间
+    ///   内存维度：有没有候选的内存需求 > 可用内存
+    fn any_blocked_by_disk(viable: &[(String, ModelProfile, u64)], device: &DeviceProfile) -> bool {
+        viable
+            .iter()
+            .any(|(_, _, size)| device.free_disk_gb * 1_000_000_000 < *size)
+    }
+
+    /// ★★ 有没有任何候选的**内存需求**超过了可用内存
+    fn any_blocked_by_memory(
+        viable: &[(String, ModelProfile, u64)],
+        device: &DeviceProfile,
+    ) -> bool {
+        viable
+            .iter()
+            .any(|(_, profile, _)| !device.fits_in_memory(profile))
+    }
+
+    /// ★★★ 生成结构化的阻塞信息（内存 / 磁盘 / 两者）
+    ///
+    /// ★★ 与 `shortage_reason` 的区别：
+    ///   `shortage_reason` 只看**选中的那一个模型**缺什么；
+    ///   本函数看**全集** —— 只要有候选被某个因素卡住，就把那个因素写进去。
+    fn blocked_info(
+        profile: &ModelProfile,
+        size_bytes: u64,
+        device: &DeviceProfile,
+        mem_needed: bool,
+        disk_needed: bool,
+    ) -> (BlockedKind, BlockedInfo) {
+        let need_mem = device.required_memory_gb(profile);
+        let need_disk_gb = (size_bytes + 999_999_999) / 1_000_000_000;
+
+        let (kind, message) = match (mem_needed, disk_needed) {
+            (true, true) => (
+                BlockedKind::MemoryAndDisk,
+                format!(
+                    "内存不足（需要约 {}GB，可用 {}GB）且磁盘不足（需要 {}GB，剩余 {}GB）。\n\
+                     → 请关闭其他占内存的程序、清理磁盘空间后重试。",
+                    need_mem,
+                    device.available_memory_gb,
+                    need_disk_gb,
+                    device.free_disk_gb
+                ),
+            ),
+            (true, false) => (
+                BlockedKind::Memory,
+                format!(
+                    "内存不足：{} 需要约 {}GB 可用内存，当前只有 {}GB。\n\
+                     → 请关闭其他占内存的程序（浏览器、IDE 等）后重试。",
+                    profile.size_label, need_mem, device.available_memory_gb
+                ),
+            ),
+            (false, true) => (
+                BlockedKind::Disk,
+                format!(
+                    "磁盘空间不足：{} 需要 {}GB 空间，当前只剩 {}GB。\n\
+                     → 请清理磁盘空间，或删除不需要的模型后重试。",
+                    profile.size_label, need_disk_gb, device.free_disk_gb
+                ),
+            ),
+            (false, false) => (
+                BlockedKind::Memory,
+                format!(
+                    "内存不足：{} 需要约 {}GB 可用内存，当前只有 {}GB。\n\
+                     → 请关闭其他占内存的程序（浏览器、IDE 等）后重试。",
+                    profile.size_label, need_mem, device.available_memory_gb
+                ),
+            ),
+        };
+
+        (
+            kind,
+            BlockedInfo {
+                kind,
+                required_memory_gb: need_mem,
+                available_memory_gb: device.available_memory_gb,
+                required_disk_gb: need_disk_gb,
+                free_disk_gb: device.free_disk_gb,
+                message,
+            },
+        )
+    }
+
+    /// ★★★ 准确率短语 —— **区分实测与未实测**
+    ///
+    /// ★★★ 为什么必须区分：
+    ///   知识库里的 6 个模型有实测数据（92 / 83 / 80 / 76 / 56 / 51）。
+    ///   用户自己下载的模型**没测过**，只能给占位的中性值 60。
+    ///
+    ///   如果不区分，文案会写「实测准确率最高（60%）」——
+    ///   这是在**编造我们没做过的测量**，而且是对用户的承诺。
+    ///   用户按 60% 做预期，结果拿到的是完全未知的水平。
+    ///
+    /// ★ 用户对这个项目的要求里明确写着「不要夸大数字」。
+    ///   「未实测」和「实测 60%」是完全不同的两件事。
+    fn accuracy_phrase(profile: &ModelProfile) -> String {
+        if profile.measured {
+            format!("实测准确率 {}%，实测 {} tok/s", profile.measured_accuracy, profile.measured_tps)
+        } else {
+            "未做过实测，准确率未知（首次使用时会自动检测）".to_string()
+        }
+    }
+
+    /// ★★★ 选型理由里的准确率描述
+    fn selection_phrase(profile: &ModelProfile) -> String {
+        if profile.measured {
+            format!("实测准确率最高（{}%）", profile.measured_accuracy)
+        } else {
+            "能正常启动，并且还没做过实测（首次使用时会自动检测）".to_string()
+        }
+    }
+
+    /// ★★ 由「磁盘被卡住」和「内存被卡住」两个标志推出上限受限原因
+    ///
+    /// ★ 两个维度**独立**判断 —— 与 `any_blocked_by_disk` 同口径。
+    ///   两个都受限时给 `MemoryAndDisk`，两个解法都会送到用户面前。
+    ///
+    /// ★ 返回 `None` 表示「没有明显的受限因素」——
+    ///   这时不该给用户任何建议（否则就是无意义的打扰）。
+    fn limiting_factor(disk_blocked: bool, mem_blocked: bool) -> Option<LimitingFactor> {
+        match (disk_blocked, mem_blocked) {
+            (true, true) => Some(LimitingFactor::MemoryAndDisk),
+            (true, false) => Some(LimitingFactor::DiskSpace),
+            (false, true) => Some(LimitingFactor::Memory),
+            (false, false) => None,
+        }
+    }
+
+    /// ★★ 内存/磁盘不足的**精确**诊断文案（单个候选的排除理由）
     ///
     /// ★ 为什么必须分开写，不能合并成一句「内存或磁盘不足」：
     ///   这两种问题的**解法完全不同** ——
@@ -868,6 +1270,10 @@ impl<'a> Selector<'a> {
     ///     磁盘不足 → 清理磁盘空间（或者删掉别的模型）
     ///   合并成一句「内存不足或磁盘不足」等于让用户自己猜，
     ///   对小白用户来说等于没说。
+    ///
+    /// ★★★ 文案**复用** `blocked_info` —— 同一事实只有一个来源。
+    ///   两处各写一遍的话，改了一处忘了另一处，
+    ///   用户就会在「被排除候选」和「阻塞原因」里看到**不一致的说法**。
     fn shortage_reason(
         profile: &ModelProfile,
         size_bytes: u64,
@@ -875,31 +1281,14 @@ impl<'a> Selector<'a> {
         mem_ok: bool,
         disk_ok: bool,
     ) -> String {
-        let need_mem = device.required_memory_gb(profile);
-        let need_disk_gb = (size_bytes + 999_999_999) / 1_000_000_000;
-
-        match (mem_ok, disk_ok) {
-            (false, false) => format!(
-                "内存不足（需要约 {}GB，可用 {}GB）且磁盘不足（需要 {}GB，剩余 {}GB）。\n\
-                 → 请关闭其他占内存的程序、清理磁盘空间后重试。",
-                need_mem,
-                device.available_memory_gb,
-                need_disk_gb,
-                device.free_disk_gb
-            ),
-            (false, true) => format!(
-                "内存不足：{} 需要约 {}GB 可用内存，当前只有 {}GB。\n\
-                 → 请关闭其他占内存的程序（浏览器、IDE 等）后重试。",
-                profile.size_label, need_mem, device.available_memory_gb
-            ),
-            (true, false) => format!(
-                "磁盘空间不足：{} 需要 {}GB 空间，当前只剩 {}GB。\n\
-                 → 请清理磁盘空间，或删除不需要的模型后重试。",
-                profile.size_label, need_disk_gb, device.free_disk_gb
-            ),
-            // 两个都够 —— 不该走到这里
-            (true, true) => String::new(),
-        }
+        let (_, info) = Self::blocked_info(
+            profile,
+            size_bytes,
+            device,
+            !mem_ok,
+            !disk_ok,
+        );
+        info.message
     }
 
     /// 判断某个候选是否该被排除；返回 `None` 表示通过硬门槛
@@ -1861,5 +2250,186 @@ mod tests {
                 r.reason
             );
         }
+    }
+
+    // ── 第十一轮新增：信息不丢失 + 不编造数据 ───────────────
+
+    /// ★★★ 候选不能「凭空消失」
+    ///
+    /// ★★★ 这是第十一轮实测抓出来的真缺陷：
+    ///   排序后「找到第一个能跑的就 return」——
+    ///   排在后面的候选**既没被选中，也不在排除列表里**。
+    ///
+    ///   后果实测可见：用户自己下载的模型在报告里一个字都没提，
+    ///   看起来像被无视了。
+    ///
+    /// ★ 断言方式：**每一个候选都必须有交代**
+    ///   （要么被选中，要么在 rejected 里，且理由非空）。
+    #[test]
+    fn every_candidate_is_accounted_for() {
+        let avail = models(&[
+            ("qwen3.5-0.8b-q4km.gguf", 532_517_120),
+            ("qwen3.5-2b-q4km.gguf", 1_280_835_840),
+            ("my-own-model-q4km.gguf", 700_000_000),
+        ]);
+        let s = Selector::new(&avail, device(16, 12, 100)).select();
+
+        for (name, _) in &avail {
+            let chosen = s.file_name == *name;
+            let explained = s.rejected.iter().any(|r| r.file_name == *name);
+            assert!(
+                chosen || explained,
+                "候选 {} 既没被选中也没被解释 —— 它凭空消失了",
+                name
+            );
+            if explained {
+                let r = s.rejected.iter().find(|r| r.file_name == *name).unwrap();
+                assert!(
+                    !r.reason.is_empty(),
+                    "候选 {} 的排除理由不能为空",
+                    name
+                );
+            }
+        }
+    }
+
+    /// ★★★ 未实测的模型**不得**被说成「实测准确率」
+    ///
+    /// ★★★ 这是一条**不编造数据**的底线：
+    ///   知识库里的 6 个模型有实测数据；
+    ///   用户自己下载的模型**没测过**，只有占位值 60。
+    ///
+    ///   如果文案写「实测准确率 60%」，就是在**编造我们没做过的测量**，
+    ///   而且是对用户的承诺。用户按 60% 建立预期，结果完全不是那样。
+    #[test]
+    fn unmeasured_model_is_never_presented_as_measured() {
+        let avail = models(&[("my-own-model-q4km.gguf", 700_000_000)]);
+        let s = Selector::new(&avail, device(16, 12, 100)).select();
+
+        assert!(
+            !s.measured,
+            "未实测的模型不能标记为已实测：{}",
+            s.file_name
+        );
+
+        // ★★★ 关键断言：**不得**出现「实测 + 数字」这种肯定断言
+        //
+        //   注意不能简单断言 `!reason.contains("实测")` ——
+        //   正确文案「还没做过实测」里也有「实测」二字，
+        //   那是**否定语境**，恰恰是我们想要的。
+        //
+        //   真正要禁止的是：「实测准确率 60%」——
+        //   即把占位值当成测量结果呈现。
+        assert!(
+            !s.reason.contains("实测准确率"),
+            "未实测模型的理由里不该出现「实测准确率」：{}",
+            s.reason
+        );
+        assert!(
+            !s.reason.contains('%'),
+            "未实测模型的理由里不该出现百分比：{}",
+            s.reason
+        );
+        // ★ 但必须**明确说**未实测 —— 不能含糊
+        assert!(
+            s.reason.contains("未") || s.reason.contains("没"),
+            "未实测模型必须明确说明「未实测」：{}",
+            s.reason
+        );
+    }
+
+    /// ★★★ 知识库里的模型**必须**被标记为已实测
+    #[test]
+    fn catalog_models_are_always_measured() {
+        for p in MODEL_CATALOG {
+            assert!(
+                p.measured,
+                "知识库条目 {} 必须标记为已实测",
+                p.file_name
+            );
+        }
+        let avail = models(&[("qwen3.5-4b-q4km.gguf", 2_740_937_888)]);
+        let s = Selector::new(&avail, device(16, 12, 100)).select();
+        assert!(s.measured, "知识库模型被选中后必须标记为已实测");
+        assert!(
+            s.reason.contains("实测准确率"),
+            "已实测模型的理由应说明实测准确率：{}",
+            s.reason
+        );
+    }
+
+    /// ★★★ 上限受限必须被记录 —— 即使现在能跑
+    ///
+    /// ★★★ 这是第十一轮实测抓出来的真缺陷：
+    ///   16GB 机器磁盘只剩 1GB → 选中 0.8B（装得下）→ `can_run: true`。
+    ///   磁盘不足只出现在「被排除候选」的折叠列表里 ——
+    ///   而那个折叠区用户默认不会展开，等于信息丢失。
+    ///
+    /// ★ 后果：用户以为「我这电脑只能跑小模型」，
+    ///   实际清一下磁盘就能用 4B（92% vs 76%）。
+    #[test]
+    fn limiting_factor_is_reported_even_when_it_can_run() {
+        // 磁盘只剩 1GB → 4B 装不下，但 0.8B 装得下
+        let avail = models(&[
+            ("qwen3.5-0.8b-q4km.gguf", 532_517_120),
+            ("qwen3.5-4b-q4km.gguf", 2_740_937_888),
+        ]);
+        let s = Selector::new(&avail, device(16, 12, 1)).select();
+
+        assert!(s.can_run, "0.8B 装得下，应该能跑");
+        assert_eq!(
+            s.limiting_factor,
+            Some(LimitingFactor::DiskSpace),
+            "磁盘受限必须被记录 —— 否则用户不知道清磁盘能更强"
+        );
+    }
+
+    /// ★★★ 没有受限因素时不该给建议（避免无意义的打扰）
+    #[test]
+    fn no_limiting_factor_when_nothing_is_blocked() {
+        let avail = models(&[
+            ("qwen3.5-0.8b-q4km.gguf", 532_517_120),
+            ("qwen3.5-4b-q4km.gguf", 2_740_937_888),
+        ]);
+        let s = Selector::new(&avail, device(16, 12, 100)).select();
+
+        assert!(s.can_run);
+        assert_eq!(
+            s.limiting_factor, None,
+            "一切正常时不该提示任何受限因素"
+        );
+    }
+
+    /// ★★★ 内存与磁盘是**两个独立维度** —— 同时不足时两个都要报
+    ///
+    /// ★★★ 第一版的判据写成「只因磁盘被卡住」（还要求内存够），
+    ///   结果在**两个同时不足**时磁盘提示整个消失 ——
+    ///   **两个维度混在一起判断 = 同时不足时一个都检测不到。**
+    #[test]
+    fn memory_and_disk_are_independent_dimensions() {
+        let avail = models(&[
+            ("qwen3.5-0.8b-q4km.gguf", 532_517_120),
+            ("qwen3.5-2b-q4km.gguf", 1_280_835_840),
+            ("qwen3.5-4b-q4km.gguf", 2_740_937_888),
+        ]);
+        // 可用 1GB（内存紧）+ 磁盘 1GB（磁盘紧）
+        let s = Selector::new(&avail, device(16, 1, 1)).select();
+
+        assert!(!s.can_run);
+        assert_eq!(
+            s.limiting_factor,
+            Some(LimitingFactor::MemoryAndDisk),
+            "两个维度同时受限，要同时记录"
+        );
+        assert!(
+            s.blocked_reason.contains("内存") && s.blocked_reason.contains("磁盘"),
+            "两个解法都要给：{}",
+            s.blocked_reason
+        );
+        assert!(
+            s.blocked_reason.contains("关闭") && s.blocked_reason.contains("清理"),
+            "两个解法都要写清楚：{}",
+            s.blocked_reason
+        );
     }
 }
