@@ -19,6 +19,8 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             local_ai_assistant_lib::commands::detect_hardware,
+            // ★★ 一键自动配置 —— 设备检测 + 模型自动选型的单一入口
+            local_ai_assistant_lib::commands::autoconfigure,
             local_ai_assistant_lib::commands::list_models,
             local_ai_assistant_lib::commands::grant_directory,
             local_ai_assistant_lib::commands::revoke_directory,

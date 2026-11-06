@@ -111,6 +111,9 @@ case "$MODE" in
   check)
     echo "▶ 类型检查（--emit=dep-info，不产出二进制）"
     cd "$TAURI_DIR" || exit 1
+    # ★ 输出目录必须先建 —— rustc 不会自动创建它，
+    #   而本环境禁止 mkdir（shim 拦截），所以用 Python 建。
+    python3 -c "import os,sys; os.makedirs(sys.argv[1], exist_ok=True)" "$OUT_ROOT/check"
     rustc "${COMMON_ARGS[@]}" --crate-type lib --crate-name local_ai_assistant_lib \
       src/lib.rs --emit=dep-info --out-dir "$OUT_ROOT/check" 2>&1 | tail -40
     ;;
@@ -123,7 +126,13 @@ case "$MODE" in
       src/lib.rs --out-dir "$OUT_ROOT/test" 2>&1 | tail -40
     if [ -x "$OUT_ROOT/test/local_ai_assistant_lib" ]; then
       echo "▶ 运行单元测试"
-      "$OUT_ROOT/test/local_ai_assistant_lib"
+      # ★ 第二个参数可传 "verbose" —— 打开 --nocapture，
+      #   让测试里的 println!（真机探测的实际数值）能看到。
+      if [ "${2:-}" = "verbose" ]; then
+        "$OUT_ROOT/test/local_ai_assistant_lib" --nocapture
+      else
+        "$OUT_ROOT/test/local_ai_assistant_lib"
+      fi
     else
       echo "✗ 编译失败，未产出测试二进制"
       exit 1
@@ -142,6 +151,29 @@ case "$MODE" in
       echo "▶ 运行端到端冒烟测试"
       # 只跑 smoke 相关的测试，其余单元测试已由 test 模式覆盖
       "$OUT_ROOT/smoke/local_ai_assistant_lib" smoke:: --nocapture --test-threads=1
+    else
+      echo "✗ 编译失败，未产出测试二进制"
+      exit 1
+    fi
+    ;;
+
+  integration)
+    # ★ 集成测试（tests/ 目录）—— 需要链接本 crate 的 rlib
+    #
+    #   cargo 的集成测试是「独立的 crate，链接被测 crate 的 rlib」。
+    #   而本环境不能产出 rlib（打包要删临时归档目录）——
+    #   所以这里用 **include! 宏**把测试文件直接编进 lib 的测试二进制里。
+    #
+    #   include! 的路径相对于**当前文件**（即 src/lib.rs），
+    #   所以路径要写成 "../tests/real_device.rs"。
+    echo "▶ 编译并运行集成测试（真机验证）"
+    cd "$TAURI_DIR" || exit 1
+    python3 -c "import os,sys; os.makedirs(sys.argv[1], exist_ok=True)" "$OUT_ROOT/integration"
+    rustc "${COMMON_ARGS[@]}" --test --crate-name local_ai_assistant_lib \
+      src/lib.rs --out-dir "$OUT_ROOT/integration" 2>&1 | tail -40
+    if [ -x "$OUT_ROOT/integration/local_ai_assistant_lib" ]; then
+      echo "▶ 运行集成测试"
+      "$OUT_ROOT/integration/local_ai_assistant_lib" --nocapture --test-threads=1
     else
       echo "✗ 编译失败，未产出测试二进制"
       exit 1

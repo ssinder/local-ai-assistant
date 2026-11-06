@@ -3,16 +3,22 @@
  *
  * ★★★ 设计原则（面向电脑小白）★★★
  *
- * 1. **首屏只有一件事要做**：选模型 → 点「开始」
+ * 1. **首屏只有一个大按钮**：「检测我的电脑并自动配置」
  * 2. **不做多级导航**：所有功能在一屏内，不藏菜单
  * 3. **每一步都有明确的下一步提示**：不出现「你还可以...」这种开放式引导
  * 4. **错误必须可操作**：直接把 Rust 侧返回的中文提示显示出来
  * 5. **不用「模型」「后端」「档位」这类术语**：
  *    说「快 / 更好」，说「电脑配置」，说「引擎」
  *
- * ★ 与后端的契约：
+ * ★★★ 与后端的契约：
  *   所有能力都走 Tauri invoke（见 app/src-tauri/src/commands.rs），
  *   前端**没有**任何绕过 Rust 的路径访问能力。
+ *
+ * ★★★ 选型逻辑**不在前端**（第十轮改动）：
+ *   原来前端有三段式选型（按文件名 → 按体积 → 兜底随便挑），
+ *   有三个真实缺陷（会挑到会塌陷的模型 / 装不下的模型 / 跑不动的模型）。
+ *   现在统一由 Rust 侧的 `autoconfigure` 完成 ——
+ *   **界面层不该有业务规则**，前端只负责展示决策报告。
  */
 import { invoke } from '@tauri-apps/api/core'
 
@@ -50,6 +56,49 @@ interface SidecarStatus {
   lastErrorCode: string | null
 }
 
+// ── 自动配置（第十轮新增）──────────────────────────────────
+
+interface DeviceReport {
+  totalMemoryGb: number
+  availableMemoryGb: number
+  cpuCores: number
+  freeDiskGb: number
+  backend: 'cuda' | 'vulkan' | 'metal' | 'cpu'
+  tier: 'minimal' | 'standard' | 'performance'
+  tierName: string
+  tierDesc: string
+  measuredAccuracyPercent: number
+}
+
+interface RejectedModel {
+  fileName: string
+  reason: string
+}
+
+interface Selection {
+  fileName: string
+  sizeBytes: number
+  tier: 'minimal' | 'standard' | 'performance'
+  /** ★ 为什么选它 —— 展示给用户，不做黑盒 */
+  reason: string
+  measuredAccuracy: number
+  /** ★ 降级说明 */
+  degradedNote: string
+  /** ★ 被排除的候选 —— 让用户知道「为什么不是别的」 */
+  rejected: RejectedModel[]
+  /** ★ 能不能真的跑起来 */
+  canRun: boolean
+  /** ★ 跑不起来的原因（用户可操作） */
+  blockedReason: string
+}
+
+interface AutoConfigureResult {
+  device: DeviceReport
+  selection: Selection
+  modelPath: string
+  knownModel: boolean
+}
+
 // ── 工具 ──────────────────────────────────────────────────
 
 const $ = <T extends HTMLElement>(sel: string): T => {
@@ -78,6 +127,15 @@ const BACKEND_LABEL: Record<string, string> = {
   cpu: '纯 CPU（较慢）',
 }
 
+/** ★★★ 转义用户可见文本 —— 防止文件名里的尖括号破坏 HTML */
+function esc(s: string): string {
+  return s
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+}
+
 // ── 状态 ──────────────────────────────────────────────────
 
 const state = {
@@ -85,6 +143,12 @@ const state = {
   models: [] as ModelFile[],
   selectedModel: '' as string,
   engineRunning: false,
+  /** ★ 自动配置的结果 */
+  auto: null as AutoConfigureResult | null,
+  /** ★ 模型文件夹路径（自动配置与手动选择共用） */
+  modelDir: '' as string,
+  /** ★ 用户是否手动改过模型（改过就不再自动覆盖） */
+  manualOverride: false,
 }
 
 // ── 渲染 ──────────────────────────────────────────────────
@@ -139,17 +203,17 @@ function render(): void {
       </div>
     `
   } else {
-    const recommendedName = hw?.recommendedModelName ?? ''
+    const autoName = state.auto?.selection.fileName ?? ''
     list.innerHTML = state.models
       .map((m) => {
-        const isRecommended = m.name === recommendedName
+        const isAuto = m.name === autoName
         const checked = m.path === state.selectedModel ? ' checked' : ''
         return `
           <label class="model-item">
-            <input type="radio" name="model" value="${m.path}"${checked} />
-            <span class="model-name">${m.name}</span>
+            <input type="radio" name="model" value="${esc(m.path)}"${checked} />
+            <span class="model-name">${esc(m.name)}</span>
             <span class="model-size">${fmtSize(m.sizeBytes)}</span>
-            ${isRecommended ? '<span class="badge">推荐</span>' : ''}
+            ${isAuto ? '<span class="badge">自动选择</span>' : ''}
           </label>
         `
       })
@@ -158,12 +222,71 @@ function render(): void {
     list.querySelectorAll<HTMLInputElement>('input[name=model]').forEach((radio) => {
       radio.addEventListener('change', () => {
         state.selectedModel = radio.value
+        state.manualOverride = true
         updateStartButton()
       })
     })
   }
 
   updateStartButton()
+}
+
+/**
+ * ★★★ 渲染「自动配置决策报告」
+ *
+ * ★★★ 为什么要把这块做出来：
+ *   「自动」不等于「黑盒」。如果只告诉用户「我们帮你选好了」，
+ *   用户会怀疑是不是被降级了、被坑了。
+ *   把「为什么选它」「为什么排除别的」「如果不行该做什么」摊开讲，
+ *   自动配置才可信。
+ */
+function renderAutoReport(): void {
+  const box = $('#auto-report')
+  const auto = state.auto
+  if (!auto) {
+    box.innerHTML = ''
+    return
+  }
+
+  const { device, selection } = auto
+  const sel = selection
+
+  // ★ 指标卡：把这台电脑的「能到什么水平」直接量化给用户看
+  const metrics = `
+    <div class="metrics">
+      <div class="metric"><b>${device.availableMemoryGb} GB</b>当前可用内存</div>
+      <div class="metric"><b>${device.measuredAccuracyPercent}%</b>实测准确率</div>
+      <div class="metric"><b>${BACKEND_LABEL[device.backend] ?? device.backend}</b>计算方式</div>
+    </div>
+  `
+
+  const decision = `
+    <div class="decision">
+      <div class="decision-title">
+        ${sel.fileName ? `已自动选择：${esc(sel.fileName)}` : '没有找到可用的模型'}
+      </div>
+      <div class="decision-why">${esc(sel.reason)}</div>
+      ${sel.degradedNote ? `<div class="decision-degraded">${esc(sel.degradedNote)}</div>` : ''}
+      ${!sel.canRun ? `<div class="decision-blocked">${esc(sel.blockedReason)}</div>` : ''}
+    </div>
+    ${metrics}
+  `
+
+  // ★ 被排除的候选：折叠显示 —— 用户想看就看，不强迫
+  const rejected = sel.rejected.length
+    ? `
+    <details class="why">
+      <summary>为什么没选其他模型（${sel.rejected.length} 个）</summary>
+      ${sel.rejected
+        .map(
+          (r) =>
+            `<div class="rejected-item"><b>${esc(r.fileName)}</b> — ${esc(r.reason)}</div>`,
+        )
+        .join('')}
+    </details>`
+    : ''
+
+  box.innerHTML = decision + rejected
 }
 
 function updateStartButton(): void {
@@ -192,31 +315,117 @@ async function detectHardware(): Promise<void> {
   }
 }
 
+/**
+ * ★★★ 一键自动配置 —— 首屏主操作
+ *
+ * 流程：选模型文件夹 → 调用 Rust 侧 `autoconfigure` → 展示决策报告
+ *
+ * ★★★ 为什么「选文件夹」不能省：
+ *   模型文件可能有几百 MB 到几 GB，不可能在安装包里塞几个。
+ *   而且用户可能自己下过更好的模型 —— 必须允许指向任意目录。
+ */
+async function runAutoConfigure(): Promise<void> {
+  const btn = $<HTMLButtonElement>('#btn-auto')
+  btn.disabled = true
+  btn.textContent = '正在检测…'
+  showMessage('正在检测电脑配置并挑选合适的模型…', 'info')
+
+  try {
+    // 1. 让用户选模型文件夹（首次会记住）
+    if (!state.modelDir) {
+      const dir = await invoke<string | null>('pick_directory')
+      if (!dir) {
+        btn.disabled = false
+        btn.textContent = '检测我的电脑并自动配置'
+        showMessage('已取消。想手动选择模型的话，点下面的「选择模型文件夹」。', 'info')
+        return
+      }
+      state.modelDir = dir
+    }
+
+    // 2. 交给 Rust 侧做检测与选型
+    const result = await invoke<AutoConfigureResult>('autoconfigure', { dir: state.modelDir })
+    state.auto = result
+
+    // 3. 同步模型列表（让用户能看见全部候选并手动改）
+    state.models = await invoke<ModelFile[]>('list_models', { dir: state.modelDir })
+
+    // 4. 应用选型结果
+    if (!state.manualOverride) {
+      state.selectedModel = result.modelPath
+    } else {
+      // 手动改过 → 保留用户的选择，但仍展示报告供参考
+      const stillThere = state.models.some((m) => m.path === state.selectedModel)
+      if (!stillThere) state.selectedModel = result.modelPath
+    }
+
+    // 5. 同步硬件信息（Rust 侧的探测比前端更准）
+    state.hardware = await invoke<HardwareProfile>('detect_hardware')
+
+    // 6. 渲染
+    renderAutoReport()
+    render()
+    $('#card-hw').style.display = 'block'
+    $('#card-model').style.display = 'block'
+    $('#card-start').style.display = 'block'
+    $('#step-auto').className = 'step done'
+
+    // 7. 提示
+    if (result.selection.canRun) {
+      showMessage('配置完成，可以直接点「开始使用」。', 'ok')
+    } else {
+      showMessage(result.selection.blockedReason, 'error')
+    }
+  } catch (e) {
+    showMessage(`自动配置失败：${String(e)}`, 'error')
+  } finally {
+    btn.disabled = false
+    btn.textContent = '重新检测'
+  }
+}
+
+/** 手动选择模型文件夹（覆盖自动配置的目录） */
 async function scanModels(): Promise<void> {
   const dir = await invoke<string | null>('pick_directory')
   if (!dir) return
   try {
+    state.modelDir = dir
     state.models = await invoke<ModelFile[]>('list_models', { dir })
-    // ★ 优先按文件名匹配「主推模型」—— 体积只是兜底
-    //   （同一体积可能有多个模型，按体积选会选错）
-    const hw = state.hardware
-    const recommendedName = hw?.recommendedModelName ?? ''
-    const pick =
-      state.models.find((m) => m.name === recommendedName) ??
-      state.models.find((m) => m.sizeBytes <= (hw?.recommendedModelBytes ?? 0)) ??
-      state.models[0]
-    state.selectedModel = pick?.path ?? ''
+    // ★ 手动选了别的目录 → 重新跑一次自动配置，
+    //   让选型结果跟着目录更新（而不是沿用旧目录的结论）
+    state.manualOverride = false
+    await runAutoConfigureWithDir(dir)
   } catch (e) {
     showMessage(`扫描模型失败：${String(e)}`, 'error')
   }
 }
 
+/** 用指定目录跑自动配置（不弹目录选择框） */
+async function runAutoConfigureWithDir(dir: string): Promise<void> {
+  try {
+    const result = await invoke<AutoConfigureResult>('autoconfigure', { dir })
+    state.auto = result
+    if (!state.manualOverride) {
+      state.selectedModel = result.modelPath
+    }
+    renderAutoReport()
+    render()
+  } catch (e) {
+    showMessage(`自动配置失败：${String(e)}`, 'error')
+  }
+}
+
 async function startEngine(): Promise<void> {
   if (!state.selectedModel) return
+  const btn = $<HTMLButtonElement>('#btn-start')
+  btn.disabled = true
+  btn.textContent = '正在启动…'
   showMessage('正在启动引擎，第一次启动需要十几秒…', 'info')
+
   try {
     const st = await invoke<SidecarStatus>('start_sidecar', {
       modelPath: state.selectedModel,
+      tier: state.auto?.selection.tier,
     })
     state.engineRunning = st.running
     showMessage(`引擎已就绪（端口 ${st.port}）`, 'ok')
@@ -248,8 +457,15 @@ async function main(): Promise<void> {
   await detectHardware()
   render()
 
+  $('#btn-auto').addEventListener('click', () => void runAutoConfigure())
   $('#btn-scan').addEventListener('click', () => void scanModels())
   $('#btn-start').addEventListener('click', () => void startEngine())
+
+  // 手动覆盖入口：默认收起
+  $('#toggle-manual').addEventListener('click', () => {
+    const area = $('#manual-area')
+    area.style.display = area.style.display === 'none' ? 'block' : 'none'
+  })
 
   // 定期刷新引擎状态（崩溃时能及时发现）
   setInterval(() => void refreshStatus(), 3000)

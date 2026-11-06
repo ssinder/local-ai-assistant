@@ -168,3 +168,76 @@ export interface RunResult {
   error?: { code: string; message: string }
   totalLatencyMs: number
 }
+
+// ─────────────────────────────────────────────────────────────
+// 自动配置（第十轮新增）
+// ─────────────────────────────────────────────────────────────
+
+/**
+ * ★★★ 自动配置相关类型 —— 必须与 Rust 侧 serde 输出**逐字段对应**
+ *
+ * ★★★ 跨语言契约（dev-plan §3.6）：
+ *   Rust 的 `#[serde(rename_all = "camelCase")]` 决定了这里的字段名。
+ *   改 Rust 侧字段名时**必须**同步改这里，否则前端会拿到 undefined ——
+ *   而 undefined 在 JS 里不会报错，只会静默变成「没有理由」「准确率 0」。
+ *   （这正是「跨语言思维惯性是隐蔽 bug 高发区」的典型形态。）
+ */
+
+/** 硬件档位 —— 与 Rust 的 `HardwareTier` 对应 */
+export type HardwareTier = 'minimal' | 'standard' | 'performance'
+
+/** 计算后端 —— 与 Rust 的 `Backend` 对应 */
+export type BackendKind = 'cuda' | 'vulkan' | 'metal' | 'cpu'
+
+/** 设备画像（展示用） */
+export interface DeviceReport {
+  totalMemoryGb: number
+  /** ★ 当前可用内存 —— 选型的真正依据 */
+  availableMemoryGb: number
+  cpuCores: number
+  freeDiskGb: number
+  backend: BackendKind
+  /** ★ 体验上限档位 */
+  tier: HardwareTier
+  /** ★ 档位中文名 */
+  tierName: string
+  /** ★ 档位说明（面向小白） */
+  tierDesc: string
+  /** 该档位能到的实测准确率 */
+  measuredAccuracyPercent: number
+}
+
+/** 被排除的候选 */
+export interface RejectedModel {
+  fileName: string
+  reason: string
+}
+
+/** 选型结果 */
+export interface Selection {
+  fileName: string
+  sizeBytes: number
+  tier: HardwareTier
+  /** ★ 为什么选它 */
+  reason: string
+  /** 实测准确率（百分比） */
+  measuredAccuracy: number
+  /** ★ 降级说明 */
+  degradedNote: string
+  /** ★ 被排除的候选 */
+  rejected: RejectedModel[]
+  /** ★ 能不能真的跑起来 */
+  canRun: boolean
+  /** ★ 跑不起来的原因 */
+  blockedReason: string
+}
+
+/** `autoconfigure` 命令的完整返回值 */
+export interface AutoConfigureResult {
+  device: DeviceReport
+  selection: Selection
+  /** ★ 选中的模型完整路径 */
+  modelPath: string
+  /** 该模型是否在知识库里（库里才有实测准确率） */
+  knownModel: boolean
+}

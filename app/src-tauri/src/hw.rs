@@ -20,7 +20,12 @@ use serde::{Deserialize, Serialize};
 
 /// 机器档位 —— 决定运行时参数
 ///
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// ★ 派生顺序 = 档位高低顺序（Minimal < Standard < Performance）。
+///   这个顺序被 `autopilot.rs` 的选型器依赖：
+///   「模型所需档位 > 设备档位」是硬门槛，必须能直接用 `>` 比较。
+///   Rust 的枚举默认不保证声明顺序即大小顺序，
+///   所以必须显式派生 `PartialOrd` —— 否则编译器会拒绝 `>`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum HardwareTier {
     /// 4-8GB：跑 0.8B（0.53GB），并发必须为 1
@@ -134,6 +139,194 @@ impl HardwareTier {
             HardwareTier::Performance => "performance",
         }
     }
+}
+
+/// ★★ 探测**当前可用**内存（GB）
+///
+/// ★★ 为什么必须有它，而不能只看物理总量：
+///
+///   选型真正依据的是「此刻能给模型多少内存」。
+///   16GB 机器开着十几个浏览器标签时，可用内存可能只剩 3GB ——
+///   按总量选 4B 就会 OOM。
+///
+/// ★ 探测方式（跨平台）：
+///   - macOS：vm_stat 解析 "Pages free" + "Pages inactive"（inactive 可回收）
+///   - Windows：GlobalMemoryStatusEx 的 dwAvailPhys
+///   - 其他：读 /proc/meminfo 的 MemAvailable
+///
+/// ★★ 探测失败时返回 `None`（**不是 0**）：
+///   0 会被当成「没有内存」→ 所有模型都被排除 → 用户看到「设备不受支持」。
+///   `None` 让调用方用保守的默认值（总内存的一半）。
+///
+/// ★ 这个函数与 `total_memory_gb` 分开，因为它**可能失败**，
+///   而失败的处理方式与「探测到 0」完全不同。
+pub fn available_memory_gb() -> Option<u32> {
+    #[cfg(target_os = "macos")]
+    {
+        // ★★★ 主源：`memory_pressure -Q` —— macOS 的**权威**接口
+        //
+        //   输出示例：
+        //     The system has 25769803776 (1572864 pages with a page size of 16384).
+        //     System-wide memory free percentage: 43%
+        //
+        //   ★ 为什么必须用它而不是手工解析 `vm_stat`：
+        //   `vm_stat` 的「可用内存」需要自己判断哪些页算可用
+        //   （free / inactive / purgeable / speculative / 压缩内存…），
+        //   每漏算一项就会低估。实测踩过的坑：
+        //     free 97MB + inactive/2 2.6GB = 2.7GB
+        //   而系统自己说「43% 可用」（24GB 机器 → 约 10.4GB）。
+        //   差了 **4 倍** —— 直接导致 24GB 机器被判成「只够跑 0.8B」。
+        //
+        //   `memory_pressure` 把这些细节全处理了，直接给百分比。
+        if let Some(gb) = macos_available_via_memory_pressure() {
+            return Some(gb);
+        }
+
+        // ── 兜底：手工解析 vm_stat ──
+        //
+        // ★ 兜底公式的取值理由（每一项都有依据）：
+        //   free          —— 立刻可用
+        //   speculative   —— 已在读盘路径上，几乎立刻可用
+        //   purgeable     —— 可被清空回收
+        //   inactive      —— 可换出到磁盘（**全算**，不打折）
+        //   ★ 压缩内存（stored in compressor）**不算** ——
+        //     它已经被压缩过，解压需要 CPU 与时间，
+        //     而且 macOS 只有在内存压力下才会主动解压。
+        let out = std::process::Command::new("vm_stat").output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+
+        let page_size: u64 = text
+            .lines()
+            .find(|l| l.contains("page size of"))
+            .and_then(|l| {
+                l.split("page size of")
+                    .nth(1)
+                    .and_then(|s| s.split_whitespace().next())
+                    .and_then(|s| s.trim_end_matches('.').parse::<u64>().ok())
+            })
+            .unwrap_or(4096);
+
+        let mut usable_pages: u64 = 0;
+        let mut saw_any = false;
+        for line in text.lines() {
+            let (key, val) = match line.split_once(':') {
+                Some((k, v)) => (k.trim(), v.trim().trim_end_matches('.').parse::<u64>().ok()),
+                None => continue,
+            };
+            let v = match val {
+                Some(v) => v,
+                None => continue,
+            };
+            match key {
+                "Pages free" | "Pages speculative" | "Pages purgeable" | "Pages inactive" => {
+                    usable_pages += v;
+                    saw_any = true;
+                }
+                _ => {}
+            }
+        }
+        if !saw_any {
+            return None;
+        }
+        let bytes = usable_pages * page_size;
+        return Some((bytes / 1024 / 1024 / 1024) as u32);
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        // PowerShell 取 GlobalMemoryStatusEx 的 dwAvailPhys
+        let out = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "(Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory",
+            ])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        // FreePhysicalMemory 的单位是 KB
+        let kb = text.trim().lines().find_map(|l| l.trim().parse::<u64>().ok())?;
+        return Some((kb / 1024 / 1024) as u32);
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        // Linux：/proc/meminfo 的 MemAvailable（内核 3.14+）
+        let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+        let kb = text
+            .lines()
+            .find(|l| l.starts_with("MemAvailable:"))
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u64>().ok())?;
+        return Some((kb / 1024 / 1024) as u32);
+    }
+}
+
+/// ★ macOS 可用内存 —— 走 `memory_pressure -Q` 的权威百分比
+///
+/// ★★ 为什么用百分比而不是绝对值：
+///   `memory_pressure` 的「System-wide memory free percentage」
+///   已经把 free / inactive / purgeable / 压缩内存的权衡全做好了。
+///   我们要的是「现在能给模型多少内存」，这个数字正是它要回答的问题。
+///
+/// ★ 解析失败返回 `None` —— 让调用方走 vm_stat 兜底。
+#[cfg(target_os = "macos")]
+fn macos_available_via_memory_pressure() -> Option<u32> {
+    let out = std::process::Command::new("memory_pressure")
+        .arg("-Q")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+
+    // 总字节数："The system has 25769803776 (1572864 pages ...)"
+    let total_bytes: u64 = text
+        .lines()
+        .find(|l| l.contains("The system has"))
+        .and_then(|l| {
+            l.split_whitespace()
+                .find(|w| w.chars().all(|c| c.is_ascii_digit()) && w.len() > 6)
+                .and_then(|w| w.parse::<u64>().ok())
+        })?;
+
+    // 可用百分比："System-wide memory free percentage: 43%"
+    let pct: f64 = text
+        .lines()
+        .find(|l| l.contains("memory free percentage"))
+        .and_then(|l| l.split(':').nth(1))
+        .and_then(|s| s.trim().trim_end_matches('%').parse::<f64>().ok())?;
+
+    if !(0.0..=100.0).contains(&pct) {
+        return None;
+    }
+    let bytes = (total_bytes as f64 * pct / 100.0) as u64;
+    Some((bytes / 1024 / 1024 / 1024) as u32)
+}
+
+/// ★★ 探测「当前空闲内存」的安全封装
+///
+/// ★ 探测失败时用 `total_memory_gb / 2` 作为保守估计 ——
+///   **不是 0**。理由：0 会让所有模型都被排除，
+///   而「保守估计」只会让配置偏小一点，不会让用户完全无法使用。
+///
+/// ★ 最低保底 2GB：低于 2GB 的机器在实践中不存在，
+///   而 0 或 1 会触发各种边界判断的怪异行为。
+pub fn safe_available_memory_gb(total_gb: u32) -> u32 {
+    let detected = available_memory_gb().unwrap_or(0);
+    if detected > 0 {
+        return detected;
+    }
+    // 探测失败 → 保守估计
+    std::cmp::max(2, total_gb / 2)
 }
 
 /// ★ 错误分类 —— 把 llama-server 的 stderr 原文映射成前端可操作的提示
@@ -291,14 +484,32 @@ pub fn find_available_port(preferred: u16, range: u16) -> u16 {
 }
 
 /// 生成随机会话 API Key —— 防止本机其他进程访问推理服务
+///
+/// ★★★ 这里修过一个真实的 bug：
+///   原实现是 `format!("{:x}{:x}", ts, pid)`，其中 ts 是纳秒时间戳。
+///   **同一进程内两次快速调用可能落在同一个纳秒** —— 实测确实撞了：
+///   `api_key_is_unique_per_call` 断言失败，两次拿到完全一样的 key。
+///
+///   为什么这不只是「测试洁癖」：
+///   API key 相同意味着**上一轮会话的凭证在下一轮仍然有效** ——
+///   用户「重启引擎」后，旧端口上的抓包仍然能拿到同一个 key。
+///
+/// ★ 修法：加一个进程内**单调递增计数器**，
+///   保证同一进程内的每次调用都产生不同的 key。
+///   计数器用 `AtomicU64` —— 多线程调用也安全。
 pub fn generate_api_key() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
     let pid = std::process::id();
-    format!("{:x}{:x}", ts, pid)
+    format!("{:x}{:x}{:x}", ts, pid, seq)
 }
 
 #[cfg(test)]
@@ -583,13 +794,64 @@ mod tests {
         }
     }
 
+    // ── 可用内存探测 ──────────────────────────────────────────
+    //
+    // ★ 这一组守护的是「选型的真实依据」——
+    //   可用内存比物理总量更能决定「此刻能不能跑」。
+
+    /// ★★★ 可用内存探测在本机必须成功
+    ///
+    /// ★★★ 探测失败返回 `None`（而不是 0）——
+    ///   因为 0 会被当成「没有内存」→ 所有模型被排除 →
+    ///   用户看到「设备不受支持」，而实际上机器完全正常。
+    ///
+    ///   这条断言是**端到端**的：它真的去跑一次系统命令。
+    #[test]
+    fn available_memory_detects_on_real_machine() {
+        let avail = available_memory_gb();
+        assert!(
+            avail.is_some(),
+            "可用内存探测在本机失败 —— 选型会退化成保守估计"
+        );
+        let gb = avail.unwrap();
+        assert!(gb > 0, "可用内存不能是 0");
+
+        // 必须小于等于物理总量（探测错误的典型表现是「可用比总量还多」）
+        let total = crate::sidecar::total_memory_gb();
+        assert!(
+            gb <= total.max(1),
+            "可用内存 {gb}GB 不应超过物理总量 {total}GB"
+        );
+    }
+
+    /// ★★★ 安全封装：探测失败时**不能**返回 0
+    ///
+    /// ★ 0 会让所有模型被排除 → 用户看到「设备不受支持」。
+    ///   保守估计（总内存一半）只是让配置偏小，不会让功能完全不可用。
+    #[test]
+    fn safe_available_memory_never_returns_zero() {
+        // 即使探测真的失败，也要返回保守估计
+        let est = safe_available_memory_gb(16);
+        assert!(est > 0, "保守估计不能是 0");
+        assert!(est <= 16, "保守估计不应超过物理总量");
+        // 总内存很小时也不能是 0
+        assert!(safe_available_memory_gb(1) >= 2);
+    }
+
     // ── 端口与密钥 ────────────────────────────────────────────
+    /// ★★★ 回归测试：同进程内连续调用必须产生不同的 key
+    ///
+    /// 第一版实现只用了「纳秒时间戳 + PID」，
+    /// 实测在测试环境里两次调用**拿到了完全一样的 key** ——
+    /// 这意味着「重启引擎」后旧凭证仍然有效。
     #[test]
     fn api_key_is_unique_per_call() {
-        let a = generate_api_key();
-        let b = generate_api_key();
-        assert_ne!(a, b);
-        assert!(a.len() >= 16);
+        let mut keys = std::collections::HashSet::new();
+        for _ in 0..100 {
+            let k = generate_api_key();
+            assert!(k.len() >= 16, "key 太短: {k}");
+            assert!(keys.insert(k.clone()), "key 重复了: {k}");
+        }
     }
 
     #[test]

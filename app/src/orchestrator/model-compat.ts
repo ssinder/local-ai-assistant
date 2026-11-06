@@ -31,6 +31,25 @@ export interface CompatProbeResult {
   model: string
   /** 是否通过预检 —— false 表示该模型在此场景不可用 */
   compatible: boolean
+  /**
+   * ★★ 预检**是否真的跑通了**
+   *
+   * ★★★ 这是一个**必须显式携带**的标志 —— 它区分两种完全不同的情况：
+   *   - `false`：预检跑通了，模型确实塌陷了 → 这个模型不能用
+   *   - `true`： 预检本身没跑通（超时/连接错误/输出无法解析）
+   *              → **不能据此判定模型好坏**
+   *
+   * ★★★ 为什么必须有它（这是被反向测试抓出来的真 bug）：
+   *   解析失败时，第一版把 `collapsedFields` 填成了「全部期望字段」，
+   *   与「模型真的全塌陷」**完全无法区分** ——
+   *   于是调用方把「探针超时」误判成「模型不可用」，
+   *   **把好模型误杀**，用户永远启动不了。
+   *
+   *   现在解析失败时 `collapsedFields` 为**空数组**，
+   *   并且 `probeSucceeded = false` ——
+   *   两种情况在数据结构层面就是可区分的。
+   */
+  probeSucceeded: boolean
   /** 探测得分：命中的「应填字段」个数，满分为 expectedFields.length */
   score: number
   expectedFields: number
@@ -38,7 +57,7 @@ export interface CompatProbeResult {
   filledFields: string[]
   /** 期望被填的字段名 */
   expectedFieldNames: string[]
-  /** 塌陷了的具体字段 */
+  /** 塌陷了的具体字段（探针跑通时才有意义） */
   collapsedFields: string[]
   /** 人类可读的诊断结论 */
   diagnosis: string
@@ -171,11 +190,16 @@ export async function probeModelCompatibility(
     return {
       model,
       compatible: false,
+      // ★★ 探针没跑通 —— 不能据此说模型塌陷
+      probeSucceeded: false,
       score: 0,
       expectedFields: opts.expectedFieldNames.length,
       filledFields: [],
       expectedFieldNames: opts.expectedFieldNames,
-      collapsedFields: [...opts.expectedFieldNames],
+      // ★★★ 这里是关键：**不填** collapsedFields。
+      //   第一版填了「全部期望字段」，与「真的全塌陷」无法区分 ——
+      //   导致调用方把「探针超时」误判成「模型不可用」，**误杀好模型**。
+      collapsedFields: [],
       diagnosis: `预检失败：模型输出无法解析为 JSON（${raw.slice(0, 160)}）`,
       rawSample: raw.slice(0, 400),
     }
@@ -217,6 +241,8 @@ export async function probeModelCompatibility(
   return {
     model,
     compatible,
+    // ★ 探针跑通了（成功解析出 JSON），塌陷判定有效
+    probeSucceeded: true,
     score,
     expectedFields: total,
     filledFields: filled,

@@ -20,6 +20,7 @@ use std::sync::Mutex;
 use serde::Serialize;
 use tauri::State;
 
+use crate::autopilot::{DeviceProfile, Selection, Selector};
 use crate::hw::{Backend, HardwareTier};
 use crate::permission::Permissions;
 use crate::sidecar::{SidecarConfig, SidecarManager, SidecarStatus};
@@ -106,6 +107,170 @@ fn free_disk_gb() -> Option<u64> {
     }
     let text = String::from_utf8_lossy(&out.stdout).to_string();
     crate::hw::parse_df_available_gb(&text)
+}
+
+// ─────────────────────────────────────────────────────────────
+// 自动配置（设备检测 → 自动选型）
+// ─────────────────────────────────────────────────────────────
+
+/// ★★ 自动配置结果 —— 前端首屏直接用这个渲染
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoConfigureResult {
+    /// 设备画像（展示用）
+    pub device: DeviceReport,
+    /// 选型结果（含理由与被排除的候选）
+    pub selection: Selection,
+    /// ★ 选中的模型的**完整路径**（前端直接拿去启动，不用再拼）
+    pub model_path: String,
+    /// 该模型是否在知识库里（库里才有实测准确率）
+    pub known_model: bool,
+}
+
+/// 设备画像 —— 给用户看的部分
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceReport {
+    pub total_memory_gb: u32,
+    /// ★ 当前可用内存（GB）—— 选型的真正依据
+    pub available_memory_gb: u32,
+    pub cpu_cores: u32,
+    pub free_disk_gb: u64,
+    pub backend: Backend,
+    /// ★ 档位（体验上限）
+    pub tier: HardwareTier,
+    /// ★ 档位中文名
+    pub tier_name: String,
+    /// ★ 档位说明（面向小白）
+    pub tier_desc: String,
+    /// 该档位能到的实测准确率
+    pub measured_accuracy_percent: u8,
+}
+
+/// ★★★ 一键自动配置 —— 检测设备 → 扫描模型 → 自动选型
+///
+/// ★★ 这是用户要求的「检测配置 → 自动使用合适的模型 → 保证流程能跑通」
+///   的**单一入口**。前端不再自己做选型逻辑。
+///
+/// ## 为什么要在 Rust 侧做
+///
+/// 前端原来有三段式选型（按文件名 → 按体积 → 兜底随便挑），
+/// 有三个真实缺陷（详见 autopilot.rs 文件头）：
+/// 1. 会挑到会塌陷的模型（MiniCPM5-2B）
+/// 2. 会挑到装不下的模型（只看磁盘总量，不看可用内存）
+/// 3. 会挑到跑不动的模型（显存不足时 llama.cpp 不会自动回退 CPU）
+///
+/// 把这些逻辑放在 Rust 侧的理由：
+/// - 可测试（`rustc --test` 能独立跑，不依赖 Tauri 工程）
+/// - 与启动路径共用同一份探测代码（不会「探测一次、启动时又变了」）
+/// - 前端只需展示，不做判断 —— **界面层不该有业务规则**
+#[tauri::command]
+pub fn autoconfigure(dir: String) -> Result<AutoConfigureResult, String> {
+    // ── 1. 探测设备 ──────────────────────────────────────────
+    let total_memory_gb = crate::sidecar::total_memory_gb();
+    let available_memory_gb = crate::hw::safe_available_memory_gb(total_memory_gb);
+    let backend = crate::sidecar::detect_backend();
+    let free_disk_gb = free_disk_gb().unwrap_or(0);
+
+    let device = DeviceProfile {
+        total_memory_gb,
+        available_memory_gb,
+        cpu_cores: cpu_cores(),
+        free_disk_gb,
+        backend,
+        // ★ 后端「可用」= 检测到了它。
+        //   更严格的判断（二进制是否存在 + 是否被编译进去）需要查 sidecar 资源目录，
+        //   留待 sidecar 真正启动时再校验 —— 那时才有确切信息。
+        backend_usable: true,
+    };
+
+    // ── 2. 扫描模型目录 ──────────────────────────────────────
+    let models = list_models(dir.clone())?;
+    let candidates: Vec<(String, u64)> = models
+        .iter()
+        .map(|m| (m.name.clone(), m.size_bytes))
+        .collect();
+
+    // ── 3. 自动选型 ──────────────────────────────────────────
+    let selection = Selector::new(&candidates, device.clone()).select();
+
+    // ── 4. 拼出完整路径 ──────────────────────────────────────
+    let model_path = models
+        .iter()
+        .find(|m| m.name == selection.file_name)
+        .map(|m| m.path.clone())
+        .unwrap_or_default();
+
+    let tier = device.tier_ceiling();
+    Ok(AutoConfigureResult {
+        device: DeviceReport {
+            total_memory_gb,
+            available_memory_gb,
+            cpu_cores: device.cpu_cores,
+            free_disk_gb,
+            backend,
+            tier,
+            tier_name: crate::autopilot::tier_display_name(tier).to_string(),
+            tier_desc: tier_description(tier).to_string(),
+            measured_accuracy_percent: tier.measured_accuracy_percent(),
+        },
+        known_model: crate::autopilot::lookup_model(&selection.file_name).is_some(),
+        selection,
+        model_path,
+    })
+}
+
+/// 档位说明 —— 面向小白
+fn tier_description(tier: HardwareTier) -> &'static str {
+    match tier {
+        HardwareTier::Minimal => "内存 4-8GB，能用小模型，速度快",
+        HardwareTier::Standard => "内存 8-16GB，主流配置，效果和速度都均衡",
+        HardwareTier::Performance => "内存 16GB 以上，能用大模型，效果最好",
+    }
+}
+
+/// CPU 逻辑核心数
+fn cpu_cores() -> u32 {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = std::process::Command::new("sysctl")
+            .args(["-n", "hw.logicalcpu"])
+            .output()
+        {
+            if let Ok(s) = String::from_utf8_lossy(&out.stdout).trim().parse::<u32>() {
+                return s;
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(out) = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "(Get-CimInstance Win32_ComputerSystem).NumberOfLogicalProcessors",
+            ])
+            .output()
+        {
+            if let Ok(s) = String::from_utf8_lossy(&out.stdout).trim().parse::<u32>() {
+                return s;
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        if let Ok(text) = std::fs::read_to_string("/proc/cpuinfo") {
+            let n = text
+                .lines()
+                .filter(|l| l.starts_with("processor"))
+                .count();
+            if n > 0 {
+                return n as u32;
+            }
+        }
+    }
+    4 // 保守默认
 }
 
 // ─────────────────────────────────────────────────────────────
