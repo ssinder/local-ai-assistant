@@ -36,6 +36,48 @@ import {
   buildOfflineBoundary,
   buildPrivacyPromise,
 } from './orchestrator/offline.ts'
+// ★★★ 场景执行（第十九轮新增）—— 前端与编排层之间的唯一接缝
+//
+// ★★ 为什么由这个模块承担，而不是在 main.ts 里直接 new Runner：
+//   1) main.ts 已 676 行，再塞执行逻辑会失控
+//   2) ★★★ 更重要：**可测** —— main.ts 依赖 DOM，测不了；
+//      桥接层不依赖 DOM，可以被测试脚本直接调用
+//   3) ★★★ 防止「另写一条平行执行路径」——
+//      那是第十八轮「定义了但没接线」的变种：
+//      测试测的是 runner.ts，产品跑的是另一条代码。
+//      → 桥接层只做接线，不重复实现任何校验逻辑。
+import {
+  runScenario,
+  type ScenarioProgress,
+} from './orchestrator/scenario-bridge.ts'
+import { createTauriScenarioSource } from './orchestrator/host.ts'
+
+/**
+ * ★★★ 内置场景包表 —— 由 Vite 在**构建时**静态展开
+ *
+ * ★★★ 为什么用 `import.meta.glob` 而不是运行时读磁盘：
+ *   Tauri 打包后场景包躺在 app 资源目录里，
+ *   路径在不同平台（macOS .app / Windows NSIS）完全不同 ——
+ *   运行时去猜路径是典型的「在开发机跑得好好的，装的版本就白屏」。
+ *   → 构建时收进 bundle，路径问题从根上消失。
+ *
+ * ★ 为什么用 `query: '?raw'`：
+ *   manifest.yaml / schema.json / prompt.tmpl 都必须**原样**读入 ——
+ *   YAML 要交给 yaml 解析器，JSON 要 JSON.parse，
+ *   而 `?raw` 保证拿到的是文件内容本身，不做任何转义处理。
+ *
+ * ★ 为什么 eager: false（惰性）：
+ *   场景包可能以后有几十个，全部预加载会拖慢启动。
+ *
+ * ⚠️ `import.meta.glob` 是 **Vite 编译期宏** ——
+ *   它必须出现在**被 Vite 处理的源文件**里（本文件正是）。
+ *   写在通用模块（如 host.ts）里反而拿不到。
+ */
+const bundledScenarios = import.meta.glob('../scenarios/**/*.{yaml,yml,json,tmpl}', {
+  eager: false,
+  query: '?raw',
+  import: 'default',
+}) as Record<string, () => Promise<{ default: string }>>
 
 // ── 类型（与 Rust 侧 serde 输出对应）─────────────────────────
 
@@ -221,6 +263,19 @@ const state = {
   modelDir: '' as string,
   /** ★ 用户是否手动改过模型（改过就不再自动覆盖） */
   manualOverride: false,
+  /** ★★★ 场景执行状态（第十九轮新增） */
+  scenario: {
+    /** 用户选的简历文件绝对路径 */
+    resumePath: '' as string,
+    /** 该文件所在目录（需要授权） */
+    resumeDir: '' as string,
+    /** 目标岗位 */
+    targetRole: '' as string,
+    /** 是否正在执行 */
+    running: false,
+    /** 已完成的进度项（用于渲染进度列表） */
+    progress: [] as ScenarioProgress[],
+  },
 }
 
 // ── 渲染 ──────────────────────────────────────────────────
@@ -626,7 +681,11 @@ async function startEngine(): Promise<void> {
       tier: state.auto?.selection.tier,
     })
     state.engineRunning = st.running
-    showMessage(`引擎已就绪（端口 ${st.port}）`, 'ok')
+    // ★★★ 引擎起来了才显示场景执行卡片 ——
+    //   在引擎没起来之前显示它，用户点了只会得到「引擎未运行」。
+    $('#card-scenario').style.display = 'block'
+    updateScenarioButton()
+    showMessage(`引擎已就绪（端口 ${st.port}），可以开始改写简历了。`, 'ok')
   } catch (e) {
     // ★ Rust 侧返回的 Err 已经是「用户看得懂、知道下一步做什么」的文本
     //   直接显示，不要再包装一层
@@ -647,6 +706,208 @@ async function refreshStatus(): Promise<void> {
     /* 状态查询失败不打扰用户 */
   }
   updateStartButton()
+  updateScenarioButton()
+}
+
+// ─────────────────────────────────────────────────────────────
+// 场景执行（第十九轮新增）
+// ─────────────────────────────────────────────────────────────
+
+/**
+ * ★★★ 渲染进度列表
+ *
+ * ★★★ 校验提醒与拦截**必须在这里可见** ——
+ *   静默的校验 = 用户以为一切正常。
+ *   用户有权知道：
+ *     - 「AI 的第一版答案没通过检查，重新生成了」
+ *     - 「这个文件有问题，被拦下了」
+ */
+function renderScenarioProgress(): void {
+  const list = $('#scenario-progress')
+  const items = state.scenario.progress
+  if (items.length === 0) {
+    list.innerHTML = ''
+    return
+  }
+  list.innerHTML = items
+    .map(
+      (p) => `
+      <li class="progress-item ${esc(p.level ?? 'info')}">
+        <span class="progress-dot"></span>
+        <span class="progress-text">
+          ${esc(p.message)}
+          ${p.detail ? `<span class="progress-detail">${esc(p.detail)}</span>` : ''}
+        </span>
+      </li>`,
+    )
+    .join('')
+}
+
+/**
+ * ★ 更新「开始改写」按钮的可用状态
+ *
+ * ★ 前置条件：引擎已启动 + 选了文件 + 填了目标岗位。
+ *   缺任何一个都不该让用户点 —— 点了只会得到一个看不懂的报错。
+ */
+function updateScenarioButton(): void {
+  const btn = $<HTMLButtonElement>('#btn-run-scenario')
+  const s = state.scenario
+  const ready =
+    state.engineRunning &&
+    s.resumePath.length > 0 &&
+    s.targetRole.trim().length > 0 &&
+    !s.running
+  btn.disabled = !ready
+  btn.textContent = s.running ? '正在处理…' : '开始改写'
+}
+
+/**
+ * ★★★ 选择简历文件
+ *
+ * ★★★ 关键：**选完文件要自动授权它所在的目录**。
+ *   否则用户会看到「路径不在已授权的目录内」这种
+ *   他根本不知道怎么处理的话。
+ *
+ * ★ 为什么授权的是**所在目录**而不是文件本身：
+ *   授权模型是「目录树」（Rust 的 Permissions 就是这么设计的），
+ *   而产出物也要写到同一个目录（用户想看到结果在哪儿）。
+ *   → 授权目录 = 读简历 + 存结果，一步到位。
+ */
+async function pickResumeFile(): Promise<void> {
+  try {
+    const file = await invoke<string | null>('pick_file')
+    if (!file) return
+
+    // 授权所在目录
+    const dir = file.replace(/[\\/][^\\/]*$/, '')
+    if (dir && dir !== file) {
+      const granted = await invoke<string[]>('grant_directory', { dir })
+      showMessage(`已授权文件夹：${dir}`, 'ok')
+      void granted
+    }
+
+    state.scenario.resumePath = file
+    state.scenario.resumeDir = dir
+    $<HTMLInputElement>('#in-resume-path').value = file
+    updateScenarioButton()
+  } catch (e) {
+    showMessage(`选择文件失败：${String(e)}`, 'error')
+  }
+}
+
+/**
+ * ★★★ 执行场景
+ *
+ * ★ 流程：
+ *   1. 确认引擎已启动（拿 sidecar_endpoint）
+ *   2. 组装输出路径（写进简历同目录的「输出」子目录）
+ *   3. 调 runScenario() —— ★ 不自己拼 Runner
+ *   4. 展示结果
+ *
+ * ★★★ 第 3 点是本轮的核心约束：
+ *   前端**不允许**自己 new Runner 或绕过校验 ——
+ *   那样就会重演「测试测 A、产品跑 B」的老问题。
+ */
+async function runResumeRewrite(): Promise<void> {
+  const s = state.scenario
+  if (!s.resumePath || !s.targetRole.trim()) return
+
+  s.running = true
+  s.progress = []
+  renderScenarioProgress()
+  updateScenarioButton()
+  $('#scenario-result').innerHTML = ''
+
+  try {
+    // ★ 引擎连接信息 —— 拿不到就说明引擎没起来
+    const ep = await invoke<{
+      baseUrl: string
+      apiKey: string
+      port: number
+    }>('sidecar_endpoint')
+
+    // ★ 已授权目录 —— 来自 Rust 侧，不由前端指定
+    const granted = await invoke<string[]>('granted_directories')
+
+    // ★ 输出路径 —— 简历同目录下的「输出」子目录
+    const outDir = `${s.resumeDir}/输出`
+    const outPath = `${outDir}/简历改写结果.json`
+
+    const res = await runScenario({
+      scenarioId: 'resume-rewrite',
+      // ★ 场景包来源 —— 构建时打进 bundle（不走磁盘，路径跨平台才稳）
+      source: createTauriScenarioSource(bundledScenarios),
+      // ★ invoke 传入 —— 桥接层保持零平台依赖
+      invoke,
+      input: {
+        file: s.resumePath,
+        target_role: s.targetRole.trim(),
+      },
+      output: { path: outPath },
+      grantedPaths: granted,
+      endpoint: ep,
+      // ★ 模型档位跟随自动配置的结论 —— 档位决定默认温度与 token 预算
+      modelTier: tierToModelTier(state.auto?.selection.tier),
+      onProgress: (p) => {
+        s.progress.push(p)
+        renderScenarioProgress()
+      },
+      confirm: askUserConfirm,
+    })
+
+    if (res.ok) {
+      $('#scenario-result').innerHTML = `
+        <div class="result-box">
+          改写完成，结果已保存到：<br />${esc(outPath)}
+        </div>`
+      showMessage('改写完成。', 'ok')
+    } else {
+      // ★ Rust / 编排层返回的错误已经是「用户看得懂」的文本
+      showMessage(res.error?.message ?? '执行失败', 'error')
+    }
+  } catch (e) {
+    showMessage(String(e), 'error')
+  } finally {
+    s.running = false
+    updateScenarioButton()
+  }
+}
+
+/**
+ * ★★ 用户确认回调 —— 写文件等需要用户点头的操作
+ *
+ * ★ 用原生 `confirm` 而不是自绘弹窗：
+ *   - Tauri WebView 里 `window.confirm` 是可用的
+ *   - 自绘弹窗要多写一套焦点管理、Esc 关闭、层级处理
+ *   - ★★★ 而这个确认出现在**流程中间**（写文件那一刻），
+ *         用户此刻正在等结果，一个系统级弹窗反而更清楚
+ */
+async function askUserConfirm(question: string, options: string[]): Promise<string> {
+  const allowed = options.length > 0 ? options : ['允许', '拒绝']
+  const ans = window.confirm(`${question}\n\n（${allowed.join(' / ')}）`)
+  return ans ? (allowed[0] ?? '允许') : (allowed[1] ?? '拒绝')
+}
+
+/**
+ * ★ 硬件档位 → 模型档位（llm.ts 的 ModelTier）
+ *
+ * ★★★ 这是**跨语言口径**的第二处转换 ——
+ *   Rust 的 HardwareTier（minimal/standard/performance）
+ *   → TS 的 ModelTier（tiny/small/medium/large）
+ *
+ * ★ 为什么要转：llm.ts 用 ModelTier 决定默认温度与 max_tokens，
+ *   而这两项对**小模型的表现至关重要**（实测 0.8B 在 temp 0.5 起就幻觉）。
+ *   → 档位映射错了，温度就错了，幻觉就回来了。
+ */
+function tierToModelTier(
+  tier: 'minimal' | 'standard' | 'performance' | undefined,
+): 'tiny' | 'small' | 'medium' | 'large' {
+  switch (tier) {
+    case 'minimal': return 'tiny'
+    case 'standard': return 'small'
+    case 'performance': return 'medium'
+    default: return 'small'
+  }
 }
 
 // ── 启动 ──────────────────────────────────────────────────
@@ -662,6 +923,14 @@ async function main(): Promise<void> {
   $('#btn-auto').addEventListener('click', () => void runAutoConfigure())
   $('#btn-scan').addEventListener('click', () => void scanModels())
   $('#btn-start').addEventListener('click', () => void startEngine())
+
+  // ★★★ 场景执行（第十九轮新增）
+  $('#btn-pick-resume').addEventListener('click', () => void pickResumeFile())
+  $('#btn-run-scenario').addEventListener('click', () => void runResumeRewrite())
+  $<HTMLInputElement>('#in-target-role').addEventListener('input', () => {
+    state.scenario.targetRole = $<HTMLInputElement>('#in-target-role').value
+    updateScenarioButton()
+  })
 
   // 手动覆盖入口：默认收起
   $('#toggle-manual').addEventListener('click', () => {

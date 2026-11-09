@@ -3603,3 +3603,306 @@ Vite build                          ✅
 **★★ 三个新机制的断言都要「反向测试」** ——
 即构造它**该拒绝**的输入，确认真的被拒绝。
 只会放行的自检是假保护（§18.5）。
+
+---
+
+## 19. ★★★★★ 第十九轮：场景执行链路接线到前端 —— 让七道关口真正生效
+
+### 19.1 起点：上一轮留下的最关键待办
+
+第十八轮落地了七道校验关口，但它们**全都没有对用户生效**：
+
+```
+grep -rn "new Runner|loadScenario|run_scenario" app/src/
+  → 零命中（除 runner.ts / manifest-loader.ts 自身定义）
+
+main.ts 的实际链路：
+  detect_hardware → autoconfigure → list_models → start_sidecar → sidecar_status
+```
+
+★ 后果：用户点「开始使用」只会启动引擎，**永远不会触发任何一步校验**。
+
+★★ 这正是第十八轮 R41「定义了但没接线 = 形同虚设」的**架构层延续** ——
+   从模块级上升到链路级。
+
+### 19.2 ★★★★ 接线时的第一块绊脚石：node:fs 在 WebView 里不存在
+
+直接接线会立刻撞墙。三个硬约束：
+
+| 事实 | 位置 | 影响 |
+|---|---|---|
+| `node:fs/promises` | `tools.ts` | WebView 里**不存在** → 打包失败 |
+| `node:fs` | `manifest-loader.ts` | 同上 |
+| WebView 的 `fetch` | `llm.ts` | **遵守系统代理** → 简历原文可能被转发给代理服务器 |
+| 安全边界在 Rust | `permission.rs` | 前端直读文件 = 授权门禁形同虚设 |
+
+★ 第三条是第十四轮 PROXY_LEAK 的**未收口部分**：
+   当时只在 Rust 侧用 `.no_proxy()` 处理，前端这一路一直敞着。
+
+★ 第四条是 `tools.ts` 自己文件头写着的：
+> 「TS 侧这份实现是给测试和 Web 预览用的，不能当成安全边界。」
+
+### 19.3 ★★★★★ 解法：宿主能力抽象 —— 一份代码，两种宿主
+
+抽出三个接口（`app/src/orchestrator/host.ts`）：
+
+```typescript
+interface FileIO {
+  read(path: string): Promise<string>
+  write(path: string, content: string): Promise<void>
+  size(path: string): Promise<number>
+}
+
+interface ScenarioSource {
+  readText(scenarioId: string, relPath: string): Promise<string>
+  listScenarioIds(): Promise<string[]>
+}
+
+interface LLMTransport {
+  post(body: Record<string, unknown>): Promise<Record<string, unknown>>
+}
+```
+
+提供两份实现：
+
+| 实现 | 文件 IO | 场景包 | 模型请求 | 用途 |
+|---|---|---|---|---|
+| Node 版 | `node:fs` | 读磁盘 | `fetch` | 测试 / 脚本 |
+| Tauri 版 | `invoke` → `permission.rs` | 构建时打进 bundle | `invoke` → `llm_chat`（`.no_proxy()`） | **产品运行时** |
+
+★★ **核心约束：`host.ts` 不含任何 `node:` import**。
+
+为什么必须如此：`host.ts` 会被前端直接 import，
+顶层 `import ... from 'node:fs'` 会让 Vite 打包失败，
+动态 `import('node:fs')` 也会被 Vite 尝试解析并报错。
+
+→ Node 侧的 fs 能力**由调用方注入**（`scripts/test_host.ts`）。
+
+★★★ 关键设计：`ScriptToolContext.io` 与 `RunnerOptions.io` 是**必填**的。
+
+为什么不做成可选、缺省退回 node:fs：
+> 那会留下一条「产品运行时不小心用了 node:fs」的路径 ——
+> 而 node:fs 在 WebView 里根本不存在，
+> 会**运行时**炸（白屏 / 步骤失败），不是构建时炸。
+> 必填 = 编译期强制每个调用方表态，没有「默认行为」可依赖。
+
+### 19.4 ★★★★★ 最危险的做法：另写一条平行执行路径
+
+最省事的做法是在 `main.ts` 里直接写个「简化版执行流程」。
+
+★★★ 那就**重犯第十八轮的错**，而且错得更隐蔽：
+
+- 简化版能跑，测试也全绿（测试测的是 `runner.ts`）
+- 但简化版**没有那七道关口**
+- 用户看到的是「格式对但内容空洞」的结果
+- **CI 全绿，没有任何信号提示出了问题**
+
+→ 所以本轮定下规则：**接线层只做接线，不重复实现任何校验逻辑**。
+
+`app/src/orchestrator/scenario-bridge.ts` 的职责边界：
+
+```
+✅ 组装宿主能力（IO / 场景源 / 传输层）
+✅ 加载场景包
+✅ 构造 Runner 并调 runner.run()
+✅ 把 RunnerEvent 翻译成小白看得懂的进度事件
+❌ 不实现任何校验
+```
+
+契约测试用**静态断言**守住这条边界：
+
+```typescript
+check('★★ 桥接层没有自己实现校验逻辑',
+  !bridgeSrc.includes('validateSchema') &&
+  !bridgeSrc.includes('guardStructured') &&
+  !bridgeSrc.includes('checkSanity') &&
+  !bridgeSrc.includes('preflightInput'),
+  '桥接层重复实现了校验 —— 那就是第二条执行路径')
+```
+
+### 19.5 ★★★★★ 校验必须对用户可见，否则等于没有
+
+`RunnerEvent` 是给开发者看的（`extract_profile` 重试、`attempts=2`），
+小白看到只会困惑。
+
+`translateEvent()` 把它翻译成人话：
+
+| RunnerEvent | 用户看到的 | 级别 |
+|---|---|---|
+| `step_start` | 正在整理你的经历… | info |
+| `step_ok` | 整理你的经历完成 | ok |
+| `step_retry` | **整理你的经历的结果没通过检查，正在重新生成** | warn |
+| `check_warn` | **有一处需要注意** | warn |
+| `check_fail` | **结果没通过检查，已拦下（不会给你一份不合格的结果）** | error |
+| `scenario_end` | 全部完成 | ok |
+
+★★ 步骤 id 也必须翻译（`extract_profile` → `整理你的经历`）——
+   第一性原理：界面上的每个词都应该是用户能懂的。
+
+★★★ 而「静默重试」是最糟的 UX：
+   用户以为软件卡住了，而实际上 AI 的第一版答案没过关。
+
+### 19.6 ★★★★ 场景包必须构建时打进 bundle
+
+Tauri 打包后场景包躺在 app 资源目录里，
+路径在不同平台（macOS `.app` / Windows NSIS）**完全不同** ——
+运行时去猜路径是典型的「在开发机跑得好好的，装的版本就白屏」。
+
+→ 用 Vite 的 `import.meta.glob` **构建时**收进 JS bundle：
+
+```typescript
+const bundledScenarios = import.meta.glob(
+  '../scenarios/**/*.{yaml,yml,json,tmpl}',
+  { eager: false, query: '?raw', import: 'default' },
+)
+```
+
+★★ `import.meta.glob` 是 **Vite 编译期宏** ——
+   它必须出现在**被 Vite 处理的源文件**里（`main.ts` 正是），
+   写在通用模块（`host.ts`）里反而拿不到。
+
+验证（打包产物）：
+
+```text
+dist/assets/manifest-Bixt73KY.js   10.94 kB   ← manifest.yaml
+dist/assets/profile-DBqeQ2lV.js      3.92 kB   ← schemas/profile.json
+dist/assets/extract-DQkAdDC1.js      1.02 kB   ← prompts/extract.tmpl
+dist/assets/rewrite-BI-nltgZ.js      0.87 kB   ← prompts/rewrite.tmpl
+dist/assets/rewritten-CT4JyFDS.js    2.55 kB   ← schemas/rewritten.json
+dist/assets/index-BFDnJbD1.js       151.56 kB   ← 主包（gzip 51.20 kB）
+```
+
+抽样验证内容确实在产物里：
+```
+grep -o "detect_empty_propagation_collapse" dist/assets/*.js  ✓
+grep -o "岗位匹配度" dist/assets/*.js                          ✓
+```
+
+★★★ 打包模块数从 **10 → 101** ——
+   这就是「接线前 vs 接线后」的直观量化。
+
+### 19.7 ★★★★ 跨平台路径：不能依赖 node:path
+
+`node:path` 在 WebView 里同样不存在。
+
+`app/src/orchestrator/paths.ts` 自己实现 5 个函数
+（`resolve` / `basename` / `dirname` / `isAbsolute` / `normalize`），
+语义与 Rust 侧 `permission::normalize()` **保持一致**。
+
+★★★ 三个必须显式处理的跨平台点：
+
+| 点 | 处理 |
+|---|---|
+| 分隔符 | Windows 接受 `\` 与 `/`，POSIX 只认 `/` |
+| 盘符 | `C:\...` 与 `C:/...` 都是绝对路径；`C:foo.txt` 是**驱动器相对路径** → 拒绝 |
+| 归一化 | `.` / `..` 必须在比较**之前**消解 |
+
+★★ `isWithin()` 取代了原来的 `startsWith` 字符串比较：
+
+```typescript
+// 旧：/Users/foo/bar2 会被误判成在 /Users/foo/bar 内
+abs.startsWith(root.endsWith(sep) ? root : root + sep)
+
+// 新：归一化 + 分隔符前缀 + Windows 大小写
+isWithin(abs, resolve(g))
+```
+
+### 19.8 ★★★ Rust 侧新增三个命令
+
+| 命令 | 作用 | 为什么必须有 |
+|---|---|---|
+| `llm_chat` | 转发模型请求到本机 sidecar | ★ WebView 的 fetch 走系统代理 → 必须由 Rust 用 `.no_proxy()` 发 |
+| `file_size` | 取文件字节数 | ★ 区分「文件是空的」与「文件不存在」—— 两者读出来都是空串，但提示必须不同 |
+| `pick_file` | 选单个文件 | ★ WebView 的 `<input type="file">` 给的是**浏览器临时路径**，不是真实路径，授权检查会失效 |
+
+`llm_chat` 的三道检查：
+
+```rust
+① 引擎必须已启动         → 否则给「请先点开始使用」而不是「网络错误」
+② 目标地址必须是回环      → is_loopback_url()，纵深防御
+③ 客户端必须 .no_proxy()  → 请求永远不进 WebView 的网络栈
+```
+
+★★ `is_loopback_url` 的反向测试（防止「域名里含 127.0.0.1」被误放行）：
+
+```rust
+assert!(!is_loopback_url("http://127.0.0.1.evil.com:8080"));
+assert!(!is_loopback_url("http://evil.com/?x=127.0.0.1"));
+assert!(!is_loopback_url("http://notlocalhost.evil.com"));
+```
+
+### 19.9 ★★★★ 接线契约测试：防「平行执行路径」的回归
+
+`scripts/test_wiring.ts`（60 项），7 个 section：
+
+| Section | 断言什么 | 为什么必须有 |
+|---|---|---|
+| §1 静态契约 | main.ts 调 runScenario、**不** new Runner；桥接层**不含**校验实现 | ★ 直接断言「没有第二条执行路径」 |
+| §1b 反向契约 | orchestrator 目录无顶层 `node:` import | 浏览器打包必炸的先兆 |
+| §2 行为契约 | 注入假 invoke，验证读写都走 invoke | 断言不是「碰巧能用」 |
+| §2b | 模型请求走 `llm_chat` | 代理绕过的实际保证 |
+| §2c | 场景源按 `scenarios/<id>/<路径>` 定位 | 路径形态变化的鲁棒性 |
+| §3 | 校验事件翻译成小白能懂的话 | ★ 校验对用户可见 |
+| §4 | 跨平台路径语义 | Windows 用户是主力 |
+| §5 | 两个宿主实现遵守同一套接口 | 防止行为漂移 |
+| §6 反向契约 | 该拒的必须拒 | ★ 只会放行的自检是假保护 |
+| §7 | 安全边界在 Rust 侧 | 前端不得有「读任意路径」能力 |
+
+★★★ §1 的价值最高：
+
+```typescript
+check('★ main.ts 调用了 runScenario（不是自己 new Runner）',
+  mainSrc.includes('runScenario(') && !mainSrc.includes('new Runner('))
+
+check('★★ 桥接层没有自己实现校验逻辑',
+  !bridgeSrc.includes('validateSchema') && !bridgeSrc.includes('guardStructured') && ...)
+```
+
+★ 这两条断言就是本轮元规则的**可执行形式**：
+   任何人在 `main.ts` 里手写一条执行捷径，`npm test` 立刻红。
+
+### 19.10 ★★★★ 本轮的一个真实副作用：API 破坏性变更
+
+为了让宿主抽象成立，两处签名改了：
+
+| 改动 | 原因 | 影响 |
+|---|---|---|
+| `loadScenario()` / `listScenarios()` 改 async | Tauri 场景源必然异步 | Node 测试调用方要加 await |
+| `RunnerOptions.io` 改必填 | 不给「默认退回 node:fs」留后门 | 所有 `new Runner` 调用点都要传 |
+| `LoadOptions.source` 改必填 | 同上 | 同上 |
+
+★★ 宁可改签名，也不留两条路径 ——
+   留两条路径的意思是「测试跑 A、产品跑 B」。
+
+### 19.11 本轮测试增量
+
+```text
+TypeScript 全量
+  runner            59   （原 59，调用点适配 async）
+  orchestrator      42
+  collapse_guard    10
+  model_compat       9
+  verify_flow       28
+  auto_setup        83
+  validation       114
+  offline           51
+  wiring            60   ← 新增套件
+  ─────────────────────
+  合计             456   （原 396 → +60）
+
+Vite build   ✅ 101 modules（接线前 10）
+             场景包 6 个 chunk 正确嵌入
+Rust 单元测试  ⚠️ 本轮未验证（工具链不可用，见下）
+```
+
+### 19.12 ⚠️ 本轮的已知缺口（如实记录）
+
+| 缺口 | 原因 | 影响 |
+|---|---|---|
+| Rust 侧未编译验证 | 本机 `rustc` / `cargo` 均不可用 | `llm_chat` / `file_size` / `pick_file` 三个命令**未经编译** |
+| 前端未真机跑通 | 需要真实模型 + 引擎 | 接线逻辑只到「打包产物含场景包」这一层 |
+| 端到端未验证 | 同上 | 七道关口在真实模型上的表现未复核 |
+
+★ 这三条必须写进文档 ——
+   「测试全绿」不等于「产品可用」，
+   而 Rust 侧那三条命令是本轮**唯一没有编译器把关**的代码。

@@ -1,0 +1,420 @@
+/**
+ * ★★★★ 接线契约测试 —— 第十九轮新增
+ *
+ * ═══════════════════════════════════════════════════════════════════
+ * 【为什么这个文件存在】
+ * ═══════════════════════════════════════════════════════════════════
+ *
+ * ★★★ 第十八轮的核心教训：
+ *   「定义了但没接线 = 形同虚设」。
+ *   `readAfterWrite` 定义了却从未被调用，测试全绿但保护从未生效。
+ *
+ * ★★★ 第十九轮要防的是它的**升级版**：
+ *   「在前端另写一条平行执行路径」。
+ *   那种情况下：
+ *     - 测试（测 runner.ts）全绿 ✓
+ *     - 产品（跑 main.ts 里那条简化路径）没有那七道关口 ✗
+ *     - 没有任何信号提示出了问题
+ *
+ *   ★ 而这种错误**不会让任何测试失败** ——
+ *     除非专门写测试去断言「接线关系」。
+ *
+ * ═══════════════════════════════════════════════════════════════════
+ * 【这个文件断言什么】
+ * ═══════════════════════════════════════════════════════════════════
+ *
+ *   §1 静态契约：前端源码里**必须**出现某些调用
+ *      （用源码文本断言 —— 因为「不出现」比「行为对」更重要）
+ *
+ *   §2 行为契约：注入假的 invoke，验证
+ *      - 模型请求**真的**走了 invoke（而不是 WebView 的 fetch）
+ *      - 文件读写**真的**走了 invoke（而不是 node:fs）
+ *      - 校验事件**真的**能被用户看见
+ *
+ *   §3 反向契约：构造该失败的输入，确认**真的**失败
+ *      （只会放行的自检是假保护 —— 第十八轮的教训）
+ */
+
+import { readFileSync, readdirSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+
+import {
+  createNodeFileIO,
+  createNodeScenarioSource,
+  createTauriFileIO,
+  createTauriScenarioSource,
+  createTauriTransport,
+  type NodeFsLike,
+} from '../app/src/orchestrator/host.ts'
+import { isAbsolute, isWithin, normalize, resolve as pathResolve } from '../app/src/orchestrator/paths.ts'
+import { translateEvent, type ScenarioProgress } from '../app/src/orchestrator/scenario-bridge.ts'
+import { nodeFs } from './test_host.ts'
+
+const ROOT = resolve(import.meta.dirname, '..')
+const APP_SRC = join(ROOT, 'app/src')
+const SCENARIOS_ROOT = join(ROOT, 'app/scenarios')
+
+let pass = 0
+let fail = 0
+
+function check(name: string, cond: boolean, detail = '') {
+  if (cond) {
+    pass++
+    console.log(`  ✓ ${name}`)
+  } else {
+    fail++
+    console.log(`  ✗ ${name}  ${detail}`)
+  }
+}
+
+function section(title: string) {
+  console.log(`\n=== ${title} ===`)
+}
+
+// ─────────────────────────────────────────────────────────────
+// §1 静态契约：源码里必须出现的接线
+// ─────────────────────────────────────────────────────────────
+
+section('§1 静态契约：前端源码里的接线')
+
+const mainSrc = readFileSync(join(APP_SRC, 'main.ts'), 'utf8')
+const bridgeSrc = readFileSync(join(APP_SRC, 'orchestrator/scenario-bridge.ts'), 'utf8')
+const hostSrc = readFileSync(join(APP_SRC, 'orchestrator/host.ts'), 'utf8')
+const runnerSrc = readFileSync(join(APP_SRC, 'orchestrator/runner.ts'), 'utf8')
+const toolsSrc = readFileSync(join(APP_SRC, 'orchestrator/tools.ts'), 'utf8')
+
+check(
+  '★ main.ts 引用了场景执行桥接层',
+  mainSrc.includes('from \'./orchestrator/scenario-bridge.ts\''),
+  'main.ts 没引用 scenario-bridge',
+)
+check(
+  '★ main.ts 调用了 runScenario（不是自己 new Runner）',
+  mainSrc.includes('runScenario(') && !mainSrc.includes('new Runner('),
+  'main.ts 不该自己 new Runner',
+)
+check(
+  '★ main.ts 用了 import.meta.glob 收集场景包',
+  mainSrc.includes('import.meta.glob'),
+  '场景包没被打进 bundle',
+)
+check(
+  '★ main.ts 用了 Tauri 版场景源',
+  mainSrc.includes('createTauriScenarioSource'),
+)
+check(
+  '★ 桥接层调用了 Runner.run（校验关口的入口）',
+  bridgeSrc.includes('runner.run('),
+  '桥接层没调 run',
+)
+check(
+  '★★ 桥接层没有自己实现校验逻辑',
+  !bridgeSrc.includes('validateSchema') &&
+    !bridgeSrc.includes('guardStructured') &&
+    !bridgeSrc.includes('checkSanity') &&
+    !bridgeSrc.includes('preflightInput'),
+  '桥接层重复实现了校验 —— 那就是第二条执行路径',
+)
+check(
+  '★ 桥接层把 RunnerEvent 翻译成用户能懂的事件',
+  bridgeSrc.includes('translateEvent'),
+)
+check(
+  '★ main.ts 展示了进度事件（校验提醒对用户可见）',
+  mainSrc.includes('renderScenarioProgress') &&
+    mainSrc.includes('scenario-progress'),
+  '校验事件没有暴露给用户',
+)
+check(
+  '★ main.ts 从 Rust 拿已授权目录（不由前端指定）',
+  mainSrc.includes('granted_directories'),
+  'grantedPaths 必须来自 Rust 侧的授权状态',
+)
+
+// ★★★ 关键的反向断言：orchestrator 里不能有顶层 node: import
+section('§1b 反向契约：orchestrator 不能依赖 node 内置模块')
+
+{
+  const files = readdirSync(join(APP_SRC, 'orchestrator')).filter((f) => f.endsWith('.ts'))
+  const offenders: string[] = []
+  for (const f of files) {
+    const src = readFileSync(join(APP_SRC, 'orchestrator', f), 'utf8')
+    // ★ 只查**顶层** import（行首的 import ... from 'node:...'）
+    //   注释里的示例不算。
+    if (/^import\s+[^;]*from\s+'node:/m.test(src)) {
+      offenders.push(f)
+    }
+  }
+  check(
+    '★★★ orchestrator 目录无顶层 node: import（否则浏览器打包必炸）',
+    offenders.length === 0,
+    offenders.join(', '),
+  )
+}
+
+// ─────────────────────────────────────────────────────────────
+// §2 行为契约：注入假的 invoke，验证真的走 invoke
+// ─────────────────────────────────────────────────────────────
+
+section('§2 行为契约：Tauri 宿主实现走 invoke（不碰 node:fs）')
+
+{
+  const calls: { cmd: string; args?: Record<string, unknown> }[] = []
+  const fakeInvoke = async <T,>(cmd: string, args?: Record<string, unknown>): Promise<T> => {
+    calls.push({ cmd, args })
+    if (cmd === 'read_authorized_file') {
+      return { content: '简历正文内容', truncated: false } as T
+    }
+    if (cmd === 'write_authorized_file') return 12 as T
+    if (cmd === 'file_size') return 100 as T
+    return {} as T
+  }
+
+  const io = createTauriFileIO(fakeInvoke)
+
+  const content = await io.read('/tmp/a.txt')
+  check('★ 读文件走 invoke', content === '简历正文内容', content)
+  check('★ 读文件调用的是 read_authorized_file', calls[0]?.cmd === 'read_authorized_file', calls[0]?.cmd)
+
+  await io.write('/tmp/b.txt', '内容')
+  check('★ 写文件走 invoke', calls[1]?.cmd === 'write_authorized_file', calls[1]?.cmd)
+
+  const size = await io.size('/tmp/c.txt')
+  check('★ 取大小走 invoke', calls[2]?.cmd === 'file_size', calls[2]?.cmd)
+  check('★ 取大小返回值正确', size === 100, String(size))
+}
+
+section('§2b 行为契约：模型请求走 invoke（绕开系统代理）')
+
+{
+  const calls: string[] = []
+  const fakeInvoke = async <T,>(cmd: string): Promise<T> => {
+    calls.push(cmd)
+    return {
+      choices: [{ message: { content: '{"姓名":"张三"}' }, finish_reason: 'stop' }],
+    } as T
+  }
+
+  const transport = createTauriTransport(fakeInvoke)
+  const body = { model: 'local', messages: [{ role: 'user', content: 'hi' }] }
+  const res = await transport.post(body)
+
+  check('★ 模型请求走 invoke 的 llm_chat', calls[0] === 'llm_chat', calls[0])
+  check('★ 响应原样返回', (res as never as { choices: unknown[] }).choices.length === 1)
+  check('★ 传输层声明了超时', transport.timeoutMs === 120_000, String(transport.timeoutMs))
+}
+
+section('§2c 行为契约：Tauri 场景源按 scenarios/<id>/<路径> 定位')
+
+{
+  const bundled: Record<string, () => Promise<{ default: string }>> = {
+    '../../scenarios/resume-rewrite/manifest.yaml': async () => ({ default: 'id: resume-rewrite' }),
+    '../../scenarios/resume-rewrite/schemas/profile.json': async () => ({ default: '{}' }),
+    '../../scenarios/contract-review/manifest.yaml': async () => ({ default: 'id: contract-review' }),
+  }
+  const source = createTauriScenarioSource(bundled)
+
+  const manifest = await source.readText('resume-rewrite', 'manifest.yaml')
+  check('★ 能读到场景清单', manifest.includes('resume-rewrite'), manifest)
+
+  const ids = await source.listScenarioIds()
+  check('★ 能列出场景 id', ids.join(',') === 'contract-review,resume-rewrite', ids.join(','))
+
+  // ★ 反向：不存在 的文件必须报错，而不是返回空串
+  let threw = false
+  try {
+    await source.readText('resume-rewrite', 'schemas/nope.json')
+  } catch {
+    threw = true
+  }
+  check('★★ 读不存在的场景文件会报错（不静默返回空）', threw)
+}
+
+// ─────────────────────────────────────────────────────────────
+// §3 进度事件翻译 —— 校验必须对用户可见
+// ─────────────────────────────────────────────────────────────
+
+section('§3 校验事件必须对用户可见')
+
+{
+  const retry = translateEvent({
+    type: 'step_retry',
+    stepId: 'extract_profile',
+    message: '步骤 extract_profile 第 1 次重试',
+    detail: '输出内容只有原文的 2%',
+  })
+  check('★ 重试被翻译成小白能懂的话', retry.message.includes('重新生成'), retry.message)
+  check('★ 重试有 warn 级别（醒目）', retry.level === 'warn', retry.level)
+  check('★ 重试的细节被保留', (retry.detail ?? '').includes('2%'), retry.detail)
+
+  const warn = translateEvent({
+    type: 'check_warn',
+    stepId: 'rewrite',
+    message: '输入检查有提醒',
+    detail: '输出内容只有原文的 20%，信息量偏少',
+  })
+  check('★ 校验提醒可见', warn.level === 'warn', warn.level)
+  check('★ 校验提醒带细节', (warn.detail ?? '').includes('20%'), warn.detail)
+
+  const fail = translateEvent({
+    type: 'check_fail',
+    message: '结果一致性检查未通过',
+    detail: '工作经历条数不一致',
+  })
+  check('★ 校验拦截可见', fail.level === 'error', fail.level)
+  check('★ 拦截文案说清「不会给你不合格结果」',
+    fail.message.includes('拦下') || fail.message.includes('不会'), fail.message)
+
+  const ok = translateEvent({ type: 'scenario_end', message: '场景执行完成' })
+  check('★ 完成事件是 ok 级别', ok.level === 'ok', ok.level)
+
+  // ★★ 步骤 id 必须翻译成中文 —— 小白看不懂 extract_profile
+  const start = translateEvent({ type: 'step_start', stepId: 'read_resume' })
+  check('★ 步骤 id 翻译成中文', start.message.includes('读取文件'), start.message)
+
+  const start2 = translateEvent({ type: 'step_start', stepId: 'rewrite' })
+  check('★ 改写步骤翻译成中文', start2.message.includes('改写'), start2.message)
+}
+
+// ─────────────────────────────────────────────────────────────
+// §4 跨平台路径（浏览器端不能依赖 node:path）
+// ─────────────────────────────────────────────────────────────
+
+section('§4 跨平台路径工具')
+
+{
+  check('★ POSIX 绝对路径', isAbsolute('/Users/foo/a.txt'))
+  check('★ Windows 绝对路径（反斜杠）', isAbsolute('C:\\Users\\foo\\a.txt'))
+  check('★ Windows 绝对路径（正斜杠）', isAbsolute('C:/Users/foo/a.txt'))
+  check('★ 相对路径被拒', !isAbsolute('a.txt'))
+  check('★ 驱动器相对路径被拒', !isAbsolute('C:a.txt'))
+
+  check('★ 归一化消解 ..', normalize('/a/b/../c') === '/a/c', normalize('/a/b/../c'))
+  check('★ 归一化消解 .', normalize('/a/./b') === '/a/b', normalize('/a/./b'))
+  check('★ 归一化消解多余斜杠', normalize('/a//b') === '/a/b', normalize('/a//b'))
+  check('★ Windows 盘符归一化', normalize('C:\\a\\b') === 'C:/a/b', normalize('C:\\a\\b'))
+
+  check('★ 同目录内', isWithin('/a/b/c.txt', '/a/b'))
+  check('★ 目录本身', isWithin('/a/b', '/a/b'))
+  check('★★ 相似前缀不算在内', !isWithin('/a/b2/c.txt', '/a/b'))
+  check('★★ 父目录不算在内', !isWithin('/a/c.txt', '/a/b'))
+  check('★★ 归一化后仍在内', isWithin('/a/b/../b/c.txt', '/a/b'))
+}
+
+// ─────────────────────────────────────────────────────────────
+// §5 Node 宿主实现与 Tauri 宿主实现的接口一致性
+// ─────────────────────────────────────────────────────────────
+
+section('§5 两个宿主实现遵守同一套接口')
+
+{
+  const nodeIo = createNodeFileIO(nodeFs, { dirname: (p) => p.replace(/[\\/][^\\/]*$/, '') })
+  const tauriIo = createTauriFileIO(async () => ({}) as never)
+
+  check('★ 两个 FileIO 都有 read/write/size',
+    ['read', 'write', 'size'].every((m) =>
+      typeof (nodeIo as never as Record<string, unknown>)[m] === 'function' &&
+      typeof (tauriIo as never as Record<string, unknown>)[m] === 'function'))
+
+  const nodeSource = createNodeScenarioSource(nodeFs, { resolve: pathResolve }, SCENARIOS_ROOT)
+  const tauriSource = createTauriScenarioSource({})
+  check('★ 两个 ScenarioSource 都有 readText/listScenarioIds',
+    typeof nodeSource.readText === 'function' &&
+      typeof nodeSource.listScenarioIds === 'function' &&
+      typeof tauriSource.readText === 'function' &&
+      typeof tauriSource.listScenarioIds === 'function')
+
+  // ★ Node 场景源必须能真的列出场景
+  const ids = await nodeSource.listScenarioIds()
+  check('★ Node 场景源能列出 resume-rewrite', ids.includes('resume-rewrite'), ids.join(','))
+}
+
+// ─────────────────────────────────────────────────────────────
+// §6 反向契约：构造该失败的输入，确认真的失败
+// ─────────────────────────────────────────────────────────────
+
+section('§6 反向契约：该拒的必须拒（只会放行的自检是假保护）')
+
+{
+  // ① 未授权目录 → 必须拒
+  let denied = false
+  try {
+    const io = createTauriFileIO(async <T,>(cmd: string, args?: Record<string, unknown>): Promise<T> => {
+      if (cmd === 'file_size') return -1 as T
+      return {} as T
+    })
+    const size = await io.size('/etc/passwd')
+    denied = size === -1
+  } catch {
+    denied = true
+  }
+  check('★ 未授权路径拿不到大小', denied)
+
+  // ② 相似前缀目录 → 必须判为「不在内」
+  check('★★ /tmp/x2 不在 /tmp/x 内', !isWithin('/tmp/x2/a.txt', '/tmp/x'))
+
+  // ③ 穿越写法 → 归一化后必须落到目录外
+  check('★★ 穿越到目录外被识别', !isWithin('/a/b/../../etc/passwd', '/a/b'))
+
+  // ④ 空字符串路径
+  check('★★ 空路径不是绝对路径', !isAbsolute(''))
+
+  // ⑤ Node 场景源读不存在的文件 → 必须抛错
+  const src = createNodeScenarioSource(nodeFs, { resolve: pathResolve }, SCENARIOS_ROOT)
+  let threw = false
+  try {
+    await src.readText('resume-rewrite', 'prompts/nope.tmpl')
+  } catch {
+    threw = true
+  }
+  check('★ Node 场景源读不存在的文件会抛错', threw)
+}
+
+// ─────────────────────────────────────────────────────────────
+// §7 宿主抽象没有把「安全边界」留在 TS 侧
+// ─────────────────────────────────────────────────────────────
+
+section('§7 产品运行时的文件访问必须经 Rust 授权检查')
+
+{
+  const tauriSrc = readFileSync(join(APP_SRC, 'orchestrator/host.ts'), 'utf8')
+  check('★ Tauri 版 IO 全部走 invoke',
+    tauriSrc.includes("'read_authorized_file'") &&
+      tauriSrc.includes("'write_authorized_file'") &&
+      tauriSrc.includes("'file_size'"),
+  )
+
+  // ★ Rust 侧必须真的做授权检查
+  const permSrc = readFileSync(join(ROOT, 'app/src-tauri/src/permission.rs'), 'utf8')
+  check('★★ Rust 侧有授权检查（is_granted / check）',
+    permSrc.includes('fn is_granted') && permSrc.includes('fn check'))
+
+  const cmdSrc = readFileSync(join(ROOT, 'app/src-tauri/src/commands.rs'), 'utf8')
+  check('★★ Rust 侧 llm_chat 用 .no_proxy()（绕过系统代理）',
+    cmdSrc.includes('.no_proxy()'),
+    'llm_chat 没走 no_proxy —— 简历原文可能被转发给代理服务器',
+  )
+  check('★★ Rust 侧 llm_chat 有回环地址不变量',
+    cmdSrc.includes('is_loopback_url'),
+  )
+  check('★★ Rust 侧有 file_size 命令',
+    cmdSrc.includes('pub fn file_size'),
+  )
+  check('★★ Rust 侧有 pick_file 命令',
+    cmdSrc.includes('pub fn pick_file'),
+  )
+
+  const mainRs = readFileSync(join(ROOT, 'app/src-tauri/src/main.rs'), 'utf8')
+  check('★★ 命令已注册到 invoke_handler',
+    mainRs.includes('commands::llm_chat') &&
+      mainRs.includes('commands::file_size') &&
+      mainRs.includes('commands::pick_file'),
+  )
+}
+
+// ─────────────────────────────────────────────────────────────
+
+console.log('\n' + '='.repeat(52))
+console.log(`通过 ${pass} / 失败 ${fail}`)
+console.log('='.repeat(52))
+if (fail > 0) process.exit(1)

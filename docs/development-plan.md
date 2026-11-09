@@ -25,6 +25,8 @@
 | **速度告知** | **区间 + 档位名**，绝不给精确 tok/s | ★ 第十四轮改。我们从未在用户机器上测量过，说「23.7 tok/s」是编造测量结果；区间取自实测外推表极值 |
 | **模型卡** | **下载体积 · 运行内存** 分列 | ★ 第十四轮改。GPT4All 官方表就是两列；实测 4B Q4_K_M 磁盘 2.74GB 常驻 3.5GB，混为一谈会让用户在 8GB 电脑上卡死 |
 | **结果校验** | **七道关口**，不只是「格式对不对」 | ★ 第十八轮改。原四层防线中间有一条缝：「每一项单独看都合法，合起来看是垃圾」（全空 / 占位符 / 重复 / 比例失衡）——**不触发任何现有防线**；小白看不出「内容空洞」，只会觉得软件没用 |
+| **场景执行** | **接线层只接线，不重复实现校验** | ★ 第十九轮改。七道关口此前**全都没有对用户生效**（链路未接通）。最省事的做法是在前端另写一条「简化执行路径」——那会**重犯 R41 的错**且更隐蔽（测试测 A、产品跑 B，CI 全绿无信号）。→ 抽出**宿主能力抽象**（FileIO / ScenarioSource / LLMTransport），同一份 Runner 在 Node 与 Tauri 两种宿主下跑**同一份代码**；契约测试用**静态断言**守住「没有第二条执行路径」 |
+| **模型请求路径** | **必须经 Rust 转发**，不用 WebView 的 fetch | ★ 第十九轮改。WebView 的 `fetch` **遵守系统代理** → 装着简历原文的请求会被**转发给那台代理服务器**。第十四轮只在 Rust 侧堵了 `.no_proxy()`，前端这一路一直敞着 |
 
 **一句话产品定义**：把「你的简历/病历/合同/论文」放在自己电脑上处理，不上传任何数据。
 
@@ -442,6 +444,58 @@ MiniCPM5-2B 宣称中文平均分 53.9 vs Qwen3.5-2B 的 28.0，
 
 ---
 
+### 3.7 ★★★★ 宿主能力抽象：一份编排代码，两种宿主（第十九轮新增）
+
+> ★ 前六轮的「接线契约」都在编排层**内部**。
+> 第十九轮才发现更外面的一层：编排层要跑在**两个完全不同的宿主**里 ——
+> Node（测试、Web 预览）与 Tauri WebView（产品运行时）。
+
+```
+                    orchestrator/            ← 同一份代码，零平台依赖
+                    ├── runner.ts
+                    ├── guard.ts
+                    ├── sanity.ts
+                    ├── preflight.ts
+                    └── host.ts  ← 接口定义在这里
+                          ▲                    ▲
+        ┌─────────────────┘                    └──────────────────┐
+        │                                                          │
+  Node 宿主（测试）                                        Tauri 宿主（产品）
+  createNodeFileIO(fs)                                  createTauriFileIO(invoke)
+  createNodeScenarioSource(fs, ...)                       createTauriScenarioSource(glob)
+  LLMClient 直接 fetch                                     createTauriTransport(invoke)
+```
+
+**三个接口**（`host.ts`）：
+
+| 接口 | 方法 | 语义 |
+|---|---|---|
+| `FileIO` | `read` / `write` / `size` | `size` 不存在或非文件返回 **-1**（区分「空文件」与「不存在」） |
+| `ScenarioSource` | `readText(scenarioId, relPath)` / `listScenarioIds()` | 场景包来源（磁盘 or 构建时 bundle） |
+| `LLMTransport` | `post(body)` / `timeoutMs` | 模型请求通道（直接 fetch or 经 Rust 转发） |
+
+**★ 三条硬约束**：
+
+| # | 约束 | 违反时的后果 |
+|---|---|---|
+| 1 | **`host.ts` 零 `node:` import**（顶层与动态都不行） | `node:fs` 在 WebView 里**不存在** → 打包失败或运行时白屏。**动态 `import('node:fs')` 同样会被 Vite 解析报错** |
+| 2 | **`ScriptToolContext.io` 与 `RunnerOptions.io` 必填** | 做成可选 + 缺省退回 `node:fs` = 留了一条「产品运行时用了 node:fs」的路 → **运行时**炸（白屏 / 步骤失败），不是构建时炸 |
+| 3 | **跨平台路径自实现**（`paths.ts`，不依赖 `node:path`） | `node:path` 在 WebView 里也不存在；且 Windows 与 POSIX 的分隔符 / 盘符语义必须显式处理 |
+
+**★★ 为什么第 2 条不做成可选**：
+「缺省退回 node:fs」看起来更友好，实际是**在类型系统里撒谎**——
+它让调用方以为「不传 io 也能跑」，而真相是「不传 io 的代码**只在 Node 里能跑**」。
+必填 = 编译期强制每个调用方表态，**没有「默认行为」可依赖**。
+
+**★★★ 核心价值**：**测试里验证过的行为，就是产品里会发生的行为。**
+同样的 `Runner`、同样的 `tools.ts`、同样的七道关口 ——
+只是把「文件从哪读」「模型请求从哪发」这两个宿主差异注入进去。
+
+**→ 铁律：宿主差异只能通过接口注入，不能通过 `if (isTauri)` 分支实现。**
+分支判断看起来简单，但每一处分支都是一个「只在某个宿主验证过」的盲区。
+
+---
+
 ## 4. 场景清单（12 个，按隐私价值排序）
 
 | # | 场景 | 口语触发语 | 脚本部分 | 模型部分 | 隐私价值 | 最低内存 |
@@ -811,29 +865,36 @@ agent/
 │   ├── src/                      # 前端 + 编排层 (TS)
 │   │   ├── orchestrator/
 │   │   │   ├── router.ts         # 场景路由
-│   │   │   ├── runner.ts         # 步骤执行器
+│   │   │   ├── runner.ts         # 步骤执行器（七道关口的宿主）
 │   │   │   ├── guard.ts          # 输出守卫(四层防线)
-│   │   │   ├── llm.ts            # llama-server 客户端
-│   │   │   └── types.ts          # 核心接口定义
+│   │   │   ├── sanity.ts         # 合理性校验（第十八轮）
+│   │   │   ├── preflight.ts      # 参数/内容预检 + 一致性审计 + 产出物验收（第十八轮）
+│   │   │   ├── llm.ts            # llama-server 客户端（transport 可注入）
+│   │   │   ├── host.ts           # ★ 宿主能力抽象（第十九轮）：FileIO / ScenarioSource / LLMTransport
+│   │   │   ├── paths.ts          # ★ 跨平台路径（第十九轮）：不依赖 node:path
+│   │   │   ├── scenario-bridge.ts# ★ 前端↔编排层的唯一接缝（第十九轮）：只接线，不实现校验
+│   │   │   ├── types.ts          # 核心接口定义
+│   │   │   └── ...
 │   │   ├── scenarios/            # 场景包加载器
 │   │   ├── ui/                   # React 组件
-│   │   └── main.ts
+│   │   └── main.ts               # ★ 唯一执行入口（第十九轮）：runScenario()，不得 new Runner()
 │   ├── src-tauri/                # Rust 能力层
 │   │   ├── src/
 │   │   │   ├── main.rs           # Tauri 入口
 │   │   │   ├── sidecar.rs        # llama-server 进程管理
 │   │   │   ├── models.rs         # 模型文件管理/下载
-│   │   │   ├── permission.rs     # 目录授权
+│   │   │   ├── permission.rs     # 目录授权（唯一的安全边界）
 │   │   │   ├── sandbox/          # Seatbelt / Job Object
-│   │   │   └── commands.rs       # invoke 接口
+│   │   │   └── commands.rs       # invoke 接口（含 llm_chat / file_size / pick_file）
 │   │   ├── tauri.conf.json
 │   │   └── Cargo.toml
-│   └── scenarios/                # 声明式场景包
+│   ├── scenarios/                # 声明式场景包
 │       ├── resume-rewrite/
 │       │   ├── manifest.yaml
 │       │   ├── steps.yaml
 │       │   ├── prompts/
 │       │   └── schemas/
+│       ├── contract-review/
 │       └── ... (12 个)
 ├── sidecars/                     # 打包进安装包的二进制
 │   ├── darwin-arm64/llama-server
@@ -845,7 +906,17 @@ agent/
 │   ├── benchmarks.md             # 本机实测基准
 │   └── architecture.md
 ├── research/                     # 三份深度调研报告
-└── scripts/                      # 构建/打包脚本
+└── scripts/                      # 构建/打包脚本 + 测试套件
+    ├── test_runner.ts            # 59 项
+    ├── test_orchestrator.ts      # 42 项
+    ├── test_collapse_guard.ts    # 10 项
+    ├── test_model_compat.ts      # 9 项
+    ├── test_verify_flow.ts       # 28 项
+    ├── test_auto_setup.ts        # 83 项
+    ├── test_validation_layers.ts # 114 项
+    ├── test_offline.ts           # 51 项
+    ├── test_wiring.ts            # ★ 60 项（第十九轮）：接线契约
+    └── test_host.ts              # ★ 测试专用 Node 宿主工厂（第十九轮）
 ```
 
 ---
@@ -941,6 +1012,10 @@ agent/
 | R41 | ★★★★ **校验机制「定义了但没接线」= 形同虚设** | `guard.ts` 里的 `readAfterWrite` 定义了却**从未被调用**，而 `tools.ts` 里另写了一份几乎一样的内联版本 → 同一件事两处实现，其中一处是死代码。**测试全绿，但保护从未生效**（第十八轮发现） | 统一到 `readAfterWrite()` 公共函数，消灭分叉；新增机制一律走「默认开启 + 接进真实链路 + 有反向测试」三件套 |
 | R42 | ★★★ **「拦截点放错位置」= 检查了错误的对象** | 输入预检最初在流程开始前检查「输入里的文本」，但真实链路 `input` 里只有**文件路径**，原文是 `read_file` 读出来的 → 检查的是路径字符串，毫无意义；而「文件是空的」**只有在读完文件后才知道**（第十八轮） | 拆成两个时机：**流程开始前查参数**（路径为空/相对路径/穿越）、**读文件后查内容**（空/截断/乱码）；`read_file` 工具内部做内容检查 |
 | R43 | ★★★★ **启发式规则里的「看似通用」的写法会悄悄失准** | ① 占位符词表 `/^xxx+$/i` 匹配任意长度 x 串 → 2000 字正文被判成占位符 → **每一次长度检查都失准**；② 引号配平把 ASCII `"` 同时算作开/闭 → 一个引号计两次 → **永远配平 → 截断检测永远失效**（第十八轮） | 占位符加长度上限（16 字，按定义就是短的）；引号按成对类型分别判断（中文比数量、英文看奇偶）；**每条启发式都要有「构造它该命中的输入」的测试**，只测通过路径等于没测 |
+| R44 | ★★★★★ **场景执行链路未接线 = 七道关口全是空转** | 第十八轮落地了七道校验，但 `runner.ts` / `llm.ts` / `manifest-loader.ts` **未被 `main.ts` 引用** → 用户点「开始使用」只会启动引擎，**永远不会触发任何一步校验**。这是 R41 从模块级上升到链路级（第十九轮） | 接线落地：`main.ts` → `scenario-bridge.ts` → `Runner.run()`；**校验事件必须翻译成人话并显示**（静默重试 = 用户以为软件卡住） |
+| R45 | ★★★★★ **在前端另写一条「简化执行路径」= R41 的升级版** | 最省事的做法是绕开 `runner.ts` 直接调 LLM —— 能跑、测试全绿（测的是 `runner.ts`）、**但产品跑的是没有七道关口的那条路**，CI 全绿无任何信号。这是十八轮「定义了但没接线」的**更隐蔽形态**（第十九轮） | 定规则：**接线层只做接线，不重复实现任何校验逻辑**。用**静态断言**守住：`main.ts` 不得出现 `new Runner(`；桥接层不得出现 `validateSchema` / `guardStructured` / `checkSanity` / `preflightInput`。任何人在前端手写执行捷径，`npm test` 立刻红 |
+| R46 | ★★★★ **WebView 的 `fetch` 遵守系统代理 → 简历原文出网** | Tauri WebView 的 `fetch` 走系统代理设置。在配了 Clash / 公司强制代理的机器上，`http://127.0.0.1:<port>/v1/chat/completions` 会被**转发给那台代理服务器** —— 里面装着用户的**完整简历原文**。第十四轮只堵了 Rust 侧，前端这一路一直敞着（第十九轮） | 模型请求**必须经 Rust 转发**（`llm_chat` 用 `.no_proxy()`），请求永远不进 WebView 的网络栈；`is_loopback_url()` 做纵深防御，反向测试覆盖「域名里含 127.0.0.1」的伪装域名 |
+| R47 | ★★★★ **`node:` 内置模块在 WebView 里不存在** | `tools.ts` 用 `node:fs/promises`、`manifest-loader.ts` 用 `node:fs`、`path` 模块同理 → 打包失败或运行时白屏。而「顶层 import」与「动态 import」**都会被 Vite 解析报错**（第十九轮） | 抽出**宿主能力抽象**（`host.ts`：`FileIO` / `ScenarioSource` / `LLMTransport`），该文件**零 `node:` import**，Node 能力由调用方注入；`ScriptToolContext.io` 与 `RunnerOptions.io` **必填** —— 不给「默认退回 node:fs」留后门（那会在运行时炸而非构建时炸）；跨平台路径自实现于 `paths.ts`，语义与 Rust `permission::normalize()` 一致 |
 
 ---
 
@@ -1052,6 +1127,39 @@ agent/
 > **测试全绿，但保护从未生效**。
 > → 所以每加一道关口，必须同时给出「它该拒绝什么」的测试。
 > 只会放行的自检是假保护。
+
+#### 9.3.4 ★★★★ 接线契约门槛（第十九轮新增）
+
+> ★ 这六条是**静态断言**，不是人工检查项。
+> 每一项都由 `scripts/test_wiring.ts`（60 项）守着。
+>
+> ★★ 为什么必须单独列出门槛：
+> 前七道关口全部住在 `runner.ts` 里。
+> 而第十八轮发现：**`runner.ts` 根本没被 `main.ts` 引用** ——
+> 七道关口对用户**一条都没生效**。
+> 「关口本身正确」和「关口真的会跑」是两个问题，后者更难发现。
+
+| # | 门槛 | 可执行断言 | 为什么 |
+|---|---|---|---|
+| 1 | **前端不得自建执行路径** | `main.ts` 含 `runScenario(` 且**不含** `new Runner(` | 前端手写「简化版执行流程」能跑、测试全绿（测的是 `runner.ts`）、但产品跑的是没有七道关口的那条路，CI 全绿**无任何信号** |
+| 2 | **接线层不得重复实现校验** | `scenario-bridge.ts` 不含 `validateSchema` / `guardStructured` / `checkSanity` / `preflightInput` | 一份校验写两遍 → 改了一处忘了另一处 → 用户看到的是没修好的那条 |
+| 3 | **编排层不得有顶层 `node:` import** | `app/src/orchestrator/**` 顶层与动态 `node:` import 计数 = 0 | `node:fs` 在 WebView 里**不存在** → 打包失败或运行时白屏。**动态 `import('node:fs')` 同样会被 Vite 解析报错** |
+| 4 | **文件 IO 必须由宿主注入** | `ScriptToolContext.io` 与 `RunnerOptions.io` **必填**（编译期） | 做成可选 + 缺省退回 `node:fs` = 留了一条「产品运行时用了 node:fs」的路 → **运行时**炸（白屏 / 步骤失败），不是构建时炸 |
+| 5 | **模型请求不得走 WebView 的 fetch** | 前端不得直接 `fetch` `/v1/chat/completions`；必须经 `llm_chat` | WebView 的 `fetch` **遵守系统代理** → 装着简历原文的请求会被**转发给那台代理服务器** |
+| 6 | **安全边界必须在 Rust 侧** | 授权检查只出现在 `permission.rs`；前端只调 `read_authorized_file` / `write_authorized_file` / `file_size` | 前端直读文件 = 授权门禁形同虚设。`tools.ts` 文件头自己写着「TS 侧实现不能当成安全边界」——但代码没兑现这句话 |
+
+> ★★★ 第 1、2 条是本轮**元规则的可执行形式**：
+> 第十八轮的教训是「定义了但没接线 = 形同虚设」；
+> 第十九轮要防的是它的**更隐蔽形态** ——「接线了，但接的是一条平行的简化路径」。
+>
+> ★★ 只靠人自觉是不够的，必须让 `npm test` 立刻红。
+> 一条**会被 CI 抓住**的规则，胜过十条写在文档里的规则。
+
+> ★★ 第 3 条还有个隐蔽点：**动态 import 也不行**。
+> 初版 `host.ts` 写的是 `await import('node:fs/promises')`，
+> 注释还写着「顶层 import 才会炸」——**错的**。
+> Vite 打包时同样会尝试解析动态 import 的 `node:` 协议。
+> → 唯一解法是**注入式**：`createNodeFileIO(fs, path)`，`fs` 由调用方传入。
 
 ### 9.4 兼容性门槛（Qwen3.5 迁移专项）
 
@@ -1198,6 +1306,71 @@ Rust 单元测试（含真机 + 弱机场景）  125 → 127
 TS 全量                           232 → 282（新增 offline 套件 51 项）
 ```
 
+---
+
+**第十九轮（2026-11-09）：场景执行链路接线到前端 —— 让七道关口真正对用户生效**
+
+> 详细记录见 [`docs/benchmarks.md` §19](./benchmarks.md)。
+> 本轮的起点是第十八轮留下的最关键待办：**场景执行链路尚未接线**。
+
+**本轮做的一件事**：把 `main.ts` → `scenario-bridge.ts` → `Runner.run()` 这条链路真正接通。
+用户现在能跑「简历改写」场景，看得到步骤进度、校验提醒、拦截提示。
+
+| 落地项 | 内容 |
+|---|---|
+| **宿主能力抽象** | 新增 `host.ts`：`FileIO` / `ScenarioSource` / `LLMTransport` 三个接口 + Node 版与 Tauri 版两份实现。**该文件零 `node:` import** |
+| **跨平台路径** | 新增 `paths.ts`：`resolve` / `basename` / `dirname` / `isAbsolute` / `normalize` / `isWithin`，语义与 Rust 侧 `permission::normalize()` 一致 |
+| **接线层** | 新增 `scenario-bridge.ts`：唯一执行入口 `runScenario()`；`translateEvent()` 把 `RunnerEvent` 翻译成人话 |
+| **Rust 三命令** | `llm_chat`（`.no_proxy()` 绕过系统代理）/ `file_size`（区分空文件与不存在）/ `pick_file`（WebView 的 `<input type=file>` 给的是浏览器临时路径，授权会失效） |
+| **场景包打包** | 用 Vite 的 `import.meta.glob` **构建时**把场景包收进 JS bundle —— 打包后资源目录路径在各平台完全不同，运行时猜路径必然「开发机好好的、装的版本白屏」 |
+
+**本轮发现的三块绊脚石**（都是接线时才暴露的）：
+
+| 事实 | 位置 | 后果 |
+|---|---|---|
+| `node:fs/promises` | `tools.ts` | WebView 里**不存在** → 打包失败 |
+| `node:fs` | `manifest-loader.ts` | 同上 |
+| WebView 的 `fetch` | `llm.ts` | **遵守系统代理** → 简历原文可能被转发给代理服务器 |
+| 安全边界在 Rust | `permission.rs` | 前端直读文件 = 授权门禁形同虚设 |
+
+**本轮的核心方法论**：
+
+1. **「在前端另写一条平行执行路径」= R41 的升级版**
+   第十八轮教训是「定义了但没接线 = 形同虚设」（`readAfterWrite` 定义了却从未被调用）；
+   第十九轮要防的是它的**更隐蔽形态** —— 在 `main.ts` 里手写「简化版执行流程」。
+   后果：简化版能跑、测试（测 `runner.ts`）全绿、**但产品跑的是没有七道关口的那条路**、CI 全绿无任何信号。
+   → **规则：接线层只做接线，不重复实现任何校验逻辑**，并用**静态断言**守住这条边界。
+
+2. **「宿主能力抽象：一份代码，两种宿主」**
+   `ScriptToolContext.io` 与 `RunnerOptions.io` **必填** ——
+   不做成可选、缺省退回 `node:fs`，是因为那会留下一条「产品运行时不小心用了 node:fs」的路，
+   而 node:fs 在 WebView 里根本不存在，会**运行时**炸（白屏 / 步骤失败），不是构建时炸。
+   → 必填 = 编译期强制每个调用方表态，没有「默认行为」可依赖。
+   → **测试里验证过的行为，就是产品里会发生的行为。**
+
+3. **「校验必须对用户可见，否则等于没有」**
+   `RunnerEvent` 是给开发者看的（`extract_profile` 重试、`attempts=2`），小白看到只会困惑。
+   「静默重试」是最糟的 UX：用户以为软件卡住了，而实际上 AI 的第一版答案没过关。
+   → `translateEvent()` 把 `step_retry` 译成「**整理你的经历的结果没通过检查，正在重新生成**」，
+   `check_fail` 译成「**结果没通过检查，已拦下（不会给你一份不合格的结果）**」。
+
+**测试与构建增量**：
+
+```text
+TS 全量        396 → 456（新增 wiring 套件 60 项）
+Vite 打包      10 → 101 modules（原先只有外壳，编排层根本没进 bundle）
+index.html     151.56 kB / gzip 51.20 kB
+npm test       退出码 0 ✅
+```
+
+**★ 如实记录的缺口**：
+
+| 项 | 状态 |
+|---|---|
+| **Rust 侧三个新命令未编译验证** | ⚠️ 本机 `rustc` / `cargo` 均 `command not found`，本轮新增的 `llm_chat` / `file_size` / `pick_file` **未经编译**。已人工核对：`reqwest` 的 `json` feature 已启用、`serde_json` 在依赖里、`start_sidecar` 已用同样的 `State<'_, AppState>` async 模式、`llm_chat` 在第一个 `await` 之前已把 `port` / `api_key` 全部取出（避免 `State` 跨 await 的 `Send` 问题）。**但「人工核对」不等于「编译通过」** |
+| 场景包目前只有 `resume-rewrite` | 其余 11 个场景包待实现 |
+| 端到端真机跑通 | 需 Rust 编译通过后打包验证 |
+
 ### 11.2 待做
 
 ```bash
@@ -1206,6 +1379,8 @@ TS 全量                           232 → 282（新增 offline 套件 51 项�
 #   ② ★ Tauri 应用的完整打包（main.rs / tauri.conf.json / commands.rs 尚未写）
 #      → sidecar.rs 只是库模块，还缺 Tauri 入口与 invoke 接口
 #   ③ 实现模型切换的 LRU 编排（多模型常驻，sidecar.rs 已有 --models-memory-margin）
+#   ③.1 ★★ 第十九轮遗留：Rust 工具链可用后，先编译验证三个新命令
+#        （llm_chat / file_size / pick_file）—— 当前**未经编译**，见 §11.1 缺口表
 
 # ★ 场景包扩充
 #   ④ 按 12 个场景清单逐个实现（当前只有 resume-rewrite 一个跑通）

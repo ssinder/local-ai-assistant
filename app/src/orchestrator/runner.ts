@@ -44,6 +44,7 @@ import {
 } from './preflight.ts'
 import { parseLooseJSON, stripCodeFence } from './model-compat.ts'
 import type { LLMClient } from './llm.ts'
+import type { FileIO } from './host.ts'
 import type {
   BranchStep,
   LLMStep,
@@ -76,6 +77,16 @@ export interface ScriptTool {
 export interface ScriptToolContext {
   /** 已授权目录 */
   grantedPaths: string[]
+  /**
+   * ★★★ 文件 IO 宿主（第十九轮新增）—— **必填**
+   *
+   * ★ 为什么必填而不用「缺省退回 node:fs」：
+   *   那会留下一条「产品运行时不小心用了 node:fs」的路径 ——
+   *   而 node:fs 在 Tauri WebView 里**根本不存在**，
+   *   会在**运行时**炸（白屏 / 步骤失败），而不是构建时炸。
+   *   → 必填 = 每个调用方必须显式表态用哪个宿主。
+   */
+  io: FileIO
   /** 需要用户确认 */
   confirm?: (question: string, options: string[]) => Promise<string>
   onProgress?: (msg: string, detail?: string) => void
@@ -88,6 +99,13 @@ export interface RunnerOptions {
   llm: LLMClient
   /** 脚本工具注册表 */
   tools: Record<string, ScriptTool>
+  /**
+   * ★★★ 文件 IO 宿主（第十九轮新增）—— **必填**
+   *
+   * ★ 与 `ScriptToolContext.io` 同一个对象 —— Runner 只是把它透传给工具。
+   *   必填的理由见 ScriptToolContext 的注释。
+   */
+  io: FileIO
   /** 运行时输入（对应 {{input.xxx}}） */
   input?: Record<string, unknown>
   /** 输出参数（对应 {{output.xxx}}） */
@@ -149,11 +167,11 @@ export class Runner {
     confirm?: RunnerOptions['confirm']
     onProgress?: RunnerOptions['onProgress']
   }
-
   constructor(options: RunnerOptions) {
     this.opts = {
       llm: options.llm,
       tools: options.tools ?? {},
+      io: options.io,
       input: options.input ?? {},
       output: options.output ?? {},
       grantedPaths: options.grantedPaths ?? [],
@@ -478,6 +496,8 @@ export class Runner {
 
     return tool(rendered, {
       grantedPaths: this.opts.grantedPaths,
+      // ★★★ 文件 IO 宿主透传（第十九轮）—— 工具代码在两种宿主下完全相同
+      io: this.opts.io,
       confirm: this.opts.confirm,
       onProgress: this.opts.onProgress,
       // ★ 输入预检配置传给工具 —— 读文件类工具据此做内容完整性检查

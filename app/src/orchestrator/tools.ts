@@ -9,25 +9,37 @@
  *
  * 所以架构是：**模型只负责它擅长的那一步，其余全部走脚本**。
  *
- * 【安全边界】
+ * 【安全边界 —— 第十九轮修正】
  *
- * 所有涉及文件系统的工具都必须：
- *   1. 检查路径是否落在 grantedPaths 内（授权目录）
- *   2. 拒绝路径穿越（../）
- *   3. 写操作走 read-after-write 校验
+ * ⚠️ 早期版本的文件头写着：
+ *   「TS 侧这份实现是给测试和 Web 预览用的，不能当成安全边界。」
  *
- * ⚠️ Rust 侧（app/src-tauri/src/commands.rs）必须实现**等价**的检查 ——
- *   TS 侧这份实现是给测试和 Web 预览用的，不能当成安全边界。
+ * ★★★ 这句话在第十九轮**不再成立**了 —— 因为文件 IO 已经被抽到宿主接口
+ *   （`host.ts`），而宿主有两个实现：
  *
- * 【为什么放在 TS 而不是只放 Rust】
+ *   Node 版（测试用）    → 真正读写磁盘
+ *                       → 只用于测试与 Node 脚本，不是安全边界
  *
- * 编排层的测试要能跑在没有 Rust 工具链的环境里。
- * 本机 Rust 工具链未安装，sidecar.rs 至今无法编译验证 ——
- * 把工具契约先用 TS 落地并测透，Rust 侧照着移植即可。
+ *   Tauri 版（产品运行时）→ 走 invoke，**每一次读写都在 Rust 的
+ *                       permission.rs 授权检查之内**
+ *                       → ★ 这才是产品运行时的安全边界
+ *
+ * ★★★ 关键设计：`ScriptToolContext.io` 是**必填**的。
+ *
+ *   为什么不做成可选、缺省退回 node:fs：
+ *     那会留下一条「产品运行时不小心用了 node:fs」的路径 ——
+ *     而 node:fs 在 WebView 里根本不存在，会在**运行时**炸，
+ *     而不是构建时炸。
+ *     → 必填 = 编译期强制每个调用方表态，没有「默认行为」可依赖。
+ *
+ * ★★★ 授权检查分两层，且产品路径一定有 Rust 那层：
+ *
+ *   第 1 层（TS，`assertReadable`）—— 绝对路径 / 路径穿越 / 授权目录。
+ *     它在两个宿主里都跑。Tauri 版里它是**冗余但无害**的第二道闸。
+ *
+ *   第 2 层（Rust，`permission.rs`）—— 产品路径必经。
+ *     Tauri 版的 IO 调用会被 Rust 再检查一次。
  */
-
-import { readFile, writeFile, mkdir, stat } from 'node:fs/promises'
-import { dirname, isAbsolute, resolve, sep } from 'node:path'
 
 import { readAfterWrite } from './guard.ts'
 import {
@@ -36,13 +48,21 @@ import {
   type AcceptanceOptions,
 } from './preflight.ts'
 import type { ScriptTool, ScriptToolContext } from './runner.ts'
+import { isAbsolute, isWithin, resolve } from './paths.ts'
 
 /**
  * 路径是否在授权目录内。
  *
- * ★ 用 resolve + 前缀比较，不用 startsWith 直接比字符串 ——
+ * ★ 用 `isWithin()`（归一化 + 分隔符前缀比较），不用 startsWith 直接比字符串 ——
  *   '/Users/foo/bar2'.startsWith('/Users/foo/bar') 是 true，
  *   但 '/Users/foo/bar2' 并不在 '/Users/foo/bar' 目录内。
+ *
+ * ★★★ 第十九轮：换成 `paths.ts::isWithin` 而不是自己拼前缀 ——
+ *   因为归一化（消解 `.` / `..`）必须在比较**之前**发生，
+ *   否则 `/授权/../授权/子目录` 会被误拒。
+ *
+ *   这是安全边界的一部分，规则必须**保守且一致**：
+ *   与 Rust 侧 `permission.rs` 的 `is_granted` 走同一套语义。
  */
 export function isPathGranted(
   target: string,
@@ -50,12 +70,7 @@ export function isPathGranted(
 ): boolean {
   if (grantedPaths.length === 0) return false
   const abs = resolve(target)
-  for (const g of grantedPaths) {
-    const root = resolve(g)
-    if (abs === root) return true
-    if (abs.startsWith(root.endsWith(sep) ? root : root + sep)) return true
-  }
-  return false
+  return grantedPaths.some((g) => isWithin(abs, resolve(g)))
 }
 
 /** 路径穿越检测 —— 即使 resolve 之后仍在授权目录内，也要挡 ../ 写法 */
@@ -81,7 +96,7 @@ function assertReadable(target: string, ctx: ScriptToolContext): string {
 }
 
 /**
- * 读文件 —— 返回文本内容
+ * ★★ 读文件 —— 返回文本内容
  *
  * ★ 限制最大读取长度：简历/合同这类文档可能很大，
  *   整份塞进 prompt 会挤爆 ctx 且让小模型表现下降。
@@ -102,16 +117,16 @@ export const readFileTool: ScriptTool = async (args, ctx) => {
   const maxChars = Number(args['maxChars'] ?? 20000)
   const abs = assertReadable(path, ctx)
 
-  let st
-  try {
-    st = await stat(abs)
-  } catch {
-    throw new Error(`文件不存在: ${abs}`)
-  }
-  if (!st.isFile()) throw new Error(`不是一个文件: ${abs}`)
+  // ★★ 文件 IO 走宿主接口 —— Node 与 Tauri 两套实现，
+  //   上层逻辑完全一致（第十九轮的核心诉求）。
+  const io = ctx.io
 
   // ★★ 0 字节文件 —— 明确拦下，不让它进流程
-  if (st.size === 0) {
+  //   ★ 先查大小再读：空文件读出来是空串，
+  //   而「空串」与「文件不存在」在下游的表现完全不同，
+  //   必须给出**不同的**错误提示。
+  const bytes = await io.size(abs)
+  if (bytes === 0) {
     throw new Error(
       `文件是空的: ${abs}\n` +
       `  → 空文件会让后面每一步都「合法地」处理空内容，` +
@@ -119,7 +134,7 @@ export const readFileTool: ScriptTool = async (args, ctx) => {
     )
   }
 
-  const raw = await readFile(abs, 'utf8')
+  const raw = await io.read(abs)
 
   // ★ 截断本身是对的（不然撑爆 ctx），但**截断后继续跑**就会让模型
   //   只看到半份简历，然后认真编出后半段 —— 这正是「凭空编造」的成因。
@@ -186,16 +201,22 @@ export const writeFileTool: ScriptTool = async (args, ctx) => {
   const content = String(args['content'] ?? '')
   const abs = assertReadable(path, ctx)
 
-  // 自动建目录 —— 用户选了「保存到 ~/Documents/输出/」时那层目录可能不存在
-  await mkdir(dirname(abs), { recursive: true })
+  const io = ctx.io
 
   // ★ 第 ④ 层：read-after-write（统一走公共函数）
+  // ★ 「自动建父目录」由各宿主的 write 实现负责 ——
+  //   Node 版：mkdir(dirname) 再 writeFile
+  //   Tauri 版：Rust 的 permission::write_file 里已有 create_dir_all
   const raw = await readAfterWrite(
-    () => writeFile(abs, content, 'utf8'),
+    () => io.write(abs, content),
     async () => {
       try {
-        const back = await readFile(abs, 'utf8')
-        return { ok: true, matches: back === content, detail: `期望 ${content.length} 字，实际读回 ${back.length} 字` }
+        const back = await io.read(abs)
+        return {
+          ok: true,
+          matches: back === content,
+          detail: `期望 ${content.length} 字，实际读回 ${back.length} 字`,
+        }
       } catch (e) {
         return { ok: false, matches: false, detail: (e as Error).message }
       }
@@ -224,10 +245,21 @@ export const writeFileTool: ScriptTool = async (args, ctx) => {
     }
   }
 
-  return { path: abs, bytes: Buffer.byteLength(content, 'utf8') }
+  return { path: abs, bytes: content.length }
 }
 
-/** 标准工具注册表 —— manifest 里的 tool 名对应这里的键 */
+/**
+ * ★★★ 标准工具注册表 —— manifest 里的 tool 名对应这里的键
+ *
+ * ★ 第十九轮的关键变化：**工具本身不再绑定任何 IO 实现**。
+ *   IO 由 `ScriptToolContext.io` 提供（必填），
+ *   → 工具代码在 Node 与 Tauri 下**逐行相同**。
+ *
+ *   ★ 为什么这样更好：
+ *     如果工具注册表是「Node 版的」，产品端就得再造一份 Tauri 版 ——
+ *     那就是两条平行执行路径，测试测不到产品那条。
+ *     → 现在只有一份工具代码，两种宿主都跑它。
+ */
 export const BUILTIN_TOOLS: Record<string, ScriptTool> = {
   read_file: readFileTool,
   write_file: writeFileTool,

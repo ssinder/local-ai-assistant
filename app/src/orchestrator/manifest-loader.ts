@@ -34,8 +34,6 @@
  * TS 侧用 camelCase。两者的转换只在这一处发生。
  */
 
-import { readFileSync, readdirSync } from 'node:fs'
-import { isAbsolute, resolve } from 'node:path'
 import { parse as parseYaml } from 'yaml'
 
 import type {
@@ -47,6 +45,8 @@ import type {
 } from './types'
 import type { PreflightOptions } from './preflight.ts'
 import { assertScenarioOffline } from './offline.ts'
+import type { ScenarioSource } from './host.ts'
+import { basename, isAbsolute, resolve } from './paths.ts'
 
 // ─────────────────────────────────────────────────────────────
 // 类型
@@ -219,13 +219,48 @@ function stringify(v: unknown): string {
 // ─────────────────────────────────────────────────────────────
 
 export interface LoadOptions {
-  /** 场景根目录（含各场景子目录） */
-  scenariosRoot: string
+  /**
+   * ★★★ 场景包来源（第十九轮新增）—— **必填**
+   *
+   * ★ Node 宿：读磁盘上的 app/scenarios/<id>/
+   * ★ Tauri 宿主：读构建时打进 bundle 的场景包
+   *
+   * ★★ 为什么必填而不是「缺省读磁盘」：
+   *   缺省读磁盘就意味着 `manifest-loader.ts` 必须 import node:fs，
+   *   而这个模块**会被前端直接 import** ——
+   *   → Vite 打包失败，或者在 WebView 里运行时报错。
+   *
+   *   必填 = 每个调用方必须显式声明场景包从哪来，
+   *   没有「默认行为」可依赖，也就不会有人不小心走了磁盘路径。
+   */
+  source: ScenarioSource
+  /**
+   * 场景根目录（含各场景子目录）
+   *
+   * ★ 仅用于**拼错误提示里的绝对路径**（用户看得懂）。
+   *   真正的读取走 `source`。
+   */
+  scenariosRoot?: string
 }
 
-function readMaybe(file: string): string | null {
+/**
+ * ★★★ 读场景包文件 —— 走宿主源
+ *
+ * ★ 第十九轮：原来这里是 `readFileSync`（顶层 import node:fs），
+ *   这会让整个模块**无法在浏览器里打包** ——
+ *   而产品运行时必须能在浏览器里跑。
+ *
+ * ★ 所以改成走 `ScenarioSource`：
+ *   - Node 宿主 → 读磁盘
+ *   - Tauri 宿主 → 读构建时打进 bundle 的场景包
+ */
+async function readMaybe(
+  source: ScenarioSource,
+  scenarioId: string,
+  relPath: string,
+): Promise<string | null> {
   try {
-    return readFileSync(file, 'utf8')
+    return await source.readText(scenarioId, relPath)
   } catch {
     return null
   }
@@ -234,15 +269,36 @@ function readMaybe(file: string): string | null {
 /**
  * 加载单个场景。
  *
+ * ★★★ 第十九轮：改为 **async**。
+ *
+ * ★ 为什么必须改成 async：
+ *   场景包来源在两个宿主里形态完全不同 ——
+ *     Node 版：读磁盘（同步也能做）
+ *     Tauri 版：读构建时打进 bundle 的模块（**必然异步**）
+ *   如果保留同步 API，Tauri 宿主就做不到 ——
+ *   而这恰恰会逼着人在前端另写一条加载路径，
+ *   那就是 R41「定义了但没接线」的变种：**测试跑的是 A，产品跑的是 B**。
+ *
+ *   ★ 宁可改签名，也不留两条路径。
+ *
  * @param scenarioId 场景目录名，如 'resume-rewrite'
  */
-export function loadScenario(scenarioId: string, opts: LoadOptions): LoadedScenario {
+export async function loadScenario(
+  scenarioId: string,
+  opts: LoadOptions,
+): Promise<LoadedScenario> {
+  const source = opts.source
+  const scenariosRoot = opts.scenariosRoot ?? ''
   const dir = isAbsolute(scenarioId)
     ? scenarioId
-    : resolve(opts.scenariosRoot, scenarioId)
+    : resolve(scenariosRoot, scenarioId)
 
   const manifestPath = resolve(dir, 'manifest.yaml')
-  const raw = readMaybe(manifestPath)
+  // ★ 场景在宿主源里的键 —— 通常就是目录名。
+  //   用 basename 而不是整个绝对路径：宿主源（Tauri 版）按
+  //   `scenarios/<场景id>/<相对路径>` 组织，绝对路径用不上。
+  const scenarioKey = basename(dir)
+  const raw = await readMaybe(source, scenarioKey, 'manifest.yaml')
   if (raw === null) throw new Error(`场景清单不存在: ${manifestPath}`)
 
   const doc = parseYaml(raw) as Record<string, unknown>
@@ -271,7 +327,10 @@ export function loadScenario(scenarioId: string, opts: LoadOptions): LoadedScena
     })),
   })
 
-  const steps = (manifest.steps as Step[]).map((s) => loadStep(s, dir))
+  const steps: LoadedStep[] = []
+  for (const s of manifest.steps as Step[]) {
+    steps.push(await loadStep(s, source, scenarioKey))
+  }
 
   // ★ 输入预检配置（第十八轮新增）
   //
@@ -325,16 +384,13 @@ function parsePreflight(raw: unknown, manifestPath: string): PreflightOptions | 
   return out
 }
 
-/** 列出所有场景 id（目录名） */
-export function listScenarios(opts: LoadOptions): string[] {
-  try {
-    return readdirSync(opts.scenariosRoot, { withFileTypes: true })
-      .filter((d) => d.isDirectory() && !d.name.startsWith('_'))
-      .map((d) => d.name)
-      .sort()
-  } catch {
-    return []
-  }
+/**
+ * 列出所有场景 id
+ *
+ * ★ 第十九轮：改为 async，走宿主源。
+ */
+export async function listScenarios(opts: LoadOptions): Promise<string[]> {
+  return opts.source.listScenarioIds()
 }
 
 function normalizeManifest(doc: Record<string, unknown>, path: string): ScenarioManifest {
@@ -348,7 +404,11 @@ function normalizeManifest(doc: Record<string, unknown>, path: string): Scenario
   return doc as unknown as ScenarioManifest
 }
 
-function loadStep(step: Step, dir: string): LoadedStep {
+async function loadStep(
+  step: Step,
+  source: ScenarioSource,
+  scenarioKey: string,
+): Promise<LoadedStep> {
   if (step.type === 'llm') {
     // ★ manifest 里是 snake_case（面向非程序员的声明式场景），
     //   TS 侧是 camelCase。转换只在这一处发生。
@@ -365,9 +425,8 @@ function loadStep(step: Step, dir: string): LoadedStep {
     // schema
     let schema: JSONSchema
     if (schemaRef) {
-      const p = resolve(dir, schemaRef)
-      const txt = readMaybe(p)
-      if (txt === null) throw new Error(`schema 文件不存在: ${p}`)
+      const txt = await readMaybe(source, scenarioKey, schemaRef)
+      if (txt === null) throw new Error(`schema 文件不存在: ${schemaRef}`)
       schema = JSON.parse(txt) as JSONSchema
     } else if (llm.schema) {
       schema = llm.schema
@@ -378,9 +437,8 @@ function loadStep(step: Step, dir: string): LoadedStep {
     // prompt
     let prompt: string
     if (promptRef) {
-      const p = resolve(dir, promptRef)
-      const txt = readMaybe(p)
-      if (txt === null) throw new Error(`prompt 模板不存在: ${p}`)
+      const txt = await readMaybe(source, scenarioKey, promptRef)
+      if (txt === null) throw new Error(`prompt 模板不存在: ${promptRef}`)
       prompt = txt
     } else {
       prompt = llm.user ?? ''

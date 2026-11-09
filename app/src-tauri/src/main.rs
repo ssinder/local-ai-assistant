@@ -26,12 +26,19 @@ fn main() {
             local_ai_assistant_lib::commands::revoke_directory,
             local_ai_assistant_lib::commands::granted_directories,
             local_ai_assistant_lib::commands::pick_directory,
+            // ★★ 选单个文件（第十九轮新增）—— 场景执行要用
+            local_ai_assistant_lib::commands::pick_file,
             local_ai_assistant_lib::commands::read_authorized_file,
             local_ai_assistant_lib::commands::write_authorized_file,
             local_ai_assistant_lib::commands::start_sidecar,
             local_ai_assistant_lib::commands::stop_sidecar,
             local_ai_assistant_lib::commands::sidecar_status,
             local_ai_assistant_lib::commands::sidecar_endpoint,
+            // ★★ 场景执行（第十九轮新增）
+            //   llm_chat：把模型请求转发给 Rust 发（.no_proxy()，绕过系统代理）
+            //   file_size：区分「文件是空的」与「文件不存在」
+            local_ai_assistant_lib::commands::llm_chat,
+            local_ai_assistant_lib::commands::file_size,
         ])
         .run(tauri::generate_context!())
         .expect("启动 Tauri 应用失败");

@@ -654,6 +654,204 @@ pub struct SidecarEndpoint {
 }
 
 // ─────────────────────────────────────────────────────────────
+// 场景执行（第十九轮新增）
+// ─────────────────────────────────────────────────────────────
+//
+// ★★★★ 这两个命令是「场景执行链路接线到前端」的最后一块拼图。
+//
+// ★★★ 为什么模型请求要**转发**而不是让前端直接连：
+//
+//   Tauri WebView 的 `fetch` **遵守系统代理设置**。
+//   在配了 Clash / Surge / 公司强制代理的机器上，
+//   一条发往 `http://127.0.0.1:<port>/v1/chat/completions` 的请求
+//   —— 里面装着用户的**完整简历原文** ——
+//   会被**转发给那台代理服务器**。
+//
+//   ★ 本项目面向的是**电脑小白**：
+//     - 公司发的办公机几乎都强制代理
+//     - 开发者/学生机器上 Clash 极其普遍
+//
+//   → 前端把请求交给 Rust，Rust 用 `.no_proxy()` 发出去，
+//     请求**永远不进 WebView 的网络栈**，代理也就无从插手。
+//   （这是第十四轮 PROXY_LEAK 的完整收口 —— 当时只堵了 Rust 侧那一路。）
+
+/// ★★ 转发一次模型请求到本机 sidecar
+///
+/// ★ 三道检查，缺一不可：
+///   ① 引擎必须已启动（否则给出可操作提示，而不是「网络错误」）
+///   ② 目标地址必须是回环（虽然我们构造的 URL 天然是回环，
+///      但这个不变量让「将来有人改成可配置地址」也不会破防）
+///   ③ 客户端必须 `.no_proxy()`
+#[tauri::command]
+pub async fn llm_chat(
+    state: State<'_, AppState>,
+    body: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    // ★★★ 在第一个 await 之前把需要的数据全部取出来 ——
+    //   `State<'_, AppState>` 持有的是生命周期借用，
+    //   跨 await 持有它要求 Future 是 Send 的，
+    //   而 State 内部的可变引用未必满足。
+    //   → 提前取出值，await 之后只碰普通数据。
+    let (port, api_key) = {
+        let st = state.sidecar.status();
+        if !st.running {
+            return Err("推理引擎未运行，请先点「开始使用」启动引擎。".to_string());
+        }
+        (st.port, state.sidecar.api_key())
+    };
+
+    // ★ 端点不变量：只允许回环地址
+    let base_url = format!("http://127.0.0.1:{port}");
+    if !is_loopback_url(&base_url) {
+        return Err(format!(
+            "推理引擎地址不是本机地址，已拒绝: {}\n  → 离线模式只允许连本机的推理引擎。",
+            base_url
+        ));
+    }
+
+    let url = format!("{}/v1/chat/completions", base_url);
+
+    // ★★★ 必须 `.no_proxy()` —— 见本节开头的说明
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(180))
+        .no_proxy()
+        .build()
+        .map_err(|e| format!("创建 HTTP 客户端失败: {e}"))?;
+
+    let resp = client
+        .post(&url)
+        .header("Content-Type", "application/json")
+        .header("Authorization", format!("Bearer {api_key}"))
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| {
+            format!(
+                "调用本机推理引擎失败: {e}\n  → 引擎可能已崩溃，请点「开始使用」重新启动。"
+            )
+        })?;
+
+    let status = resp.status();
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| format!("读取引擎响应失败: {e}"))?;
+
+    if !status.is_success() {
+        return Err(format!(
+            "推理引擎返回错误 HTTP {}: {}",
+            status.as_u16(),
+            &text.chars().take(300).collect::<String>()
+        ));
+    }
+
+    // ★ 解析成 JSON 再返回 —— 前端要读 choices[0].message.content
+    serde_json::from_str::<serde_json::Value>(&text).map_err(|e| {
+        format!(
+            "引擎响应不是合法 JSON: {e}\n  原始内容: {}",
+            &text.chars().take(200).collect::<String>()
+        )
+    })
+}
+
+/// ★★ 判断 URL 是否指向本机回环地址
+///
+/// ★ 与 TS 侧 `offline.ts::assertLoopbackEndpoint` 语义一致 ——
+///   两处必须同步改，否则会出现「前端放行、Rust 拒绝」或反之的割裂。
+fn is_loopback_url(url: &str) -> bool {
+    let rest = match url.split_once("://") {
+        Some((_, r)) => r,
+        None => return false,
+    };
+    let host = rest.split('/').next().unwrap_or("");
+    let host = host.split(':').next().unwrap_or("");
+    matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]")
+}
+
+/// ★★ 打开系统文件选择器 —— 返回用户选中的文件
+///
+/// ★ 与 `pick_directory` 的区别：这里选的是**单个文件**（比如简历）。
+///
+/// ★★★ 为什么必须由原生对话框来选：
+///   WebView 的 `<input type="file">` 在 Tauri 里拿到的路径
+///   是浏览器风格的临时路径，**不是真实文件系统路径** ——
+///   而我们的授权检查与读取都要用真实路径。
+///   → 所以必须走系统原生对话框。
+///
+/// ★ 返回 None 表示用户取消了。
+#[tauri::command]
+pub fn pick_file() -> Result<Option<String>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let script = r#"POSIX path of (choose file with prompt "选择要处理的文件")"#;
+        let out = std::process::Command::new("osascript")
+            .args(["-e", script])
+            .output()
+            .map_err(|e| format!("调用系统对话框失败: {e}"))?;
+        if !out.status.success() {
+            return Ok(None);
+        }
+        let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if text.is_empty() {
+            return Ok(None);
+        }
+        return Ok(Some(text));
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let script = r#"
+Add-Type -AssemblyName System.Windows.Forms;
+$d = New-Object System.Windows.Forms.OpenFileDialog;
+$d.Filter = "文本文件 (*.txt;*.md;*.text)|*.txt|*.md|*.text|所有文件 (*.*)|*.*";
+if ($d.ShowDialog() -eq 'OK') { $d.FileName }
+"#;
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .output()
+            .map_err(|e| format!("调用系统对话框失败: {e}"))?;
+        if !out.status.success() {
+            return Ok(None);
+        }
+        let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if text.is_empty() {
+            return Ok(None);
+        }
+        return Ok(Some(text));
+    }
+
+    #[allow(unreachable_code)]
+    Ok(None)
+}
+
+/// ★★ 取文件字节数（授权检查）
+///
+/// ★ 为什么需要这个命令：
+///   前端要区分「文件是空的」与「文件不存在」——
+///   这两种情况读出来的内容都是空串，
+///   但给用户的提示必须完全不同：
+///     空文件 → 「换一个非空文件」
+///     不存在 → 「文件路径不对，检查一下」
+///
+///   ★ 而 `read_authorized_file` 只返回内容，返回不了「0 字节」这个事实。
+///
+/// ★ 返回 -1 表示「不存在 / 不是文件 / 无权限」——
+///   不把错误透出去，是因为调用方只需要知道「拿不到内容」。
+#[tauri::command]
+pub fn file_size(state: State<'_, AppState>, path: String) -> i64 {
+    let perms = state.permissions.lock().unwrap();
+    // ★ 复用 permission::check —— 无权限时返回 Err，这里转成 -1
+    let canon = match perms.check(Path::new(&path)) {
+        Ok(p) => p,
+        Err(_) => return -1,
+    };
+    match std::fs::metadata(&canon) {
+        Ok(m) if m.is_file() => m.len() as i64,
+        _ => -1,
+    }
+}
+
+// ─────────────────────────────────────────────────────────────
 // 测试（第十一轮新增：档位口径一致性）
 // ─────────────────────────────────────────────────────────────
 
@@ -662,7 +860,45 @@ mod tests {
     use super::*;
     use crate::autopilot::DeviceProfile;
 
-    /// ★★ 构造一个「内存紧张」的设备画像
+    /// ★★★★ 回环判定必须**严** —— 这是「请求不出网」的最后一层闸门
+    ///
+    /// ★ 攻击面设想：如果这个判定被放宽（比如有人想支持「远程 GPU」），
+    ///   那么装着用户简历原文的请求就可能被发到任意地址。
+    ///   → 这条断言守护的就是「离线模式绝不外传」。
+    ///
+    /// ★ 注意 `evil.com` 与 `127.0.0.1.evil.com` 这两个 ——
+    ///   前者是「包含 127.0.0.1 的域名」，后者是「以 127.0.0.1 开头的域名」。
+    ///   朴素的 `contains("127.0.0.1")` 判定会**两个都放行**。
+    #[test]
+    fn loopback_check_rejects_non_local_hosts() {
+        // 放行
+        assert!(is_loopback_url("http://127.0.0.1:8080"));
+        assert!(is_loopback_url("http://localhost:8080/v1"));
+        assert!(is_loopback_url("http://[::1]:8080"));
+        // 拒绝
+        assert!(!is_loopback_url("http://192.168.1.10:8080"));
+        assert!(!is_loopback_url("http://10.0.0.5:8080"));
+        // ★ 域名里含 127.0.0.1 但主机不是它 —— 必须拒绝
+        assert!(!is_loopback_url("http://127.0.0.1.evil.com:8080"));
+        assert!(!is_loopback_url("http://evil.com/?x=127.0.0.1"));
+        // ★ 没有协议头 —— 不认
+        assert!(!is_loopback_url("127.0.0.1:8080"));
+        assert!(!is_loopback_url(""));
+    }
+
+    /// ★★★ 「相似主机名」不得被当成回环
+    ///
+    ///   这是 `evil.com` 类攻击的最小复现：
+    ///   如果判定用的是 `contains`，那么
+    ///   `http://notlocalhost.evil.com` 会被判成「本机」。
+    #[test]
+    fn loopback_check_rejects_lookalike_hostnames() {
+        assert!(!is_loopback_url("http://notlocalhost.evil.com"));
+        assert!(!is_loopback_url("http://localhost.evil.com:8080"));
+        assert!(!is_loopback_url("http://my-localhost:8080"));
+    }
+
+    /// ★★★ 构造一个「内存紧张」的设备画像
     fn pressured_device(total_gb: u32, avail_gb: u32) -> DeviceProfile {
         DeviceProfile {
             total_memory_gb: total_gb,

@@ -31,6 +31,7 @@ import type { JSONSchema } from './types'
 import { appendFieldNotes, hasSemanticNotes } from './schema-prompt.ts'
 import { parseLooseJSON } from './model-compat.ts'
 import { assertLoopbackEndpoint } from './offline.ts'
+import type { LLMTransport } from './host.ts'
 
 /**
  * 模型档位 —— 决定默认温度与默认 token 预算
@@ -67,6 +68,24 @@ export interface LLMClientOptions {
    * 置 true 时若 reasoningLength > 0 会判失败而非静默使用空 content。
    */
   allowReasoning?: boolean
+  /**
+   * ★★★ 模型请求传输层（第十九轮新增）
+   *
+   * ★ 为什么需要它 —— 这是一个**真实的隐私泄漏路径**：
+   *   Tauri WebView 的 `fetch` **遵守系统代理设置**。
+   *   在配了 Clash / Surge / 公司强制代理的机器上，
+   *   一条发往 `http://127.0.0.1:8080/v1/chat/completions` 的请求
+   *   —— 里面装着用户的**完整简历原文** ——
+   *   会被**转发给那台代理服务器**。
+   *
+   *   ★ 本项目面向的是**电脑小白**：
+   *     - 公司发的办公机几乎都强制代理
+   *     - 开发者/学生机器上 Clash 极其普遍
+   *
+   * ★ 传了 transport 就用它发请求（走 Tauri IPC → Rust → `.no_proxy()`）；
+   *   不传才退回 WebView 的 fetch（仅供 Node 测试与 Web 预览）。
+   */
+  transport?: LLMTransport
 }
 
 export interface ChatOptions {
@@ -137,10 +156,11 @@ function makeOpener(): typeof fetch {
 }
 
 export class LLMClient {
-  private opts: Required<Omit<LLMClientOptions, 'maxRetries' | 'modelTier' | 'allowReasoning'>> & {
+  private opts: Required<Omit<LLMClientOptions, 'maxRetries' | 'modelTier' | 'allowReasoning' | 'transport'>> & {
     maxRetries: number
     modelTier: ModelTier
     allowReasoning: boolean
+    transport?: LLMTransport
   }
 
   constructor(options: LLMClientOptions) {
@@ -163,6 +183,7 @@ export class LLMClient {
       maxRetries: options.maxRetries ?? 2,
       modelTier: options.modelTier ?? 'medium',
       allowReasoning: options.allowReasoning ?? false,
+      transport: options.transport,
     }
   }
 
@@ -209,13 +230,18 @@ export class LLMClient {
     return body
   }
 
-  async chat(opts: ChatOptions): Promise<ChatResult> {
-    const t0 = Date.now()
-    const body = this.buildBody(opts)
-
+  /**
+   * ★ 直接用 fetch 发请求 —— 仅在没有 transport 时使用
+   *
+   * ⚠️ 第十九轮明确记录这条路径的**风险**：
+   *   WebView 的 fetch 遵守系统代理 → 简历原文可能被转发给代理服务器。
+   *   → 产品运行时**必须**传 transport（走 Rust 的 `.no_proxy()`）。
+   *   → 这条路径只保留给 Node 测试与 Web 预览。
+   */
+  private async fetchDirect(body: Record<string, unknown>): Promise<unknown> {
+    const ctrl = new AbortController()
+    const timer = setTimeout(() => ctrl.abort(), this.opts.timeoutMs)
     try {
-      const ctrl = new AbortController()
-      const timer = setTimeout(() => ctrl.abort(), this.opts.timeoutMs)
       const res = await makeOpener()(`${this.opts.baseUrl}/v1/chat/completions`, {
         method: 'POST',
         headers: {
@@ -225,24 +251,39 @@ export class LLMClient {
         body: JSON.stringify(body),
         signal: ctrl.signal,
       })
-      clearTimeout(timer)
-
       if (!res.ok) {
         const text = await res.text().catch(() => '')
-        return {
-          ok: false,
-          content: '',
-          error: `HTTP ${res.status}: ${text.slice(0, 300)}`,
-          reasoningLength: 0,
-          latencyMs: Date.now() - t0,
-        }
+        throw new Error(`HTTP ${res.status}: ${text.slice(0, 300)}`)
       }
+      return await res.json()
+    } finally {
+      clearTimeout(timer)
+    }
+  }
 
-      const data = await res.json()
-      const choice = data.choices?.[0]
+  async chat(opts: ChatOptions): Promise<ChatResult> {
+    const t0 = Date.now()
+    const body = this.buildBody(opts)
+
+    try {
+      // ★★★ 第十九轮：优先走 transport（产品运行时）
+      //
+      //   transport 存在 → 请求交给 Rust 发（`.no_proxy()`，绕过系统代理）
+      //   transport 不在 → 用 WebView 的 fetch（仅 Node 测试 / Web 预览）
+      //
+      // ★ 端点不变量已经保证 baseUrl 是回环地址 —— 这里再查一次，
+      //   因为 transport 那条路虽然由 Rust 兜底，但前端也该守住。
+      const data = this.opts.transport
+        ? await this.opts.transport.post(body)
+        : await this.fetchDirect(body)
+
+      const choice = (data as Record<string, any>).choices?.[0]
       const message = choice?.message ?? {}
       const content: string = message.content ?? ''
       const reasoningLength = (message.reasoning_content ?? '').length
+
+      const usage = (data as Record<string, any>).usage
+      const timings = (data as Record<string, any>).timings
 
       const result: ChatResult = {
         ok: true,
@@ -250,10 +291,10 @@ export class LLMClient {
         reasoningLength,
         finishReason: choice?.finish_reason,
         latencyMs: Date.now() - t0,
-        usage: data.usage
-          ? { prompt: data.usage.prompt_tokens, completion: data.usage.completion_tokens }
+        usage: usage
+          ? { prompt: usage.prompt_tokens, completion: usage.completion_tokens }
           : undefined,
-        tokensPerSecond: data.timings?.predicted_per_second,
+        tokensPerSecond: timings?.predicted_per_second,
       }
 
       // ★ 思考硬断言（O3）

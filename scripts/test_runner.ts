@@ -28,6 +28,7 @@ import {
 } from '../app/src/orchestrator/manifest-loader.ts'
 import { Runner, type ScriptTool } from '../app/src/orchestrator/runner.ts'
 import { BUILTIN_TOOLS, isPathGranted } from '../app/src/orchestrator/tools.ts'
+import { nodeFileIO, nodeScenarioSource } from './test_host.ts'
 import type { ChatOptions, ChatResult } from '../app/src/orchestrator/llm.ts'
 import type { LoadedScenario } from '../app/src/orchestrator/manifest-loader.ts'
 
@@ -147,10 +148,16 @@ section('场景 3：加载真实场景包 resume-rewrite')
 
 let realScenario: LoadedScenario | null = null
 {
-  const ids = listScenarios({ scenariosRoot: SCENARIOS_ROOT })
+  const ids = await listScenarios({
+    scenariosRoot: SCENARIOS_ROOT,
+    source: nodeScenarioSource(SCENARIOS_ROOT),
+  })
   check('能列出场景', ids.includes('resume-rewrite'), ids.join(','))
 
-  realScenario = loadScenario('resume-rewrite', { scenariosRoot: SCENARIOS_ROOT })
+  realScenario = await loadScenario('resume-rewrite', {
+    scenariosRoot: SCENARIOS_ROOT,
+    source: nodeScenarioSource(SCENARIOS_ROOT),
+  })
   const s = realScenario
   check('manifest id 正确', s.manifest.id === 'resume-rewrite', s.manifest.id)
   check('步骤数 = 4', s.steps.length === 4, String(s.steps.length))
@@ -262,6 +269,7 @@ section('场景 4：端到端执行（upstream 上下文 + 规则触发重试）
   const runner = new Runner({
     llm: llm as never,
     tools: { read_file: readTool },
+    io: nodeFileIO(),
     input: { file: '/tmp/x.txt' },
   })
 
@@ -314,7 +322,7 @@ section('场景 5：Markdown 代码块包裹被剥离')
   }
 
   const llm = new FakeLLM(['```json\n{"姓名":"张三"}\n```'])
-  const runner = new Runner({ llm: llm as never, tools: {} })
+  const runner = new Runner({ llm: llm as never, tools: {}, io: nodeFileIO() })
   const res = await runner.run(scenario)
   check('代码块包裹不会导致失败', res.ok, res.error?.message ?? '')
   check('解析出了值',
@@ -365,7 +373,7 @@ section('场景 6：重试耗尽 → 明确失败')
   }
 
   const llm = new FakeLLM([JSON.stringify({ 姓名: '张三' })])
-  const runner = new Runner({ llm: llm as never, tools: {}, maxRetries: 2 })
+  const runner = new Runner({ llm: llm as never, tools: {}, io: nodeFileIO(), maxRetries: 2 })
   const res = await runner.run(scenario)
   check('整体失败', !res.ok)
   check('错误码是 VALIDATION_FAILED', res.error?.code === 'VALIDATION_FAILED', res.error?.code ?? '')
@@ -447,7 +455,7 @@ section('场景 7：branch 跳转')
   }
 
   const llm = new FakeLLM([JSON.stringify({ 匹配: '是' })])
-  const runner = new Runner({ llm: llm as never, tools: { mark } })
+  const runner = new Runner({ llm: llm as never, tools: { mark }, io: nodeFileIO() })
   const res = await runner.run(withBranch as never)
   check('分支走向 yes_path', seen.length === 1 && seen[0] === 'yes', seen.join(','))
   check('被跳过的步骤不执行', !seen.includes('no'))
@@ -479,7 +487,7 @@ section('场景 8：模板变量缺失 → 执行前报错')
     ],
   }
   const llm = new FakeLLM(['{}'])
-  const runner = new Runner({ llm: llm as never, tools: {} })
+  const runner = new Runner({ llm: llm as never, tools: {}, io: nodeFileIO() })
   const res = await runner.run(scenario)
   check('执行失败', !res.ok)
   check('错误信息点名缺失变量', (res.error?.message ?? '').includes('raw_text'), res.error?.message ?? '')
@@ -543,6 +551,7 @@ section('场景 9：真实 manifest 规则拦下真实塌陷输出')
   const runner = new Runner({
     llm: llm as never,
     tools: { read_file: readTool },
+    io: nodeFileIO(),
     input: { file: '/tmp/b.txt' },
     maxRetries: 0,
   })
@@ -627,6 +636,7 @@ section('场景 10：真实 resume-rewrite 场景包 + 真实文件工具端到�
   const runner = new Runner({
     llm: llm as never,
     tools: BUILTIN_TOOLS,
+    io: nodeFileIO(),
     input: { file: resumePath, target_role: '会计' },
     output: { path: outPath },
     grantedPaths: [tmpDir],

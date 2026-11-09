@@ -1,0 +1,49 @@
+/**
+ * 测试宿主工厂 —— 给 Node 测试提供「文件系统」能力
+ *
+ * ═══════════════════════════════════════════════════════════════════
+ * 【第十九轮新增】
+ * ═══════════════════════════════════════════════════════════════════
+ *
+ * ★★ 为什么需要这个文件：
+ *
+ *   第十九轮把编排层的文件 IO 抽成了宿主接口（`host.ts`），
+ *   而 `host.ts` **刻意不含任何 `node:` import** ——
+ *   因为它会被前端直接 import，顶层 node import 会让 Vite 打包失败。
+ *
+ *   → Node 侧的 fs 能力必须由调用方注入。
+ *   → 注入代码放在这里，**所有测试共用一份**。
+ *
+ * ★★★ 为什么要共用而不是每个测试文件各写一份：
+ *   如果每个测试文件自己 `await import('node:fs/promises')` 再包一层，
+ *   就会出现「A 文件的 Node 宿主和 B 文件的不一样」——
+ *   而宿主差异会直接改变行为（比如建目录、归一化）。
+ *   → **同一份注入实现**，保证测试环境与产品行为一致。
+ */
+import { mkdir, readFile, readdir, stat, writeFile } from 'node:fs/promises'
+import { dirname, resolve } from 'node:path'
+
+import {
+  createNodeFileIO,
+  createNodeScenarioSource,
+  type NodeFsLike,
+} from '../app/src/orchestrator/host.ts'
+
+/** Node fs 的适配 —— 把 fs/promises 的签名对齐到 NodeFsLike */
+export const nodeFs: NodeFsLike = {
+  readFile: (p, enc) => readFile(p, enc) as Promise<string>,
+  writeFile: (p, data, enc) => writeFile(p, data, enc),
+  mkdir: (p, opts) => mkdir(p, opts),
+  stat: (p) => stat(p),
+  readdir: (p, opts) => readdir(p, opts) as never,
+}
+
+/** ★ Node 版文件 IO（测试用） */
+export function nodeFileIO() {
+  return createNodeFileIO(nodeFs, { dirname })
+}
+
+/** ★ Node 版场景包来源（测试用） */
+export function nodeScenarioSource(scenariosRoot: string) {
+  return createNodeScenarioSource(nodeFs, { resolve }, scenariosRoot)
+}
