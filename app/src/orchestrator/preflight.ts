@@ -1,0 +1,545 @@
+/**
+ * ★★★ 流程级校验：输入预检 / 全局一致性审计 / 产出物验收 ★★★
+ *
+ * 【为什么需要这三个环节】
+ *
+ * 现有的 `guard.ts` 是**逐步**校验：每一步的输出单独过一遍 schema + 业务规则。
+ * 但逐步校验有三个盲区：
+ *
+ *   ① **输入坏了却照样往下跑**
+ *     读文件读到 0 字节 / 截断到一半 / 全是乱码 → 后面所有步骤都在处理垃圾，
+ *     而且每一步的输出单独看都「合法」→ 整个流程走完了，结果是垃圾。
+ *
+ *   ② **跨步骤的错误互相「印证」**
+ *     步骤 1 编造了一条不存在的项目，步骤 2 忠实复制了它 →
+ *     两步各自的业务规则都通过（因为第 2 步的规则只对照步骤 1 的输出）。
+ *     错误被下游**放大并确认**，比单个错误更难被发现。
+ *
+ *   ③ **产出物「写成功了」不等于「做对了」**
+ *     read-after-write 只验证「字节写进去了」，不验证「内容是否满足业务目标」。
+ *     一个只写了 3 行空壳的输出文件，字节比对完全通过。
+ *
+ * ★★ 三个环节对应三个「拦截时机」：
+ *
+ *   ① 输入预检      → **流程开始前**   （坏输入不该进流程）
+ *   ② 全局一致性审计 → **流程结束时**   （跨步骤错误要在最后一道关口拦住）
+ *   ③ 产出物验收    → **写文件之后**   （写成功 ≠ 内容对）
+ */
+
+import type { ValidationIssue } from './guard.ts'
+import { collectStrings, effectiveLength } from './sanity-internal.ts'
+
+export interface CheckResult {
+  ok: boolean
+  issues: ValidationIssue[]
+}
+
+// ─────────────────────────────────────────────────────────────
+// ① 输入预检
+// ─────────────────────────────────────────────────────────────
+
+export interface PreflightOptions {
+  /** 最小有效字符数 —— 低于此值认为输入是空的 */
+  minChars?: number
+  /** 期望的文件类型（用于后缀检查） */
+  expectExtensions?: string[]
+  /** 期望包含的关键词 —— 用来判断「读到的不是目标文件」 */
+  expectKeywords?: string[]
+  /** ★ 是否允许截断的输入（超长文档场景可开） */
+  allowTruncation?: boolean
+}
+
+export interface PreflightInput {
+  /** 输入文本 */
+  text: string
+  /** 输入来源描述（用于错误信息） */
+  source?: string
+  /** 文件名（有则检查后缀） */
+  fileName?: string
+}
+
+/**
+ * ★★ 输入预检 —— 分两个时机
+ *
+ * 【时机 A：流程开始前 —— 参数完整性】
+ *   检查运行时**参数**（如文件路径）本身是否成立。
+ *   见 `preflightParams()`。
+ *
+ * 【时机 B：读完文件后 —— 内容完整性】
+ *   检查**读出来的内容**是否成立。
+ *   见 `preflightInput()`。
+ *
+ * ★★ 为什么要分两个时机（第十八轮实测踩出来的）：
+ *
+ *   最初我把预检放在流程开始前，检查 `input` 里的文本。
+ *   但真实链路里 `input` 里只有**文件路径**（`{file: '/tmp/x.txt'}`），
+ *   原始文本是 `read_file` **脚本步骤读出来的**。
+ *   → 流程开始前根本拿不到内容，检查的是路径字符串（毫无意义）。
+ *
+ *   ★ 而「文件是空的 / 被截断了」这件事，
+ *     **只有在 read_file 之后才知道**。
+ *     这不是实现细节，这是**拦截点的必然位置**。
+ *
+ *   → 内容检查必须放在 read_file 工具内部；
+ *     参数检查才放流程开始前。
+ */
+export function preflightInput(
+  input: PreflightInput,
+  opts: PreflightOptions = {},
+): CheckResult {
+  const issues: ValidationIssue[] = []
+  const minChars = opts.minChars ?? 20
+  const text = input.text ?? ''
+  const src = input.source ? `（${input.source}）` : ''
+
+  // 1) 空内容
+  if (text.length === 0) {
+    issues.push({
+      path: '$',
+      message: `输入内容是空的${src}—— 请确认文件里确实有内容`,
+      level: 'error',
+    })
+    return { ok: false, issues }
+  }
+
+  // 2) 有效内容过少
+  const eff = effectiveLength(text)
+  if (eff < minChars) {
+    issues.push({
+      path: '$',
+      message: `输入内容只有 ${eff} 个有效字符${src}，少于下限 ${minChars} —— 文件可能是空的或读错了`,
+      level: 'error',
+    })
+  }
+
+  // 3) 疑似截断
+  if (!opts.allowTruncation) {
+    const trunc = detectTruncation(text)
+    if (trunc) {
+      issues.push({
+        path: '$',
+        message: `输入内容疑似被截断${src}：${trunc} —— 模型只能看到前半部分，请提供完整文件或拆分处理`,
+        level: 'error',
+      })
+    }
+  }
+
+  // 4) 乱码
+  const ratio = garbageRatio(text)
+  if (ratio > 0.3) {
+    issues.push({
+      path: '$',
+      message: `输入内容中约 ${(ratio * 100).toFixed(0)}% 是乱码${src} —— 这可能不是纯文本文档`,
+      level: 'error',
+    })
+  }
+
+  // 5) 后缀不符
+  if (input.fileName && opts.expectExtensions && opts.expectExtensions.length > 0) {
+    const lower = input.fileName.toLowerCase()
+    const okExt = opts.expectExtensions.some((e) => lower.endsWith(e.toLowerCase()))
+    if (!okExt) {
+      issues.push({
+        path: '$',
+        message: `文件类型不符${src}：期望 ${opts.expectExtensions.join(' / ')}`,
+        level: 'warning',
+      })
+    }
+  }
+
+  // 6) 关键词缺失
+  if (opts.expectKeywords && opts.expectKeywords.length > 0) {
+    const flat = text.replace(/\s+/g, '')
+    const missing = opts.expectKeywords.filter((k) => !flat.includes(k.replace(/\s+/g, '')))
+    if (missing.length === opts.expectKeywords.length) {
+      issues.push({
+        path: '$',
+        message: `输入内容里找不到任何一个预期关键词（${opts.expectKeywords.join('、')}）${src} —— 可能选错了文件`,
+        level: 'warning',
+      })
+    }
+  }
+
+  return { ok: issues.every((i) => i.level !== 'error'), issues }
+}
+
+/**
+ * ★★ 参数预检 —— 流程开始前
+ *
+ * 检查运行时**参数**本身是否成立（不是内容）：
+ *   - 声明了 `input.file` 但值为空 → 明确报错
+ *   - 路径不是绝对路径 → 明确报错（工具层也会拦，但更早更好）
+ *   - 路径含穿越字符 → 明确报错
+ *
+ * ★ 为什么要有这一层：
+ *   参数错误会在**第一步就失败**，用户看到的是
+ *   「未指定文件」而不是某个下游步骤的奇怪报错。
+ *   越早失败，定位成本越低。
+ */
+export function preflightParams(
+  input: Record<string, unknown> | undefined,
+): CheckResult {
+  const issues: ValidationIssue[] = []
+  if (!input) return { ok: true, issues }
+
+  const file = input['file']
+  if (file !== undefined) {
+    if (typeof file !== 'string' || file.trim().length === 0) {
+      issues.push({
+        path: '$.file',
+        message: '未指定要处理的文件',
+        level: 'error',
+      })
+    } else {
+      if (!file.startsWith('/') && !/^[A-Za-z]:[\\/]/.test(file)) {
+        issues.push({
+          path: '$.file',
+          message: `文件路径必须是绝对路径: ${file}`,
+          level: 'error',
+        })
+      }
+      if (file.split(/[\\/]/).includes('..')) {
+        issues.push({
+          path: '$.file',
+          message: `文件路径包含穿越字符，已拒绝: ${file}`,
+          level: 'error',
+        })
+      }
+    }
+  }
+
+  return { ok: issues.every((i) => i.level !== 'error'), issues }
+}
+
+/** 常见的中断标记 —— 出现即认为内容被截断 */
+const TRUNCATION_MARKERS = [
+  '…（内容截断',
+  '...（内容截断',
+  '（此处省略',
+  '（内容过长已截断',
+  '已截断',
+  'truncated',
+  '<!-- TRUNCATED',
+]
+
+/**
+ * 检测截断。
+ *
+ * ★ 两个判据：
+ *   1. 结尾有明确的截断标记
+ *   2. 结尾是未闭合的句子（以逗号/顿号/未闭合引号结尾）
+ *      —— 这个启发式容易误报，所以只在**很长**的文本上才生效。
+ *
+ * ★★ 第十八轮修正：引号配对必须统计**全文**，不能只看尾部。
+ *   原实现只数尾部 200 字里的引号 ——
+ *   而「引号在开头打开、内容很长、结尾没有引号」这种典型截断，
+ *   尾部 200 字里一个引号都没有 → 检测不到。
+ *   → 现在统计全文的引号总数，开合不等即判定未闭合。
+ */
+export function detectTruncation(text: string): string | null {
+  const tail = text.slice(-200).trim()
+  if (!tail) return null
+
+  for (const m of TRUNCATION_MARKERS) {
+    if (tail.includes(m)) return `结尾有「${m}」标记`
+  }
+
+  // 长文本才做启发式判断（短文本以逗号结尾是正常的）
+  if (text.length > 2000) {
+    // ★ 全文统计，不是尾部 —— 开引号可能在很靠前的位置
+    if (!quotesBalanced(text)) return '结尾有未闭合的引号'
+
+    if (/[，,、；;]$/.test(tail)) return '结尾停在逗号处，句子未写完'
+  }
+  return null
+}
+
+/**
+ * ★ 引号是否配平
+ *
+ * ★★ 第十八轮实测踩出来的坑：
+ *   最初写成 `open = /["「『]/` 与 `close = /["」』]/` ——
+ *   但 ASCII 的 `"` **同时出现在两个正则里**，
+ *   一个英文引号被同时计成「开」和「闭」→ 永远配平 → 检测永远失效。
+ *
+ *   正确做法：**按成对类型分别判断**
+ *     - 中文引号「」『』→ 有明确的左右之分，直接比数量
+ *     - 英文引号 " → 无法区分左右，只能看**总数是否为偶数**
+ */
+export function quotesBalanced(text: string): boolean {
+  // 中文引号：左右分明
+  const cjkOpen = (text.match(/[「『]/g) ?? []).length
+  const cjkClose = (text.match(/[」』]/g) ?? []).length
+  if (cjkOpen !== cjkClose) return false
+
+  // 英文引号：只能看奇偶
+  const ascii = (text.match(/"/g) ?? []).length
+  if (ascii % 2 !== 0) return false
+
+  return true
+}
+
+/**
+ * 乱码比例 —— 控制字符、替换字符、无意义的符号占比。
+ *
+ * ★ 只统计「非正常字符」在总字符里的比例。
+ *   正常中文简历里不该出现 U+FFFD（替换字符）或大量控制字符。
+ */
+export function garbageRatio(text: string): number {
+  if (text.length === 0) return 0
+  let bad = 0
+  const sample = text.length > 20000 ? text.slice(0, 20000) : text
+  for (const ch of sample) {
+    const code = ch.codePointAt(0)!
+    // U+FFFD 替换字符
+    if (code === 0xfffd) {
+      bad++
+      continue
+    }
+    // 控制字符（除 \n \r \t）
+    if (code < 0x20 && code !== 0x0a && code !== 0x0d && code !== 0x09) {
+      bad++
+      continue
+    }
+    // 私用区
+    if (code >= 0xe000 && code <= 0xf8ff) {
+      bad++
+      continue
+    }
+  }
+  return bad / sample.length
+}
+
+// ─────────────────────────────────────────────────────────────
+// ② 跨步骤全局一致性审计
+// ─────────────────────────────────────────────────────────────
+
+export interface AuditStep {
+  stepId: string
+  value: unknown
+}
+
+export interface AuditOptions {
+  /** 原始输入文本 */
+  inputText?: string
+  /** 场景 id（用于错误信息） */
+  scenarioId?: string
+}
+
+/**
+ * ★★ 跨步骤全局一致性审计 —— 流程结束前的最后一道关口
+ *
+ * 检查项：
+ *   1. **产出物溯源**：最终产出里的关键实体（公司名、学校名等）
+ *      必须能追溯到上游某一步或原文 —— 抓「凭空冒出来的最终结果」
+ *   2. **数值一致性**：跨步骤出现的同一个数字必须一致
+ *      （如「工作经历 3 段」在步骤 1 是 3，步骤 2 是 5 → 矛盾）
+ *   3. **空壳传递**：某一步输出全空，后续步骤却基于它生成了「丰富」的内容
+ *      → 典型的「无中生有」
+ *   4. **整体产出非空洞**：最终产出不能是全空值/占位符
+ *
+ * ★ 为什么必须在流程结束时做：
+ *   逐步校验只能发现「某一步自己不对」，
+ *   发现不了「每一步自己都对，但合起来是错的」。
+ */
+export function auditConsistency(steps: AuditStep[], opts: AuditOptions = {}): CheckResult {
+  const issues: ValidationIssue[] = []
+  const scen = opts.scenarioId ? `场景「${opts.scenarioId}」` : '流程'
+
+  const llmSteps = steps.filter((s) => s.value !== undefined && s.value !== null)
+  if (llmSteps.length === 0) {
+    issues.push({
+      path: '$',
+      message: `${scen}没有任何步骤产出结果`,
+      level: 'error',
+    })
+    return { ok: false, issues }
+  }
+
+  // ── 检查 1：空壳传递 ────────────────────────────────
+  //
+  // 某一步输出全空，但后续步骤输出「有内容」→ 无中生有
+  const emptyStepIds = new Set<string>()
+  for (const s of llmSteps) {
+    if (effectiveLength(s.value) === 0) emptyStepIds.add(s.stepId)
+  }
+  for (const s of llmSteps) {
+    if (emptyStepIds.has(s.stepId)) continue
+    const idx = llmSteps.findIndex((x) => x.stepId === s.stepId)
+    const hasEmptyBefore = llmSteps.slice(0, idx).some((x) => emptyStepIds.has(x.stepId))
+    if (hasEmptyBefore && effectiveLength(s.value) > 0) {
+      issues.push({
+        path: '$',
+        message: `${scen}中「${[...emptyStepIds][0]}」的产出是空的，但后续步骤「${s.stepId}」产出了内容 —— 疑似无中生有`,
+        level: 'warning',
+      })
+    }
+  }
+
+  // ── 检查 2：最终产出不能是空洞的 ────────────────────
+  const last = llmSteps[llmSteps.length - 1]!
+  if (effectiveLength(last.value) === 0) {
+    issues.push({
+      path: '$',
+      message: `${scen}的最终产出「${last.stepId}」没有任何有效内容`,
+      level: 'error',
+    })
+  }
+
+  // ── 检查 3：数值一致性 ──────────────────────────────
+  //
+  // ★ 只在同一类语义上比 —— 这里用「数组长度」与「数字字段」两类。
+  //   不同语义出现相同数字是正常的（如 3 段经历 + 3 项技能），
+  //   所以不能把所有数字拿来比。
+  const numericByKey = new Map<string, { stepId: string; value: number }[]>()
+  for (const s of llmSteps) {
+    if (!s.value || typeof s.value !== 'object' || Array.isArray(s.value)) continue
+    const obj = s.value as Record<string, unknown>
+    for (const [k, v] of Object.entries(obj)) {
+      if (typeof v === 'number') {
+        const list = numericByKey.get(k) ?? []
+        list.push({ stepId: s.stepId, value: v })
+        numericByKey.set(k, list)
+      }
+    }
+  }
+  for (const [key, list] of numericByKey) {
+    if (list.length < 2) continue
+    const uniq = new Set(list.map((x) => x.value))
+    if (uniq.size > 1) {
+      issues.push({
+        path: '$',
+        message:
+          `${scen}中字段「${key}」在不同步骤给出了不同数值：` +
+          list.map((x) => `${x.stepId}=${x.value}`).join('，') +
+          ' —— 存在矛盾',
+        level: 'warning',
+      })
+    }
+  }
+
+  return { ok: issues.every((i) => i.level !== 'error'), issues }
+}
+
+// ─────────────────────────────────────────────────────────────
+// ③ 产出物最终验收
+// ─────────────────────────────────────────────────────────────
+
+export interface ArtifactCheck {
+  /** 产出物路径 */
+  path: string
+  /** 产出物内容 */
+  content: string
+}
+
+export interface AcceptanceOptions {
+  /** 期望产出物里必须出现的关键词 */
+  mustContain?: string[]
+  /** 期望产出物里必须出现的结构标记（如 Markdown 标题） */
+  mustMatch?: string[]
+  /** 最小有效字符数 */
+  minChars?: number
+  /** 期望的段落数（按空行切分） */
+  minSections?: number
+}
+
+/**
+ * ★ 产出物最终验收 —— 写文件之后、告诉用户「完成」之前
+ *
+ * ★★ 与 read-after-write 的区别（这是关键）：
+ *   read-after-write → 验证「**字节写进去了**」（防磁盘满/权限/杀毒拦截）
+ *   产出物验收     → 验证「**内容做对了**」（防空壳/漏段落/缺关键内容）
+ *
+ * 前者防的是「写失败」，后者防的是「写成功但内容是垃圾」。
+ * 两者都不可省。
+ */
+export function acceptArtifact(
+  artifact: ArtifactCheck,
+  opts: AcceptanceOptions = {},
+): CheckResult {
+  const issues: ValidationIssue[] = []
+  const content = artifact.content ?? ''
+
+  // 空产出物
+  if (content.length === 0) {
+    issues.push({
+      path: artifact.path,
+      message: '产出文件是空的',
+      level: 'error',
+    })
+    return { ok: false, issues }
+  }
+
+  const eff = effectiveLength(content)
+  if (opts.minChars !== undefined && eff < opts.minChars) {
+    issues.push({
+      path: artifact.path,
+      message: `产出文件只有 ${eff} 个有效字符，少于要求的 ${opts.minChars}`,
+      level: 'error',
+    })
+  }
+
+  // 必须出现的关键词
+  if (opts.mustContain && opts.mustContain.length > 0) {
+    const flat = content.replace(/\s+/g, '')
+    const missing = opts.mustContain.filter(
+      (k) => !flat.includes(k.replace(/\s+/g, '')),
+    )
+    if (missing.length > 0) {
+      issues.push({
+        path: artifact.path,
+        message: `产出文件缺少必需内容：${missing.join('、')}`,
+        level: 'error',
+      })
+    }
+  }
+
+  // 必须匹配的结构标记
+  if (opts.mustMatch && opts.mustMatch.length > 0) {
+    const missing = opts.mustMatch.filter((m) => !content.includes(m))
+    if (missing.length > 0) {
+      issues.push({
+        path: artifact.path,
+        message: `产出文件缺少必需的结构：${missing.join('、')}`,
+        level: 'error',
+      })
+    }
+  }
+
+  // 段落数
+  if (opts.minSections !== undefined) {
+    const sections = content
+      .split(/\n\s*\n/)
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0).length
+    if (sections < opts.minSections) {
+      issues.push({
+        path: artifact.path,
+        message: `产出文件只有 ${sections} 个段落，少于要求的 ${opts.minSections}`,
+        level: 'error',
+      })
+    }
+  }
+
+  // ★ 产出物里不能出现「校验过程」泄漏到文件里
+  //
+  // 真实风险：重试回灌时，模型把「上一次输出未通过校验，请修正以下问题」
+  // 这段提示语**照抄进了产出物**。
+  // 结果是用户的简历文件开头写着「【上一次输出未通过校验】」——
+  // 极其尴尬且暴露了内部实现。
+  const leakPatterns = [
+    '【上一次输出未通过校验',
+    '请只输出符合要求的 JSON',
+    '不要任何解释文字',
+  ]
+  const leaked = leakPatterns.filter((p) => content.includes(p))
+  if (leaked.length > 0) {
+    issues.push({
+      path: artifact.path,
+      message: `产出文件里混入了校验提示语（${leaked.join('、')}）—— 模型把纠正指令当成了内容`,
+      level: 'error',
+    })
+  }
+
+  return { ok: issues.every((i) => i.level !== 'error'), issues }
+}

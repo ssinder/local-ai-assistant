@@ -19,6 +19,18 @@ minRamGB: 6
 minModelTier: small
 backends: [cuda, vulkan, metal, cpu]
 
+# ★★ 输入预检配置（第十八轮新增）
+#   流程开始前先检查输入 —— 空文件 / 截断 / 乱码不该进流程。
+#   坏输入会让每一步的输出单独看都「合法」，
+#   流程走完了，结果是垃圾，而没有任何一层会报错。
+preflight:
+  # 少于这个有效字符数 → 判定为输入无效
+  minChars: 30
+  # 期望文件后缀（不匹配只警告，不阻断）
+  expectExtensions: [".txt", ".md", ".text"]
+  # 期望包含的关键词（一个都找不到 → 警告，可能选错文件）
+  expectKeywords: ["工作", "教育", "项目", "学历", "公司"]
+
 steps:
   # ── 1. 读取文件（脚本，确定性）─────────────────────────────
   - id: read_resume
@@ -198,12 +210,24 @@ steps:
             return null;
           }
 
-  # ── 4. 导出（脚本 + 权限确认）──────────────────────────────
+  # ── 4. 导出（脚本 + 权限确认 + 产出物验收）────────────────
+  #   ★★ accept 是第十八轮新增的「产出物验收」配置。
+  #   read-after-write 只证明「字节写进去了」，
+  #   accept 才证明「内容做对了」——
+  #   一个只写了 3 行空壳的文件，字节比对完全通过。
+  #
+  #   ★ 这里产出物是 **JSON**（步骤 3 的结构化结果），
+  #     所以用 minChars 而不是 minSections ——
+  #     「段落数」是针对 Markdown/文本产出物的判据，
+  #     对 JSON 无意义（整个 JSON 通常就是一段）。
   - id: export
     type: script
     tool: write_file
     args:
       path: "{{output.path}}"
       content: "{{steps.rewrite.value}}"
+      accept:
+        # 产出物至少要有这些有效内容（防止空壳文件）
+        minChars: 50
     permission: write
     requiresPermission: true

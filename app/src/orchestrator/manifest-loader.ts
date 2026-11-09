@@ -45,6 +45,7 @@ import type {
   ScenarioManifest,
   Step,
 } from './types'
+import type { PreflightOptions } from './preflight.ts'
 import { assertScenarioOffline } from './offline.ts'
 
 // ─────────────────────────────────────────────────────────────
@@ -77,6 +78,8 @@ export interface LoadedScenario {
   manifest: ScenarioManifest
   /** 步骤（已解析 schema / prompt / 规则） */
   steps: LoadedStep[]
+  /** ★★ 输入预检配置（第十八轮新增）—— 从 manifest 的 `preflight:` 段读出 */
+  preflight?: PreflightOptions
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -270,7 +273,56 @@ export function loadScenario(scenarioId: string, opts: LoadOptions): LoadedScena
 
   const steps = (manifest.steps as Step[]).map((s) => loadStep(s, dir))
 
-  return { dir, manifest, steps }
+  // ★ 输入预检配置（第十八轮新增）
+  //
+  //   从 manifest 的 `preflight:` 段读出，供 Runner 在流程开始前使用。
+  //   解析失败要**明确报错**而不是静默忽略 ——
+  //   静默忽略 = 场景作者以为自己配了检查，实际上没有。
+  const preflight = parsePreflight(doc['preflight'], manifestPath)
+
+  return { dir, manifest, steps, preflight }
+}
+
+/**
+ * 解析 manifest 的 `preflight:` 段。
+ *
+ * ★ 为什么解析失败要报错：
+ *   一个拼错的配置项如果被静默忽略，用户会以为检查生效了，
+ *   而实际上根本没有 —— 这正是我们要消灭的那类「空承诺」。
+ */
+function parsePreflight(raw: unknown, manifestPath: string): PreflightOptions | undefined {
+  if (raw === undefined || raw === null) return undefined
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error(`场景清单的 preflight 段必须是对象: ${manifestPath}`)
+  }
+  const o = raw as Record<string, unknown>
+  const out: PreflightOptions = {}
+
+  if (o['minChars'] !== undefined) {
+    const n = Number(o['minChars'])
+    if (!Number.isFinite(n) || n < 0) {
+      throw new Error(`场景清单的 preflight.minChars 必须是非负数: ${manifestPath}`)
+    }
+    out.minChars = n
+  }
+
+  if (o['expectExtensions'] !== undefined) {
+    const arr = o['expectExtensions']
+    if (!Array.isArray(arr) || arr.some((x) => typeof x !== 'string')) {
+      throw new Error(`场景清单的 preflight.expectExtensions 必须是字符串数组: ${manifestPath}`)
+    }
+    out.expectExtensions = arr as string[]
+  }
+
+  if (o['expectKeywords'] !== undefined) {
+    const arr = o['expectKeywords']
+    if (!Array.isArray(arr) || arr.some((x) => typeof x !== 'string')) {
+      throw new Error(`场景清单的 preflight.expectKeywords 必须是字符串数组: ${manifestPath}`)
+    }
+    out.expectKeywords = arr as string[]
+  }
+
+  return out
 }
 
 /** 列出所有场景 id（目录名） */

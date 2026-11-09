@@ -11,9 +11,23 @@
  *     收敛 required → 0/10）。「必须有值」要写成 BusinessRule。
  */
 
-/** JSON Schema 子集 —— 传递给 llama-server response_format.json_schema */
+/**
+ * JSON Schema 子集 —— 传递给 llama-server response_format.json_schema
+ *
+ * ★★ 第十八轮扩充：补齐了「写出来却从未被校验」的关键字。
+ *
+ *   为什么这很重要 —— 一个**从未生效的约束比没有约束更危险**：
+ *   场景包作者在 schema 里写了 `pattern: '^\\d{4}$'`，
+ *   看到「我写了约束」就放心了，但代码根本不看它 →
+ *   约束成为一句空承诺，而空承诺比诚实地说「我没做这层检查」更糟。
+ *
+ *   已补齐：`minItems` / `pattern` / `minimum` / `maximum` /
+ *            `exclusiveMinimum` / `exclusiveMaximum` / `minProperties` /
+ *            `allOf` / `anyOf` / `oneOf` / `not` / `multipleOf`
+ */
 export interface JSONSchema {
-  type: 'object' | 'array' | 'string' | 'number' | 'integer' | 'boolean' | 'null'
+  /** ★ 类型名；数组形式表示「或」语义，如 `['string','null']` */
+  type?: SchemaType | SchemaType[]
   properties?: Record<string, JSONSchema>
   items?: JSONSchema
   required?: string[]
@@ -22,11 +36,47 @@ export interface JSONSchema {
   description?: string
   /** ★ 数组元素个数上限 —— 小模型常输出 20 条「工作经历」这种明显异常 */
   maxItems?: number
+  /** ★ 数组元素个数下限 */
+  minItems?: number
   /** ★ 字符串最小长度 —— 挡「空理由必是编造」这类规则 */
   minLength?: number
   /** ★ 字符串最大值 */
   maxLength?: number
+  /** ★ 正则约束 —— 如 `'^\\d{4}$'`（毕业年份） */
+  pattern?: string
+  /** ★ 数值下界（含） */
+  minimum?: number
+  /** ★ 数值上界（含） */
+  maximum?: number
+  /** ★ 数值下界（不含） */
+  exclusiveMinimum?: number
+  /** ★ 数值上界（不含） */
+  exclusiveMaximum?: number
+  /** ★ 数值必须是该值的整数倍 */
+  multipleOf?: number
+  /** ★ 对象最少字段数 */
+  minProperties?: number
+  /** ★ 对象最多字段数 */
+  maxProperties?: number
+  /** ★ 全部满足 */
+  allOf?: JSONSchema[]
+  /** ★ 至少满足一个 */
+  anyOf?: JSONSchema[]
+  /** ★ 恰好满足一个 */
+  oneOf?: JSONSchema[]
+  /** ★ 必须不满足 */
+  not?: JSONSchema
 }
+
+/** JSON Schema 的类型名 */
+export type SchemaType =
+  | 'object'
+  | 'array'
+  | 'string'
+  | 'number'
+  | 'integer'
+  | 'boolean'
+  | 'null'
 
 /** 步骤类型 —— 只有三种，没有"让模型自由决定下一步" */
 export type StepType = 'llm' | 'script' | 'branch'

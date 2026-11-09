@@ -33,6 +33,15 @@ import {
   issuesToPrompt,
   type ValidationIssue,
 } from './guard.ts'
+import { checkSanity, type SanityOptions } from './sanity.ts'
+import {
+  acceptArtifact,
+  auditConsistency,
+  preflightInput,
+  preflightParams,
+  type AcceptanceOptions,
+  type PreflightOptions,
+} from './preflight.ts'
 import { parseLooseJSON, stripCodeFence } from './model-compat.ts'
 import type { LLMClient } from './llm.ts'
 import type {
@@ -70,6 +79,8 @@ export interface ScriptToolContext {
   /** 需要用户确认 */
   confirm?: (question: string, options: string[]) => Promise<string>
   onProgress?: (msg: string, detail?: string) => void
+  /** ★★ 输入预检配置（第十八轮新增）—— 传给读文件类工具做内容检查 */
+  preflight?: PreflightOptions
 }
 
 export interface RunnerOptions {
@@ -87,10 +98,43 @@ export interface RunnerOptions {
   onProgress?: (msg: string, detail?: string) => void
   /** 单个 LLM 步骤的最大重试次数 */
   maxRetries?: number
+
+  // ── 第十八轮新增：可配置的校验环节 ──────────────────────
+  //
+  // ★ 设计原则：**默认值是「开」**。
+  //   这些校验存在的意义就是拦错误结果，
+  //   默认关掉等于让整个机制形同虚设 ——
+  //   而「定义了但不接线」正是 `readAfterWrite` 的前车之鉴。
+  //
+  //   需要关闭时按场景显式关掉，并说明理由。
+
+  /** ★ 输入预检配置 —— 缺省对所有「读文件类」步骤生效 */
+  preflight?: PreflightOptions
+  /** ★ 关闭输入预检 */
+  disablePreflight?: boolean
+  /** ★ 结果合理性校验配置 */
+  sanity?: SanityOptions
+  /** ★ 关闭结果合理性校验 */
+  disableSanity?: boolean
+  /** ★ 关闭跨步骤全局一致性审计 */
+  disableAudit?: boolean
+  /** ★ 产出物验收配置 */
+  acceptance?: AcceptanceOptions
+  /** ★ 关闭产出物验收 */
+  disableAcceptance?: boolean
 }
 
 export interface RunnerEvent {
-  type: 'step_start' | 'step_ok' | 'step_fail' | 'step_retry' | 'scenario_end'
+  type:
+    | 'step_start'
+    | 'step_ok'
+    | 'step_fail'
+    | 'step_retry'
+    | 'scenario_end'
+    /** ★ 第十八轮新增：流程级校验事件 */
+    | 'check_pass'
+    | 'check_warn'
+    | 'check_fail'
   stepId?: string
   message?: string
   detail?: string
@@ -142,6 +186,36 @@ export class Runner {
     const stepValues: Record<string, unknown> = {}
     const stepOutputs: Record<string, string> = {}
     const results: StepResult[] = []
+
+    // ★★★ 流程开始前：输入预检 ★★★
+    //
+    // ★ 为什么放在最前面：
+    //   输入坏了却照样往下跑 → 每一步的输出单独看都「合法」，
+    //   流程走完了，结果是垃圾，而且**没有任何一层会报错**。
+    //   → 必须在第一个 token 花出去之前就拦下来。
+    const pre = this.preflight(scenario)
+    if (!pre.ok) {
+      emit({
+        type: 'check_fail',
+        message: '输入检查未通过，已中止',
+        detail: pre.issues.map((i) => i.message).join('; '),
+      })
+      return this.fail(
+        scenario,
+        results,
+        t0,
+        'PREFLIGHT_FAILED',
+        `输入检查未通过，流程未执行：\n` +
+        pre.issues.map((i) => `  - ${i.message}`).join('\n'),
+      )
+    }
+    if (pre.issues.length > 0) {
+      emit({
+        type: 'check_warn',
+        message: '输入检查有提醒',
+        detail: pre.issues.map((i) => i.message).join('; '),
+      })
+    }
 
     // 执行队列 —— branch 步骤会改写它
     const queue: LoadedStep[] = [...scenario.steps]
@@ -204,6 +278,50 @@ export class Runner {
     }
 
     const last = results[results.length - 1]
+
+    // ★★★ 流程结束时：跨步骤全局一致性审计 ★★★
+    //
+    // ★ 为什么必须在最后做：
+    //   逐步校验只能发现「某一步自己不对」，
+    //   发现不了「每一步自己都对，但合起来是错的」。
+    //   最典型的：步骤 1 编造了一条不存在的项目，
+    //   步骤 2 忠实复制 → 步骤 2 的业务规则对照的是步骤 1 的输出，
+    //   两步都通过 → 错误被下游**放大并确认**。
+    if (!this.opts.disableAudit) {
+      const audit = auditConsistency(
+        results
+          .filter((r) => r.ok && r.value !== undefined)
+          .map((r) => ({ stepId: r.stepId, value: r.value })),
+        {
+          inputText: this.extractInputText(),
+          scenarioId: scenario.manifest.id,
+        },
+      )
+      if (!audit.ok) {
+        emit({
+          type: 'check_fail',
+          message: '结果一致性检查未通过',
+          detail: audit.issues.map((i) => i.message).join('; '),
+        })
+        return this.fail(
+          scenario,
+          results,
+          t0,
+          'AUDIT_FAILED',
+          `结果一致性检查未通过：\n` +
+          audit.issues.map((i) => `  - ${i.message}`).join('\n'),
+        )
+      }
+      const warns = audit.issues.filter((i) => i.level === 'warning')
+      if (warns.length > 0) {
+        emit({
+          type: 'check_warn',
+          message: '结果一致性检查有提醒',
+          detail: warns.map((i) => i.message).join('; '),
+        })
+      }
+    }
+
     emit({ type: 'scenario_end', message: '场景执行完成' })
 
     return {
@@ -213,6 +331,53 @@ export class Runner {
       finalValue: last?.value,
       totalLatencyMs: Date.now() - t0,
     }
+  }
+
+  /**
+   * ★★ 输入预检 —— 流程开始前（参数层）
+   *
+   * ★ 第十八轮实测踩出来的修正：
+   *   最初这里检查的是「输入里的文本内容」，
+   *   但真实链路里 `input` 只有**文件路径**，
+   *   原始文本是 `read_file` 脚本步骤读出来的。
+   *   → 在流程开始前根本拿不到内容，检查路径字符串毫无意义。
+   *
+   *   正确的分工：
+   *     流程开始前 → 检查**参数**（路径为空/相对路径/穿越）
+   *     read_file 之后 → 检查**内容**（空/截断/乱码），见 tools.ts
+   *
+   * ★ 这不是「实现细节」，是**拦截点的必然位置** ——
+   *   「文件是空的」这件事只有在读完文件后才知道。
+   */
+  private preflight(scenario: LoadedScenario): { ok: boolean; issues: ValidationIssue[] } {
+    if (this.opts.disablePreflight) return { ok: true, issues: [] }
+
+    // 参数层检查
+    const paramResult = preflightParams(this.opts.input)
+    if (!paramResult.ok) return paramResult
+
+    // 内容层检查 —— 只有当 input 里**直接带了文本**时才做
+    //（比如调用方直接把简历正文塞进 input.raw_text 的场景）
+    const text = this.extractInputText()
+    if (text === undefined) return { ok: true, issues: [] }
+
+    // ★ 路径长度不等于正文长度 —— 别把路径当正文查
+    const looksLikePath = text === this.opts.input?.['file']
+    if (looksLikePath) return { ok: true, issues: [] }
+
+    const fileName = typeof this.opts.input?.['file'] === 'string'
+      ? (this.opts.input['file'] as string)
+      : undefined
+
+    // ★ 优先级：调用方显式传入 > 场景 manifest 里配的 > 空
+    //   场景作者在 manifest 里写了 preflight: 段就应该生效，
+    //   否则「配置了却不生效」又是一个空承诺。
+    const cfg = this.opts.preflight ?? scenario.preflight ?? {}
+
+    return preflightInput(
+      { text, source: fileName ? `文件 ${fileName}` : undefined, fileName },
+      cfg,
+    )
   }
 
   // ── 单步执行 ───────────────────────────────────────────────
@@ -315,6 +480,8 @@ export class Runner {
       grantedPaths: this.opts.grantedPaths,
       confirm: this.opts.confirm,
       onProgress: this.opts.onProgress,
+      // ★ 输入预检配置传给工具 —— 读文件类工具据此做内容完整性检查
+      preflight: this.opts.preflight ?? scenario.preflight,
     })
   }
 
@@ -401,6 +568,49 @@ export class Runner {
           : [{ path: '$', message: '校验未通过', level: 'error' }]
         lastErr = lastIssues.map((i) => i.message).join('; ')
         continue
+      }
+
+      // ★★★ 第 ③ 层半：结果整体合理性校验 ★★★
+      //
+      // ★ 放在 guardStructured **之后** —— 因为合理性检查需要
+      //   「一份已经通过 schema 与业务规则的值」才有意义。
+      //
+      // ★ 顺序很关键：
+      //   先过 schema/业务规则（逐项合法性）→ 再过合理性（整体有效性）
+      //   反过来会重复报错，且在非法值上做比例计算没有意义。
+      //
+      // ★ 为什么需要它：schema 全过 + 业务规则没覆盖 = 结果是垃圾。
+      //   典型形态：「所有字段都是空字符串」「数组全是重复项」
+      //   「输出只有原文的 1%」—— 每项单独看都合法，合起来看是零信息。
+      if (!this.opts.disableSanity) {
+        const sanity = checkSanity(guarded.value, {
+          ...this.opts.sanity,
+          // ★ 原始输入要传进来：比例检查与断言检查都依赖它
+          inputText: this.extractInputText(),
+        })
+        if (!sanity.ok) {
+          lastIssues = sanity.issues.length
+            ? sanity.issues
+            : [{ path: '$', message: '结果合理性校验未通过', level: 'error' }]
+          lastErr = lastIssues.map((i) => i.message).join('; ')
+          emit({
+            type: 'step_retry',
+            stepId: step.id,
+            message: `步骤 ${step.id} 的结果不合理，重试`,
+            detail: lastIssues.map((i) => i.message).join('; ').slice(0, 200),
+          })
+          continue
+        }
+        // warning 级不阻断，但要让用户看见
+        const warns = sanity.issues.filter((i) => i.level === 'warning')
+        if (warns.length > 0) {
+          emit({
+            type: 'check_warn',
+            stepId: step.id,
+            message: `步骤 ${step.id} 有需要注意的地方`,
+            detail: warns.map((i) => i.message).join('; ').slice(0, 300),
+          })
+        }
       }
 
       return {
@@ -545,6 +755,28 @@ export class Runner {
   }
 
   // ── 辅助 ──────────────────────────────────────────────────
+
+  /**
+   * 从运行时输入里取出「原始文本」。
+   *
+   * ★ 为什么需要它：
+   *   合理性校验里的「输出/输入比例检查」与「凭空断言检查」
+   *   都需要拿原文做基准。
+   *
+   * ★ 怎么找：按常见字段名找**最长的那个字符串** ——
+   *   场景不同，承载原文的字段名不一样
+   *   （input.file / input.raw_text / input.content / input.text …），
+   *   猜名字会漏。取最长的字符串更稳。
+   */
+  private extractInputText(): string | undefined {
+    const input = this.opts.input ?? {}
+    let best: string | undefined
+    for (const v of Object.values(input)) {
+      if (typeof v !== 'string') continue
+      if (!best || v.length > best.length) best = v
+    }
+    return best
+  }
 
   private buildVars(
     scenario: LoadedScenario,
