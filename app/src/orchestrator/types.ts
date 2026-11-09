@@ -205,6 +205,8 @@ export interface DeviceReport {
   tierDesc: string
   /** 该档位能到的实测准确率 */
   measuredAccuracyPercent: number
+  /** ★★★ 速度预期 —— 面向小白的「大概会有多快」 */
+  speed?: SpeedExpectation
 }
 
 /** 被排除的候选 */
@@ -250,6 +252,52 @@ export interface BlockedInfo {
  */
 export type LimitingFactor = 'diskSpace' | 'memory' | 'memoryAndDisk'
 
+/**
+ * ★★★ 三档适配判定 —— 与 Rust 的 `FitLevel` 对应
+ *
+ * ★★★ 为什么不能只有布尔值（第十四轮竞品调研）：
+ *   竞品全都用三档（Jan 的 `Fits`/`May be slow`/`Won't fit`）。
+ *   只有 `canRun: boolean` 时，
+ *   「16GB 跑 4B（流畅 50 tok/s）」与
+ *   「8GB 跑 4B（勉强 6.7 tok/s）」显示完全一样 —— 体验差 7 倍。
+ *
+ * ★ 而「能跑但很慢」比「跑不动」更危险：
+ *   用户以为一切正常，实际每次等 30 秒，然后以为软件卡死了。
+ */
+export type FitLevel = 'comfortable' | 'tight' | 'blocked'
+
+/**
+ * ★★★ 更流畅的替代品 —— 用户在「更准」与「更快」之间自己选
+ *
+ * ★ 不自动改选：准确率差 12pp 是**产品决策**，不该由技术逻辑替用户做。
+ */
+export interface ComfortableAlternative {
+  fileName: string
+  sizeLabel: string
+  measuredAccuracy: number
+  /** ★ 这个准确率是实测得来的吗 */
+  measured: boolean
+  /** 与当前选择的准确率差（百分点）—— 负数表示更准 */
+  accuracyDelta: number
+}
+
+/**
+ * ★★★ 速度预期 —— 面向小白的「大概会有多快」
+ *
+ * ★ 只给区间与档位名，**绝不给精确数字** ——
+ *   我们没在用户这台机器上测量过。
+ */
+export interface SpeedExpectation {
+  /** 速度档位名（流畅 / 较快） */
+  label: string
+  /** 面向小白的体感说明 */
+  detail: string
+  /** 慢端速度（tok/s）—— 实测外推表的最低值 */
+  slowTps: number
+  /** 快端速度（tok/s）—— 实测外推表的最高值 */
+  fastTps: number
+}
+
 /** 选型结果 */
 export interface Selection {
   fileName: string
@@ -272,6 +320,10 @@ export interface Selection {
   rejected: RejectedModel[]
   /** ★ 能不能真的跑起来 */
   canRun: boolean
+  /** ★★★ 三档适配判定 */
+  fitLevel?: FitLevel
+  /** ★★★ 更流畅的替代品（选中项只是「能跑但会慢」时给出） */
+  comfortableAlternative?: ComfortableAlternative
   /** ★ 跑不起来的原因 */
   blockedReason: string
   /** ★ 结构化的阻塞信息（可选） */

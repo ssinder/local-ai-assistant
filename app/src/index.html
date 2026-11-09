@@ -80,6 +80,11 @@
       margin-top: 8px; padding: 9px 11px; background: var(--accent-soft);
       color: #0c447c; border-radius: 7px; font-size: 13px;
     }
+    /* ★★★ 三档适配里的「能跑但会慢」—— 警示语气（比 hint 重） */
+    .decision-warn {
+      margin-top: 8px; padding: 9px 11px; background: var(--warn-soft);
+      color: var(--warn); border-radius: 7px; font-size: 13px;
+    }
 
     .metrics { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 12px; }
     .metric {
@@ -113,13 +118,39 @@
     .model-item input { width: 17px; height: 17px; accent-color: var(--accent); flex: none; }
     .model-name { flex: 1; font-size: 14px; word-break: break-all; }
     .model-size { color: var(--text-2); font-size: 13px; flex: none; }
+    /* ★★★ 模型卡副标题 —— 「下载体积 · 运行内存 · 适配状态」 */
+    .model-sub {
+      display: block; color: var(--text-2); font-size: 12.5px;
+      margin-top: 2px; word-break: normal;
+    }
     .badge {
       background: var(--ok-soft); color: var(--ok);
       font-size: 12px; padding: 1px 8px; border-radius: 10px; flex: none;
     }
     .badge.gray { background: #f0efeb; color: var(--text-2); }
+    /* ★★★ 三档适配徽标 —— 对标 Jan 的 Fits / May be slow / Won't fit */
+    .badge.fit-ok { background: var(--ok-soft); color: var(--ok); }
+    .badge.warn { background: var(--warn-soft); color: var(--warn); }
+    .badge.danger { background: var(--err-soft); color: var(--err); }
     .empty { text-align: center; padding: 28px 12px; color: var(--text-2); }
     .empty-sub { font-size: 13px; color: #9a9a94; }
+
+    /* ★★★ 隐私边界表 —— 如实列出哪些环节联网 */
+    .privacy-card { border-left: 3px solid var(--ok); }
+    .privacy-card h2 .step { background: var(--ok); }
+    .boundary-row {
+      display: flex; align-items: baseline; gap: 10px;
+      padding: 7px 0; border-bottom: 1px solid var(--line); font-size: 13.5px;
+    }
+    .boundary-row:last-child { border-bottom: none; }
+    .boundary-item { font-weight: 500; flex: none; min-width: 96px; }
+    .boundary-net {
+      font-size: 12px; padding: 1px 8px; border-radius: 10px; flex: none;
+    }
+    .boundary-net.never { background: var(--ok-soft); color: var(--ok); }
+    .boundary-net.local-only { background: var(--accent-soft); color: var(--accent); }
+    .boundary-net.yes { background: var(--warn-soft); color: var(--warn); }
+    .boundary-detail { color: var(--text-2); }
 
     .actions { display: flex; gap: 10px; }
     button {
@@ -159,9 +190,26 @@
 <body>
   <div class="wrap">
     <h1>本地 AI 助手</h1>
-    <p class="sub">完全离线运行，数据不会离开你的电脑。</p>
+    <p class="sub">你的简历和文档只在这台电脑上处理，不会上传到任何服务器。</p>
 
     <div id="message" class="message"></div>
+
+    <!-- ★★★ 隐私边界 —— 如实说明哪些步骤需要联网（第 14 轮改进 E）★★★ -->
+    <!--
+      ★ 为什么放在首屏而不是文档里：
+        本地 LLM 应用几乎都在首页写一句「完全离线」，
+        却从不说明**哪些步骤需要联网**。
+        用户看到的是营销话术，不是边界。
+        这里的做法是：给一句话承诺 + 一个可展开的完整边界表。
+    -->
+    <section class="card privacy-card">
+      <h2><span class="step done">✓</span>隐私说明</h2>
+      <p class="hint" style="margin: 0 0 10px" id="privacy-promise"></p>
+      <details class="why">
+        <summary>查看完整能力边界</summary>
+        <div id="privacy-boundary"></div>
+      </details>
+    </section>
 
     <!-- ★★★ 第 0 步：一键自动配置 —— 首屏唯一的主操作 ★★★ -->
     <section class="card" id="card-auto">

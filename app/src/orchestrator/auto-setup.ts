@@ -41,7 +41,14 @@
 
 import { verifyCandidates, verifyModelFlow, type FlowVerifyResult } from './verify-flow.ts'
 import { LLMClient, type ModelTier } from './llm.ts'
-import type { AutoConfigureResult, LimitingFactor, Selection } from './types.ts'
+import type {
+  AutoConfigureResult,
+  ComfortableAlternative,
+  FitLevel,
+  LimitingFactor,
+  Selection,
+  SpeedExpectation,
+} from './types.ts'
 
 /**
  * ★ 硬件档位 → LLM 档位 的映射
@@ -302,4 +309,191 @@ export function buildUnmeasuredNote(measured: boolean): string {
 export function formatAccuracy(measuredAccuracy: number, measured: boolean): string {
   if (!measured) return '未实测'
   return `${measuredAccuracy}%`
+}
+
+// ─────────────────────────────────────────────────────────────
+// 第十四轮：三档适配 + 速度预期 + 更流畅的替代品
+// ─────────────────────────────────────────────────────────────
+
+/**
+ * ★★★ 生成「适配档位」的提示文案
+ *
+ * ★★★ 为什么必须有第三档（第十四轮竞品调研的核心发现）：
+ *
+ *   竞品全都用三档语义，而不是布尔值：
+ *     Jan：`Fits` / `May be slow` / `Won't fit`
+ *     LM Studio：`Full GPU Offload` / `Partial GPU Offload` / `Likely too large`
+ *
+ *   而本项目原来只有 `can_run: true/false` ——
+ *   于是「16GB 跑 4B（流畅 50 tok/s）」和
+ *   「8GB 跑 4B（勉强 6.7 tok/s）」**显示完全一样**。
+ *
+ * ★★ 但用户真正要知道的不是「跑不跑得动」，而是「**要等多久**」。
+ *   「能跑但很慢」是最危险的中间态 ——
+ *   比「跑不动」更糟：用户以为一切正常，实际每次等 30 秒，然后以为软件卡死。
+ *
+ * @param fitLevel 三档适配判定
+ * @returns 提示文案；Comfortable 时返回空字符串（不用打扰用户）
+ */
+export function buildFitHint(fitLevel: FitLevel | undefined): string {
+  switch (fitLevel) {
+    case 'comfortable':
+      // ★ 宽裕 —— 不需要额外提示，保持界面干净
+      return ''
+    case 'tight':
+      return (
+        '⚠️ 这个配置能跑，但内存比较紧张，生成结果会明显变慢。' +
+        '如果觉得等待太久，可以关掉一些占内存的程序。'
+      )
+    case 'blocked':
+      // ★ Blocked 时由 blockedReason 负责说明，不重复
+      return ''
+    default:
+      return ''
+  }
+}
+
+/**
+ * ★★★ 生成「更流畅的替代品」提示文案
+ *
+ * ★★★ 为什么要有这条（第十四轮）：
+ *   选中 4B（92%）但内存只够「勉强」时，
+ *   候选里往往有 2B（80%）能跑得很流畅。
+ *
+ * ★★ 为什么不**自动**改选 2B：
+ *   准确率差 12 个百分点 ——
+ *   为了「流畅几秒」牺牲 12pp 是**产品决策**，不是技术必然。
+ *   自动降级会让用户白白损失准确率，而且**不知情**。
+ *
+ * ★★ 所以两边都做：保持准确率优先选型，但把替代品**主动告诉用户**，
+ *   让用户自己决定要「更准」还是「更快」。
+ *   （与 Msty 的 `Truncate Middle` 同思路 —— 保质降级 + 给用户选择权。）
+ *
+ * @param alt Rust 侧给出的替代品
+ * @returns 提示文案；没有替代品时返回空字符串
+ */
+export function buildAlternativeHint(
+  alt: ComfortableAlternative | undefined,
+): string {
+  if (!alt) return ''
+
+  const accuracyText = alt.measured
+    ? `准确率会从当前模型的水平降到 ${alt.measuredAccuracy}%`
+    : '但我们没有它的实测准确率数据'
+
+  return (
+    `💡 换成 ${alt.fileName} 会流畅很多（${accuracyText}` +
+    `，相差 ${Math.abs(alt.accuracyDelta)} 个百分点）。` +
+    `你可以自己在上面的列表里切换。`
+  )
+}
+
+/**
+ * ★★★ 生成「速度预期」文案
+ *
+ * ★★★ 关键约束：**不给精确数字**。
+ *   我们从未在用户这台机器上测量过，
+ *   说「23.7 tok/s」是编造测量结果。
+ *
+ * ★★ 只说档位（流畅 / 较快）和体感（秒出 / 十几秒），
+ *   这与竞品模式 8 一致：
+ *   「用一句人话给出预期 —— 这台机器大约属于'能用但偏慢'档」。
+ *
+ * @param speed Rust 侧给出的速度预期
+ * @returns 面向小白的文案
+ */
+export function buildSpeedHint(
+  speed: SpeedExpectation | undefined,
+): string {
+  if (!speed) return ''
+  return `${speed.label} · ${speed.detail}`
+}
+
+// ─────────────────────────────────────────────────────────────
+// 第十四轮改进 D：模型卡分离「下载体积」与「运行内存」
+// ─────────────────────────────────────────────────────────────
+
+/**
+ * ★★★ 生成「运行内存需求」文案
+ *
+ * ★★★ 这是竞品调研带回来的最重要一条 UX 修正（GPT4All 模型表）：
+ *   `Filesize 4.66 GB`  |  `RAM Required 8 GB`
+ *   —— 两列分列，不混为一谈。
+ *
+ * ★★ 我们原来的模型列表只显示**文件大小**（`fmtSize(m.sizeBytes)`）。
+ *   用户会自然推断「模型多大就吃多少内存」——
+ *   于是下载了 8GB 的模型，在 8GB 内存的电脑上直接卡死。
+ *
+ * ★★ 实测（本项目）：4B Q4_K_M 磁盘 2.74GB，实际常驻约 3.5GB。
+ *   下载体积与运行内存**不是一回事**。
+ *
+ * @param requiredMemoryGb 运行时需要的内存（GB），undefined = 算不出来
+ * @returns 面向小白的文案；算不出来时返回空字符串
+ */
+export function buildMemoryHint(requiredMemoryGb: number | undefined): string {
+  if (requiredMemoryGb === undefined || !Number.isFinite(requiredMemoryGb)) return ''
+  return `运行约需 ${requiredMemoryGb.toFixed(1)} GB 内存`
+}
+
+/**
+ * ★★★ 生成「适配档位」徽标文案
+ *
+ * ★ 对标 Jan 的 `Fits` / `May be slow` / `Won't fit`、
+ *   LM Studio 的 `Full GPU Offload` / `Partial` / `Likely too large`。
+ *
+ * ★ 用中文说「跑不动」比说「内存不足」更直白 ——
+ *   用户看的是「这玩意儿在我电脑上能不能用」，不是技术细节。
+ */
+export function buildFitBadge(fitLevel: FitLevel | undefined): string {
+  switch (fitLevel) {
+    case 'comfortable':
+      return '流畅'
+    case 'tight':
+      return '会慢'
+    case 'blocked':
+      return '跑不动'
+    default:
+      return ''
+  }
+}
+
+/**
+ * ★★★ 生成模型卡的完整副标题 —— 「下载体积 + 运行内存 + 适配状态」
+ *
+ * ★★★ 为什么合成一个函数而不是让前端拼字符串：
+ *   界面层不该有业务规则（dev-plan 分层约定）——
+ *   这段话里「什么该显示、什么不该显示」是**产品判断**，
+ *   写死在渲染函数里等于没有测试覆盖。
+ *
+ * @param m 模型卡信息
+ * @returns 一行副标题；没有任何附加信息时返回空字符串
+ */
+export function buildModelCardSubtitle(m: {
+  sizeBytes: number
+  requiredMemoryGb?: number
+  fitLevel?: FitLevel
+}): string {
+  const parts: string[] = [formatDownloadSize(m.sizeBytes)]
+
+  const mem = buildMemoryHint(m.requiredMemoryGb)
+  if (mem) parts.push(mem)
+
+  const fit = buildFitBadge(m.fitLevel)
+  if (fit) parts.push(fit)
+
+  return parts.join(' · ')
+}
+
+/**
+ * ★★★ 下载体积格式化 —— 与内存需求**分开**显示
+ *
+ * ★★ 注意这里刻意**不用** `main.ts` 的 `fmtSize`：
+ *   那个函数是渲染层的私有工具，测试模块引不到。
+ *   与其把渲染细节复制两份，不如给业务文案一份独立的实现，
+ *   并由测试保证它和前端一致。
+ */
+export function formatDownloadSize(bytes: number): string {
+  if (bytes >= 1_000_000_000) return `${(bytes / 1_000_000_000).toFixed(2)} GB`
+  if (bytes >= 1_000_000) return `${(bytes / 1_000_000).toFixed(0)} MB`
+  return `${bytes} B`
 }

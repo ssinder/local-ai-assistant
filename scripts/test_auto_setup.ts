@@ -13,6 +13,13 @@ import {
   buildLimitingHint,
   buildUnmeasuredNote,
   formatAccuracy,
+  buildFitHint,
+  buildAlternativeHint,
+  buildSpeedHint,
+  buildMemoryHint,
+  buildFitBadge,
+  buildModelCardSubtitle,
+  formatDownloadSize,
 } from '../app/src/orchestrator/auto-setup.ts'
 import { LLMClient } from '../app/src/orchestrator/llm.ts'
 import type { AutoConfigureResult } from '../app/src/orchestrator/types.ts'
@@ -87,6 +94,7 @@ function autoOf(over: Partial<AutoConfigureResult> = {}): AutoConfigureResult {
       tier: 'standard',
       reason: '你的电脑是标准档',
       measuredAccuracy: 80,
+      measured: true,
       degradedNote: '',
       rejected: [],
       canRun: true,
@@ -307,6 +315,130 @@ section('准确率展示')
   // ★★★ 关键：未实测时**不能**显示占位数字
   check('未实测不显示数字', formatAccuracy(60, false) === '未实测')
   check('未实测不显示百分号', !formatAccuracy(60, false).includes('%'))
+}
+
+// ── 第十四轮：三档适配 ────────────────────────────────────
+
+section('三档适配提示')
+
+{
+  // ★ 宽裕 → 不打扰用户
+  check('宽裕档不提示', buildFitHint('comfortable') === '')
+
+  // ★ 紧张 → 必须明确告诉用户「会慢」
+  const tight = buildFitHint('tight')
+  check('紧张档给出提示', tight.length > 0)
+  check('紧张提示说明会变慢', /慢/.test(tight), tight)
+  check('紧张提示给出可操作建议', /关掉|关闭/.test(tight), tight)
+  // ★★ 「能跑但很慢」比「跑不动」更危险 —— 必须有警示语气
+  check('紧张提示带警示标记', tight.includes('⚠️'), tight)
+
+  // ★ 阻塞 → 由 blockedReason 负责，不重复
+  check('阻塞档不重复提示', buildFitHint('blocked') === '')
+
+  // ★ 未知 → 兜底为空
+  check('未知适配度不提示', buildFitHint(undefined) === '')
+}
+
+section('更流畅的替代品')
+
+{
+  // ★ 没有替代品 → 不提示
+  check('无替代品时不提示', buildAlternativeHint(undefined) === '')
+
+  const alt = {
+    fileName: 'qwen3.5-2b-q4km.gguf',
+    sizeLabel: '2B',
+    measuredAccuracy: 80,
+    measured: true,
+    accuracyDelta: -12,
+  }
+  const hint = buildAlternativeHint(alt)
+  check('替代品给出提示', hint.length > 0)
+  check('替代品提示写出文件名', hint.includes('qwen3.5-2b-q4km.gguf'), hint)
+  check('替代品提示说明更流畅', /流畅/.test(hint), hint)
+  check('替代品提示给出准确率差', /12/.test(hint), hint)
+  // ★★★ 关键：不自动改选 —— 必须告诉用户「可以自己切换」
+  check('替代品提示保留用户选择权', /切换|自己在/.test(hint), hint)
+
+  // ★ 未实测的替代品 → 不编造准确率
+  const unmeasured = buildAlternativeHint({
+    ...alt,
+    measured: false,
+    measuredAccuracy: 60,
+  })
+  check('未实测替代品不显示百分比', !/\d+%/.test(unmeasured), unmeasured)
+  check('未实测替代品说明没数据', /没有.*实测/.test(unmeasured), unmeasured)
+}
+
+section('速度预期')
+
+{
+  // ★ 没有速度信息 → 不提示
+  check('无速度预期时不提示', buildSpeedHint(undefined) === '')
+
+  const s = { label: '流畅', detail: '秒出结果，等待时间很短', slowTps: 34, fastTps: 80 }
+  const hint = buildSpeedHint(s)
+  check('速度提示给出档位名', hint.includes('流畅'), hint)
+  check('速度提示给出体感说明', hint.includes('秒出'), hint)
+  // ★★★ 关键：不出现精确 tok/s 数字 —— 我们没在用户机器上测过
+  check('速度提示不含 tok/s 数字', !/tok\/s|\d+\.\d+/.test(hint), hint)
+}
+
+section('模型卡：下载体积 vs 运行内存')
+
+{
+  // ★★★ 核心断言：下载体积与运行内存**必须分开显示**
+  //
+  //   这是竞品调研带回来的核心修正（GPT4All 模型表）：
+  //     `Filesize 4.66 GB` | `RAM Required 8 GB`
+  //
+  //   用户看到「2.74 GB」会自然推断「跑起来就吃 2.74GB 内存」，
+  //   于是下载 8GB 模型到 8GB 电脑上 → 直接卡死。
+  check('内存需求有值时给出文案', buildMemoryHint(3.5) === '运行约需 3.5 GB 内存', buildMemoryHint(3.5))
+  check('内存需求为 undefined 时不显示', buildMemoryHint(undefined) === '')
+  check('内存需求为 NaN 时不显示', buildMemoryHint(Number.NaN) === '')
+  check('内存需求为 Infinity 时不显示', buildMemoryHint(Number.POSITIVE_INFINITY) === '')
+
+  // ★ 下载体积格式化
+  check('GB 体积格式化', formatDownloadSize(2_740_937_888) === '2.74 GB', formatDownloadSize(2_740_937_888))
+  check('MB 体积格式化', formatDownloadSize(532_517_120) === '533 MB', formatDownloadSize(532_517_120))
+  check('B 体积格式化', formatDownloadSize(512) === '512 B')
+
+  // ★★★ 副标题必须同时包含下载体积与运行内存
+  const sub = buildModelCardSubtitle({
+    sizeBytes: 2_740_937_888,
+    requiredMemoryGb: 4.0,
+    fitLevel: 'comfortable',
+  })
+  check('副标题含下载体积', sub.includes('2.74 GB'), sub)
+  check('副标题含运行内存', sub.includes('4.0 GB'), sub)
+  check('副标题含适配状态', sub.includes('流畅'), sub)
+  // ★★★ 关键：两个数字都必须在，且**不能被合成一个**
+  check(
+    '★ 下载体积与运行内存是两个独立数字',
+    sub.includes('2.74 GB') && sub.includes('4.0 GB') && sub !== '2.74 GB',
+    sub,
+  )
+
+  // ★ 没有内存信息时，只显示下载体积（不编造）
+  const subNoMem = buildModelCardSubtitle({ sizeBytes: 532_517_120 })
+  check('无内存信息时不编造', !/GB 内存/.test(subNoMem), subNoMem)
+  check('无内存信息仍显示体积', subNoMem.includes('533 MB'), subNoMem)
+
+  // ★ 三档徽标
+  check('流畅档徽标', buildFitBadge('comfortable') === '流畅')
+  check('会慢档徽标', buildFitBadge('tight') === '会慢')
+  check('跑不动档徽标', buildFitBadge('blocked') === '跑不动')
+  check('未知适配度无徽标', buildFitBadge(undefined) === '')
+
+  // ★ Blocked 的模型必须显式标出来 —— 不能让用户以为能跑
+  const blockedSub = buildModelCardSubtitle({
+    sizeBytes: 2_740_937_888,
+    requiredMemoryGb: 4.0,
+    fitLevel: 'blocked',
+  })
+  check('★ 跑不动的模型在卡上可见', blockedSub.includes('跑不动'), blockedSub)
 }
 
 // ── 汇总 ──────────────────────────────────────────────────

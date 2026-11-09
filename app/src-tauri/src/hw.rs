@@ -103,6 +103,20 @@ impl HardwareTier {
         }
     }
 
+    /// ★★ 上下文长度（每个请求实际能用的 token 数）
+    ///
+    /// ★★★ 因为 `parallel()` 恒为 1（单 slot 独占整个 KV cache 池），
+    ///   这里给的就是**每个请求的完整上下文** ——
+    ///   llama.cpp 启动时会打印 `n_ctx_slot = 4096/8192/16384`，
+    ///   与本值一致（不再有「配置 16K 实际只有 8K」的问题）。
+    ///
+    /// ★★ 为什么增强档是 16384 而不是更高：
+    ///   benchmarks.md §2.2 实测：prompt 从 56 tok 增长到 5439 tok 时，
+    ///   生成速度从 21.29 → 18.64 tok/s（衰减 12.5%）。
+    ///   16K 是「长文档能完整塞进去」与「KV cache 不至于吃掉太多内存」的平衡点。
+    ///
+    /// ★ 增强档的 KV cache 占用（16K × 单 slot）已在
+    ///   `autopilot.rs::required_memory_gb` 里计入。
     pub fn ctx_size(&self) -> u32 {
         match self {
             HardwareTier::Minimal => 4096,
@@ -111,16 +125,48 @@ impl HardwareTier {
         }
     }
 
-    /// ★ 关键：并发数直接决定 KV cache 占用
+    /// ★★★ 并发数（slot 数）—— **一律为 1**
     ///
-    /// 实测 Qwen3.5 的 KV cache 很小（0.8B 与 2B 在 ctx 4096 均为 48MiB），
-    /// 但本应用是单用户串行场景，并发只带来延迟抖动，没有吞吐收益。
+    /// ## 为什么不用 2（第十四轮竞品调研抓出来的真缺陷）
+    ///
+    /// llama.cpp 的 `--ctx-size` 是**整个 KV cache 池的总预算**，
+    /// 而 `--parallel N` 会把**这个池切成 N 份**，每 slot 只拿到 `ctx / N`：
+    ///
+    /// ```text
+    /// --ctx-size 16384 --parallel 2  →  n_ctx_slot = 8192
+    /// ```
+    ///
+    /// （llama.cpp 源码 `llama-context.cpp`：
+    ///   `cparams.n_ctx_seq = cparams.n_ctx / cparams.n_seq_max;`）
+    ///
+    /// ★★★ 所以增强档原来配的「16384 上下文 + 2 路并发」，
+    ///   **实际每个请求只有 8192 上下文** —— 上下文被白白砍半，
+    ///   而用户以为自己有 16K。
+    ///
+    /// ★★ 更糟的是**长文档场景直接失败**：
+    ///   benchmarks.md §2.2 实测 5439 tok 的 prompt 需 ~34s 预填充。
+    ///   若长文档超过 8192 token → 请求超出 slot 上下文 → 报
+    ///   `request (N tokens) exceeds the available context size (M tokens)`。
+    ///   而用户看到的报错是「上下文不够」，却**不知道自己设的明明是 16384**。
+    ///
+    /// ★★★ 而本应用**根本不需要并发**：
+    ///   编排器 `runner.ts` 是**逐步 await 的串行执行**，
+    ///   单用户单场景，一次只有一个请求在飞。
+    ///   并发 2 带来的不是吞吐收益，而是：
+    ///     - 每 slot 上下文砍半（上面的问题）
+    ///     - KV cache 占用翻倍（`--parallel` 显式指定会失去 kv_unified 共享池）
+    ///
+    /// ★★ 竞品佐证：Ollama 官方 FAQ 明确说明不指定 `--parallel` 时
+    ///   llama-server 默认开 4 slots + `kv_unified='true'`（单池共享）；
+    ///   **显式指定 `--parallel N` 反而切碎了池子**。
+    ///   本项目要的是「共享池 + 单 slot」，正是 `--parallel 1` 的形态。
+    ///
+    /// ★ 所以：全部档位一律 1。要提升吞吐应走
+    ///   「模型路由 + 按需换模型」，不是「切分上下文池」。
     pub fn parallel(&self) -> u32 {
-        match self {
-            HardwareTier::Minimal => 1,
-            HardwareTier::Standard => 1,
-            HardwareTier::Performance => 2,
-        }
+        // ★ 恒为 1 —— 见上方长注释。任何改成 2 的改动都会
+        //   同时砍半每请求上下文并让 KV cache 占用翻倍。
+        1
     }
 
     pub fn threads(&self) -> u32 {
@@ -139,6 +185,96 @@ impl HardwareTier {
             HardwareTier::Performance => "performance",
         }
     }
+
+    /// ★★★ 该档位的**速度预期**（面向小白的预估）
+    ///
+    /// ## 为什么要有这个
+    ///
+    /// 第十四轮竞品调研发现的缺口：
+    /// 用户**没法提前知道**这台机器跑起来有多快，
+    /// 只能等生成到一半才发现「怎么这么慢」。
+    ///
+    /// 竞品都做了这件事：
+    ///   - Msty：「dropping from 50 to 5 tokens/sec」（量化 → 速度对照）
+    ///   - LM Studio：加载前实时显示 tokens per second
+    ///   - LocalAI：「Increase one setting at a time」
+    ///
+    /// ★★ 但**绝不能显示一个精确的 tok/s 数字** ——
+    ///   我们没有对用户这台机器做过任何测量。
+    ///   给出「23.7 tok/s」是**编造测量结果**，
+    ///   与第十一轮「不编造数据」的原则直接冲突。
+    ///
+    /// ★★ 所以这里给出的是**档位级的速度区间**，
+    ///   区间两端来自**实测外推表**
+    ///   （docs/benchmarks.md §9.4，脚本 `scripts/estimate_laptop_speed.py`）：
+    ///
+    ///   ```text
+    ///   设备                        有效带宽   2B tok/s   4B tok/s
+    ///   i5-1240P 核显 DDR4           21 GiB/s   17.2       8.2
+    ///   R7-7840U 核显 DDR5           28 GiB/s   23.0      11.0
+    ///   U7-155H 核显 DDR5            33 GiB/s   27.1      12.9
+    ///   Apple M1 (8GB)               17 GiB/s   13.9       6.7
+    ///   Apple M2 Air                 40 GiB/s   32.8      15.7
+    ///   ```
+    ///
+    /// ★ 关键：**取全表的最慢与最快**做区间，
+    ///   这样**无论用户是核显轻薄本还是 M2 Air，区间都包住真实值** ——
+    ///   这比给一个中位数（可能两头都错）诚实得多。
+    ///
+    /// ★★ 而「快 / 中 / 慢」的三档语义直接对齐 `estimate_laptop_speed.py` 里
+    ///   已有的判定阈值（≥10 流畅 / ≥5 可用 / <5 偏慢）——
+    ///   **同一事实只有一个来源**，不另立标准。
+    pub fn speed_expectation(self) -> SpeedExpectation {
+        match self {
+            // ★ 轻量档：0.8B 在全表上是 34.0 ~ 80.0 tok/s
+            //   （17/0.50 = 34，40/0.50 = 80）—— 端点取包住真实值的方向
+            HardwareTier::Minimal => SpeedExpectation {
+                label: "流畅",
+                detail: "秒出结果，等待时间很短",
+                slow_tps: 34.0,
+                fast_tps: 80.0,
+            },
+            // ★ 标准档：2B 在全表上是 14.28... ~ 33.61... tok/s
+            //   （17/1.19 = 14.29，40/1.19 = 33.61）—— 端点取包住真实值的方向
+            HardwareTier::Standard => SpeedExpectation {
+                label: "较快",
+                detail: "大约十几秒出结果",
+                slow_tps: 14.0,
+                fast_tps: 34.0,
+            },
+            // ★ 增强档：4B 在全表上是 6.666... ~ 15.686... tok/s
+            //   ★★ 端点必须**向下/向上取到包住真实值**，
+            //   不能用四舍五入后的"好看数字"——
+            //   6.666 写成 6.7 就把最慢的 M1 排除在区间外了（断言抓到过这个）。
+            HardwareTier::Performance => SpeedExpectation {
+                label: "较快",
+                detail: "大约二十秒出结果",
+                slow_tps: 6.6,
+                fast_tps: 15.8,
+            },
+        }
+    }
+}
+
+/// ★★★ 速度预期 —— 面向小白的「会有多快」
+///
+/// ★★★ 为什么用「区间 + 档位名」而不是一个精确数字：
+///   我们**从未在用户这台机器上测量过**，
+///   给出精确 tok/s 是编造测量结果。
+///
+/// ★ 区间两端取自实测外推表的**最慢与最快设备**，
+///   保证真实值一定落在区间内。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpeedExpectation {
+    /// 速度档位名（流畅 / 较快 / 中等）
+    pub label: &'static str,
+    /// 面向小白的说明
+    pub detail: &'static str,
+    /// 慢端速度（tok/s）—— 低端笔记本实测外推值
+    pub slow_tps: f32,
+    /// 快端速度（tok/s）—— 高端笔记本实测外推值
+    pub fast_tps: f32,
 }
 
 /// ★★ 探测**当前可用**内存（GB）
@@ -543,10 +679,57 @@ mod tests {
         assert!(HardwareTier::Minimal.model_size_bytes() < 700_000_000);
     }
 
-    /// 最小档并发必须是 1 —— 8GB 机器多开会 OOM
+    /// ★★★ 并发必须**全档位恒为 1**
+    ///
+    /// ★★ 为什么不能是「最小档 1、增强档 2」：
+    ///   llama.cpp 的 `--ctx-size` 是**整个 KV cache 池的总预算**，
+    ///   `--parallel N` 把它切成 N 份 → 每 slot 只拿到 `ctx / N`。
+    ///   增强档若配 16384 + 并发 2，实际每请求只有 8192 上下文 ——
+    ///   **用户以为有 16K，实际只有 8K**，而长文档超限时
+    ///   报错还写「上下文不够」，用户完全无法自解释。
+    ///
+    /// ★ 而本应用是单用户串行编排，并发换不来吞吐，
+    ///   只会砍半上下文 + 让 KV cache 占用翻倍。
+    ///
+    /// ★ 这条断言守护的是**一个真实缺陷**，不是风格偏好。
+    ///   任何人想改成 2，先读 `hw.rs::parallel()` 的长注释。
     #[test]
-    fn minimal_tier_parallel_is_one() {
+    fn parallel_is_one_for_every_tier() {
         assert_eq!(HardwareTier::Minimal.parallel(), 1);
+        assert_eq!(HardwareTier::Standard.parallel(), 1);
+        assert_eq!(HardwareTier::Performance.parallel(), 1);
+    }
+
+    /// ★★★ ctx 与并发的**联合契约** —— 单独断言两者都不够
+    ///
+    /// ★★★ 这是第十四轮新增的关键断言：
+    ///   llama.cpp 的真实行为是 `n_ctx_slot = ctx_size / parallel`，
+    ///   所以「ctx 配多少」和「并发配多少」**必须一起断言**。
+    ///
+    ///   以前有两条独立断言：
+    ///     - `ctx_follows_tier`（ctx 跟着档位）
+    ///     - `parallel_follows_tier`（并发跟着档位）
+    ///   它们**各自都通过**，却共同构成一个错误配置：
+    ///     ctx=16384 + parallel=2 → 实际每请求 8192。
+    ///
+    /// ★★ 这就是「**断言要断言到组合行为，而不是分别断言**」：
+    ///   单独看每条都合理，合起来是错的。
+    #[test]
+    fn effective_context_per_request_is_not_silently_halved() {
+        for tier in [
+            HardwareTier::Minimal,
+            HardwareTier::Standard,
+            HardwareTier::Performance,
+        ] {
+            let ctx = tier.ctx_size();
+            let parallel = tier.parallel();
+            let effective = ctx / parallel;
+            assert_eq!(
+                effective, ctx,
+                "{tier:?}: 配置 ctx={ctx} + 并发={parallel}，\
+                 但每请求实际只有 {effective} 上下文 —— 用户以为有 {ctx}"
+            );
+        }
     }
 
     /// ctx 随档位单调递增
@@ -625,14 +808,123 @@ mod tests {
         }
     }
 
+    // ── 第十四轮：速度预期 ────────────────────────────────────
+
+    /// ★★★★ 速度区间必须**包住全部实测外推值**
+    ///
+    /// ★★★ 这条断言守护的是「不低估用户的速度」。
+    ///
+    ///   实测外推表（docs/benchmarks.md §9.4，
+    ///   脚本 `scripts/estimate_laptop_speed.py`）里每一台设备的速度
+    ///   都必须落在我们给出的区间内 ——
+    ///   **区间不是「大致范围」，是「真实值的完整包络」**。
+    ///
+    /// ★★ 如果哪天有人把 slow_tps 调高（比如想让区间看起来更乐观），
+    ///   这条断言会立刻失败 ——
+    ///   因为 i5-1240P 核显这种最弱的设备会被排除在区间外，
+    ///   于是「这台电脑很快」这句话对最需要预警的人就是假的。
+    #[test]
+    fn speed_expectation_contains_every_measured_device() {
+        // (设备名, 有效带宽 GiB/s, 2B 体积 GiB, 4B 体积 GiB)
+        // ★ 体积取自实测：Qwen3.5-2B = 1.19 GiB，Qwen3.5-4B = 2.55 GiB
+        //   （docs/benchmarks.md §10.12）
+        const DEVICES: &[(&str, f64)] = &[
+            ("i5-1240P 核显 DDR4", 21.0),
+            ("R7-7840U 核显 DDR5", 28.0),
+            ("U7-155H 核显 DDR5", 33.0),
+            ("Apple M1 (8GB)", 17.0),
+            ("Apple M2 Air", 40.0),
+        ];
+
+        // 公式：tok/s = 有效带宽 ÷ 模型体积（scripts/estimate_laptop_speed.py）
+        const SIZE_2B: f64 = 1.19;
+        const SIZE_4B: f64 = 2.55;
+        const SIZE_08B: f64 = 0.50;
+
+        for (name, bw) in DEVICES {
+            // 标准档 = 2B
+            let tps_2b = bw / SIZE_2B;
+            let std = HardwareTier::Standard.speed_expectation();
+            assert!(
+                tps_2b >= std.slow_tps as f64 && tps_2b <= std.fast_tps as f64,
+                "{name} 跑 2B 是 {tps_2b:.1} tok/s，但标准档区间是 [{}, {}] —— 真实值落在区间外",
+                std.slow_tps,
+                std.fast_tps
+            );
+
+            // 增强档 = 4B
+            let tps_4b = bw / SIZE_4B;
+            let perf = HardwareTier::Performance.speed_expectation();
+            assert!(
+                tps_4b >= perf.slow_tps as f64 && tps_4b <= perf.fast_tps as f64,
+                "{name} 跑 4B 是 {tps_4b:.1} tok/s，但增强档区间是 [{}, {}] —— 真实值落在区间外",
+                perf.slow_tps,
+                perf.fast_tps
+            );
+
+            // 轻量档 = 0.8B
+            let tps_08b = bw / SIZE_08B;
+            let min = HardwareTier::Minimal.speed_expectation();
+            assert!(
+                tps_08b >= min.slow_tps as f64 && tps_08b <= min.fast_tps as f64,
+                "{name} 跑 0.8B 是 {tps_08b:.1} tok/s，但轻量档区间是 [{}, {}] —— 真实值落在区间外",
+                min.slow_tps,
+                min.fast_tps
+            );
+        }
+    }
+
+    /// ★ 区间端点必须有序（慢端 < 快端），且不能是 0
+    #[test]
+    fn speed_expectation_bounds_are_ordered_and_positive() {
+        for tier in [
+            HardwareTier::Minimal,
+            HardwareTier::Standard,
+            HardwareTier::Performance,
+        ] {
+            let e = tier.speed_expectation();
+            assert!(e.slow_tps > 0.0, "{tier:?}: 慢端必须是正数");
+            assert!(e.fast_tps > e.slow_tps, "{tier:?}: 快端必须大于慢端");
+            assert!(!e.label.is_empty(), "{tier:?}: 必须有档位名");
+            assert!(!e.detail.is_empty(), "{tier:?}: 必须有说明文字");
+        }
+    }
+
+    /// ★★ 速度预期**不得**退化成精确数字承诺
+    ///
+    ///   我们只在**区间**和**档位名**层面说话，
+    ///   绝不出现「保证 X tok/s」这种承诺。
+    #[test]
+    fn speed_expectation_makes_no_precision_promise() {
+        for tier in [
+            HardwareTier::Minimal,
+            HardwareTier::Standard,
+            HardwareTier::Performance,
+        ] {
+            let e = tier.speed_expectation();
+            for (label, text) in [
+                ("档位名", e.label),
+                ("说明", e.detail),
+            ] {
+                assert!(
+                    !text.contains("保证") && !text.contains("一定"),
+                    "{tier:?} 的{label}「{text}」做了无法兑现的承诺"
+                );
+                assert!(
+                    !text.contains("tok/s") && !text.contains("tokens"),
+                    "{tier:?} 的{label}「{text}」不该出现技术单位 —— 面向小白"
+                );
+            }
+        }
+    }
+
     /// 模型体积必须随档位单调递增
     #[test]
     fn model_size_increases_with_tier() {
         assert!(
             HardwareTier::Minimal.model_size_bytes() < HardwareTier::Standard.model_size_bytes()
         );
-        assert!(
-            HardwareTier::Standard.model_size_bytes() < HardwareTier::Performance.model_size_bytes()
+        assert!(            HardwareTier::Standard.model_size_bytes() < HardwareTier::Performance.model_size_bytes()
         );
     }
 

@@ -187,6 +187,64 @@ pub fn lookup_model(file_name: &str) -> Option<&'static ModelProfile> {
     MODEL_CATALOG.iter().find(|m| m.file_name == file_name)
 }
 
+/// ★★★ 推断模型所属档位的**唯一公共入口**
+///
+/// 返回 `None` = **认不出大小**（文件名里没有参数量，体积也反推不出）。
+/// 调用方必须把它当成「未知」处理，**不能瞎猜一个档位**
+/// （猜错 = 8GB 机器配了 4B 模型）。
+pub fn tier_for(file_name: &str, size_bytes: u64) -> Option<HardwareTier> {
+    if let Some(known) = lookup_model(file_name) {
+        return Some(known.min_tier);
+    }
+    infer_tier(file_name, Some(size_bytes))
+}
+
+/// ★★★ 取模型档案的**唯一公共入口**
+///
+/// 这个函数存在的理由（第十四轮竞品调研带回来的硬约束）：
+///
+/// ★★ 之前有三处各自推断「一个 .gguf 文件对应什么模型档案」：
+///   ① 选型器 `Selector::select()` —— 内联的 `unwrap_or_else`
+///   ② 模型列表 `commands::list_models()` —— 需要算运行内存
+///   ③ 硬门槛判定 `reject_reason()` —— 算档位
+///
+///   三处各写一份，就会有三份**可能互相漂移**的推断逻辑。
+///   漂移的后果不是「风格不一致」，而是**自相矛盾**：
+///   选型器说「这个模型需要 4GB 内存」，模型列表说「需要 2.5GB」，
+///   用户在界面上同时看到两个数字 —— 而这两个数字来自同一台机器。
+///
+/// ★★ 所以这里定死：**档案推断只能有这一个入口**。
+///   选型器、模型列表、硬门槛判定全部走它。
+pub fn profile_for(file_name: &str, size_bytes: u64) -> ModelProfile {
+    if let Some(known) = lookup_model(file_name) {
+        // ★ `ModelProfile` 是 `Copy`（字段全是标量）→ 直接解引用复制
+        return *known;
+    }
+
+    // 库里没有 → 用统一入口推断档位构造一个临时档案
+    //
+    // ★★ 用 `infer_tier`（含体积反推通道）而不是
+    //   `infer_tier_from_name`（只看文件名）：
+    //   `phi-3.5-mini-instruct-q4_k_m.gguf` 这类文件名
+    //   不含参数量，只看文件名会判成「认不出大小」→
+    //   拒绝自动选用 → 用户下载的模型完全用不了。
+    ModelProfile {
+        // ★ 留空：临时档案没有权威文件名。
+        //   选中的必须是磁盘上的**真实路径**，不能用档案里的名字。
+        file_name: "",
+        size_label: "未知",
+        size_bytes,
+        min_tier: tier_for(file_name, size_bytes).unwrap_or(HardwareTier::Performance),
+        measured_accuracy: 60, // 未实测，给中性值
+        // ★★ 关键：这是**占位值**，不是测量结果。
+        //   展示时必须说「未实测」，不能说「实测 60%」。
+        measured: false,
+        collapses_on_schema: false, // 未实测 → 不排除它
+        known_issue: "",
+        measured_tps: 0.0,
+    }
+}
+
 /// ★ 从文件名**推断**档位（用于用户自己下载的、库里没有的模型）
 ///
 /// 兜底策略：按文件名里的参数量关键字。
@@ -561,12 +619,30 @@ impl DeviceProfile {
     ///   证不明精度。改用 f64 后由 `required_memory_has_half_gb_precision` 守护。
     pub fn required_memory_gb(&self, model: &ModelProfile) -> f64 {
         let model_gb = model.size_bytes as f64 / 1_000_000_000.0;
-        // KV cache：按档位的 ctx 估（实测 48MiB @4096 / 96MiB @8192）
-        let kv_gb = match model.min_tier {
-            HardwareTier::Minimal => 0.05,
-            HardwareTier::Standard => 0.10,
-            HardwareTier::Performance => 0.20,
-        };
+
+        // ★★★ KV cache：按**该模型实际会用的上下文长度**线性推算
+        //
+        //   实测锚点（docs/benchmarks.md §2.3）：
+        //     ctx 4096 → 48.00 MiB
+        //     ctx 8192 → 96.00 MiB
+        //   即 **每 4096 token 约 48MiB**（Qwen3.5 全系一致）。
+        //
+        // ★★ 为什么改成「按 ctx 推算」而不是按档位硬编码：
+        //   第十四轮修了并发缺陷后，`parallel` 恒为 1，
+        //   每个档位的**实际 ctx 就是 `tier.ctx_size()`**，
+        //   KV cache 占用 = 单 slot × ctx（不再被切成两份）。
+        //   硬编码 0.05/0.10/0.20 与真实配置**各走各的** ——
+        //   改了一处另一处不会跟着变，这正是「同一事实只能有一个计算入口」要防的。
+        //
+        //   现在 KV 需求直接由 `model.min_tier.ctx_size()` 推导，
+        //   与 `hw.rs::ctx_size()`（实际传给 llama-server 的值）**同源**。
+        //
+        // ★ 换算：MiB → GB 用 1024 进制（1 GiB = 1024 MiB），
+        //   而模型体积用 1000 进制（厂商标称）—— 两者刻意不同，
+        //   因为前者是操作系统意义上的内存，后者是文件大小。
+        let ctx = model.min_tier.ctx_size();
+        let kv_gb = (ctx as f64 / 4096.0) * 48.0 / 1024.0;
+
         let overhead = model_gb * 0.15 + 0.4;
         let raw = model_gb + kv_gb + overhead;
         // 向上取整到 0.5GB 粒度（保持 f64 —— 不要在这里 as u32）
@@ -609,6 +685,49 @@ impl DeviceProfile {
     ///   或者反过来 8GB 机器被判成轻量档 —— 两个方向都错。
     pub fn fits_in_memory(&self, model: &ModelProfile) -> bool {
         self.memory_headroom_gb(model) >= self.required_memory_gb(model)
+    }
+
+    /// ★★★ 三档适配判定（第十四轮新增）
+    ///
+    /// ## 判据：内存余量比
+    ///
+    /// ```text
+    /// 余量比 = (可用内存 − 模型需求) / 模型需求
+    /// ```
+    ///
+    /// ★★ 为什么用「余量比」而不是「可用内存绝对值」：
+    ///   绝对值无法跨模型比较 ——
+    ///   「还剩 3GB」对 0.8B 模型是宽裕（需求 1.5GB），
+    ///   对 4B 模型是跑不动（需求 4GB）。
+    ///   余量比是**尺度无关**的，同一个阈值对所有模型一致。
+    ///
+    /// ★★ 阈值 0.5 的含义：
+    ///   模型需求 4GB、可用 6GB → 余量比 0.5（临界）
+    ///   模型需求 4GB、可用 8GB → 余量比 1.0（宽裕）
+    ///
+    /// ★★ 为什么 0.5 是合适的阈值 —— 有实测支撑：
+    ///   benchmarks.md §2.3 实测「4B Q4_K_M 磁盘 2.5GB → 实际常驻 ~3.5GB」，
+    ///   而本公式算出 4.0GB —— **公式已含 0.4GB 固定开销与 15% 激活缓冲**。
+    ///   当余量比 ≥ 0.5 时，即使系统再多吃 0.5GB 也不会 OOM。
+    ///
+    /// ★★ 而磁盘维度**不参与**这个判定：
+    ///   磁盘不足时模型根本装不下 → 那是 `Blocked`，不是 `Tight`。
+    ///   （两个维度各自独立 —— 第十一轮已确立这条原则。）
+    pub fn fit_level(&self, model: &ModelProfile) -> FitLevel {
+        let need = self.required_memory_gb(model);
+        let avail = self.memory_headroom_gb(model);
+
+        if avail < need {
+            return FitLevel::Blocked;
+        }
+
+        // ★ 余量比 —— 尺度无关的宽裕度量
+        let headroom_ratio = (avail - need) / need.max(0.5);
+        if headroom_ratio >= 0.5 {
+            FitLevel::Comfortable
+        } else {
+            FitLevel::Tight
+        }
     }
 }
 
@@ -666,7 +785,89 @@ pub struct BlockedInfo {
     pub message: String,
 }
 
-/// 选型结果
+/// ★★★ 适配档位 —— 「这台电脑跑这个模型，是宽裕 / 紧张 / 跑不动」
+///
+/// ★★★ 为什么不能只有 `can_run: bool`（第十四轮竞品调研抓出来的缺口）
+///
+/// 竞品全都用**三档语义**而不是布尔值：
+///   - Jan：`Fits` / `May be slow` / `Won't fit`
+///     （官方原文："Each model shows a colored fit pill — Fits, May be slow,
+///     or Won't fit — based on your hardware."）
+///   - LM Studio：`Full GPU Offload Possible` /
+///     `Partial GPU Offload Possible` / `Likely too large for this machine`
+///   - AnythingLLM：`Fastest` / `Balanced` / `Most capable`
+///
+/// ★★ 而本项目原来只有 `can_run: true/false` ——
+///   后果是「4B 在 16GB 机器上」和「4B 在 8GB 机器上」**显示完全一样**。
+///   但前者是流畅运行（50 tok/s），后者是**勉强能跑、速度不可用**
+///   （benchmarks.md §2.3 实测：8GB 跑 4B 只是「勉强」）。
+///
+/// ★★ 对用户来说，「能跑」不是有用信息 ——
+///   他真正要知道的���「**要等多久**」，
+///   而「等 4 秒」和「等 40 秒」是完全不同的体验。
+///
+/// ★★★ 而「能跑但很慢」是**最危险的中间态**：
+///   它比「跑不动」更糟 —— 用户以为一切正常，
+///   实际上每次等 30 秒，然后以为软件卡死了。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FitLevel {
+    /// ★ 宽裕 —— 跑得动而且快
+    Comfortable,
+    /// ★ 紧张 —— 跑得动但会明显变慢
+    Tight,
+    /// ★ 跑不动
+    Blocked,
+}
+
+impl FitLevel {
+    /// 面向小白的中文名
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            FitLevel::Comfortable => "运行流畅",
+            FitLevel::Tight => "能跑但会慢",
+            FitLevel::Blocked => "跑不动",
+        }
+    }
+}
+
+/// ★★★ 更流畅的替代品 —— 用户自己在「更准」与「更快」之间做选择
+///
+/// ★★★ 为什么要有这个类型（第十四轮竞品调研）：
+///
+///   典型场景：16GB 机器，可用内存 7GB。
+///     - 4B（92%）→ 需求 4GB，余量 1GB → **能跑但会慢**
+///     - 2B（80%）→ 需求 2GB，余量 3GB → **运行流畅**
+///
+///   ★★ 这时候正确的产品行为**不是**自动改选 2B ——
+///     准确率差 12 个百分点，那是**产品决策**，不是技术必然。
+///     自动降级会让用户白白损失准确率，而且**不知情**。
+///
+///   ★★ 但也不能什么都不说：
+///     用户只看到「已选择 4B」，不知道「其实还能换个更快的」。
+///
+///   ★★ 所以两边都做：
+///     1. 保持**准确率优先**选型（不自动牺牲 12pp）
+///     2. 把更流畅的替代品**主动告诉用户**
+///
+///   这与 Msty 的 `Truncate Middle` 是同一种思路 ——
+///   **保质降级 + 给用户选择权，而不是替他决定。**
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComfortableAlternative {
+    /// 替代品的文件名
+    pub file_name: String,
+    /// 替代品的参数量级标签
+    pub size_label: String,
+    /// 替代品的准确率（百分比）
+    pub measured_accuracy: u8,
+    /// ★ 这个准确率是实测得来的吗
+    pub measured: bool,
+    /// 与当前选择的准确率差（百分点）—— 负数表示更准
+    pub accuracy_delta: i32,
+}
+
+/// ★★★ 选型结果
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Selection {
@@ -690,6 +891,34 @@ pub struct Selection {
     pub rejected: Vec<RejectedModel>,
     /// ★ 健康预检是否通过
     pub can_run: bool,
+    /// ★★★ 三档适配判定（第十四轮新增）
+    ///
+    /// ★★★ 为什么在 `can_run` 之外还要有它：
+    ///   `can_run` 只能回答「跑不跑得动」，
+    ///   回答不了「**要等多久**」——
+    ///   而后者才是用户真正关心的。
+    ///
+    /// ★ 二值 + 一个附加提示（`limiting_factor`）仍然不够：
+    ///   16GB 机器跑 4B（流畅，50 tok/s）和
+    ///   8GB 机器跑 4B（勉强，6.7 tok/s）都只是 `can_run: true`，
+    ///   用户看到的是同一句话 —— 但实际体验差 7 倍。
+    pub fit_level: FitLevel,
+    /// ★★★ 更流畅的替代品（可选）—— 当选中项只是「能跑但会慢」时给出
+    ///
+    /// ★★★ 为什么有这个字段（第十四轮）：
+    ///   选中 4B（92%）但内存余量只够「勉强」时，
+    ///   候选里往往还有一个 2B（80%）能跑得很流畅。
+    ///
+    ///   ★★ 为什么不**自动**改选那个更小的：
+    ///     准确率是本产品的核心价值 ——
+    ///     4B(92%) 与 2B(80%) 差 12 个百分点，
+    ///     为了「流畅几秒」牺牲 12pp 是**产品决策**，不是技术必然。
+    ///     自动降级会让用户白白损失准确率却不知情。
+    ///
+    ///   ★★ 所以：**保持准确率优先选型**，但把替代品**明确告诉用户**，
+    ///     让用户自己决定要「更准」还是「更快」。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub comfortable_alternative: Option<ComfortableAlternative>,
     /// 预检不通过的原因（用户可操作）
     pub blocked_reason: String,
     /// ★★★ 结构化的阻塞信息（可选）—— 前端据此分别渲染内存/磁盘提示
@@ -792,30 +1021,10 @@ impl<'a> Selector<'a> {
             }
 
             // 通过硬门槛的，取档案
+            // ★★ 走**唯一公共入口** `profile_for`，
+            //   不在这里另写一份推断逻辑（见该函数的长注释）。
+            let profile = profile_for(file_name, *size_bytes);
             let known = lookup_model(file_name).copied();
-            let profile = known.unwrap_or_else(|| {
-                // 库里没有 → 用统一入口推断档位构造一个临时档案
-                //
-                // ★★ 用 `infer_tier`（含体积反推通道）而不是
-                //   `infer_tier_from_name`（只看文件名）：
-                //   `phi-3.5-mini-instruct-q4_k_m.gguf` 这类文件名
-                //   不含参数量，只看文件名会判成「认不出大小」→
-                //   拒绝自动选用 → 用户下载的模型完全用不了。
-                ModelProfile {
-                    file_name: "",
-                    size_label: "未知",
-                    size_bytes: *size_bytes,
-                    min_tier: infer_tier(file_name, Some(*size_bytes))
-                        .unwrap_or(HardwareTier::Performance),
-                    measured_accuracy: 60, // 未实测，给中性值
-                    // ★★ 关键：这是**占位值**，不是测量结果。
-                    //   展示时必须说「未实测」，不能说「实测 60%」。
-                    measured: false,
-                    collapses_on_schema: false, // 未实测 → 不排除它
-                    known_issue: "",
-                    measured_tps: 0.0,
-                }
-            });
 
             // ★ 已实测且会塌陷的模型直接排除
             //
@@ -874,7 +1083,7 @@ impl<'a> Selector<'a> {
         // ★ 为什么要先收集再决定：
         //   「找到第一个就 return」会让排在后面的候选**凭空消失** ——
         //   既没被选中，也不在排除列表里，用户完全不知道自己下过的模型被无视了。
-        let mut runnable: Vec<(String, ModelProfile, u64)> = Vec::new();
+        let mut runnable: Vec<(String, ModelProfile, u64, FitLevel)> = Vec::new();
 
         // ── 选第一个可跑的 ────────────────────────────────────
         //
@@ -943,11 +1152,19 @@ impl<'a> Selector<'a> {
             //
             // ★ 所以：先记下「这个能跑」，继续评估剩下的，
             //   把没选中的候选**按原因**补进排除列表，最后统一返回。
-            runnable.push((file_name.clone(), profile.clone(), *size));
+            //
+            // ★★ 第十四轮新增：同时记下**适配档位**，
+            //   因为「能跑」和「跑得流畅」是两件事。
+            runnable.push((
+                file_name.clone(),
+                profile.clone(),
+                *size,
+                self.device.fit_level(profile),
+            ));
         }
 
         // ── 有能跑的 → 取准确率最高的那个 ────────────────────
-        if let Some((file_name, profile, size)) = runnable.first() {
+        if let Some((file_name, profile, size, fit)) = runnable.first() {
             // ★★ 降级说明用 `ceiling` 比较，不是 `device_tier`：
             //   `device_tier` 会因当前内存紧张而下降，
             //   那时候用户其实**拿到了这个机器能跑的最好模型**，
@@ -971,7 +1188,7 @@ impl<'a> Selector<'a> {
             //   统一写「也能跑，但 X 的准确率更高」既啰嗦，
             //   又暗示「你下的这个模型性能差」——
             //   实际只是我们默认选了实测最准的那个。
-            for (other_name, other_profile, other_size) in runnable.iter().skip(1) {
+            for (other_name, other_profile, other_size, other_fit) in runnable.iter().skip(1) {
                 let reason = if !other_profile.measured {
                     // ★ 候选本身没实测过 —— 说清楚「没数据」而不是「更差」
                     format!(
@@ -994,6 +1211,7 @@ impl<'a> Selector<'a> {
                     )
                 };
                 let _ = other_size;
+                let _ = other_fit;
                 rejected.push(RejectedModel {
                     file_name: other_name.clone(),
                     reason,
@@ -1018,6 +1236,13 @@ impl<'a> Selector<'a> {
                 degraded_note: degraded,
                 rejected,
                 can_run: true,
+                // ★★★ 三档适配 —— 「能跑」与「跑得流畅」是两件事
+                fit_level: *fit,
+                // ★★★ 当选中项只是「能跑但会慢」时，找出更流畅的替代品告诉用户
+                comfortable_alternative: Self::comfortable_alternative(
+                    profile,
+                    &runnable,
+                ),
                 blocked_reason: String::new(),
                 blocked: None,
                 // ★★★ 带上「上限被什么卡住」——
@@ -1087,6 +1312,10 @@ impl<'a> Selector<'a> {
                         .to_string(),
                     rejected,
                     can_run: false,
+                    // ★ 全部候选都跑不动 → 必然是 Blocked
+                    fit_level: FitLevel::Blocked,
+                    // ★ 全部跑不动 → 没有「更流畅的替代品」可言
+                    comfortable_alternative: None,
                     blocked_reason: blocked.message.clone(),
                     blocked: Some(blocked),
                     limiting_factor: Self::limiting_factor(disk_blocked, mem_blocked),
@@ -1102,6 +1331,10 @@ impl<'a> Selector<'a> {
                 degraded_note: String::new(),
                 rejected,
                 can_run: false,
+                // ★ 一个模型都没有 → 必然是 Blocked
+                fit_level: FitLevel::Blocked,
+                // ★ 没有模型 → 没有替代品
+                comfortable_alternative: None,
                 blocked_reason:
                     "模型文件夹里没有 .gguf 文件。\n→ 请下载一个模型（推荐 Qwen3.5 系列）后再试。"
                         .to_string(),
@@ -1149,6 +1382,57 @@ impl<'a> Selector<'a> {
         viable
             .iter()
             .any(|(_, profile, _)| !device.fits_in_memory(profile))
+    }
+
+    /// ★★★ 找出「更流畅的替代品」（第十四轮新增）
+    ///
+    /// ## 触发条件
+    ///
+    /// 只有当**选中项本身是 `Tight`**（能跑但会慢）时才有意义。
+    /// 选中项已经 `Comfortable` → 没有更流畅的选项，返回 `None`。
+    ///
+    /// ## 挑选规则
+    ///
+    /// 在所有 `Comfortable` 的候选里，选**准确率最高**的那个 ——
+    /// 即「在保证流畅的前提下，最准的那个」。
+    ///
+    /// ★★ 为什么不是选最流畅/最小的：
+    ///   替代品本身就是「牺牲一点准确率换流畅」，
+    ///   那就应当在替代品集合里**尽可能准**，
+    ///   把牺牲幅度降到最小。
+    ///
+    /// ★★ 为什么不要求替代品一定**更小**：
+    ///   理论上更流畅的模型通常更小，但内存余量受总量影响，
+    ///   不做这个假设更稳妥 —— 只要求它 `Comfortable` 且不是当前选中项。
+    fn comfortable_alternative(
+        chosen: &ModelProfile,
+        runnable: &[(String, ModelProfile, u64, FitLevel)],
+    ) -> Option<ComfortableAlternative> {
+        // ★ 只有「当前选中项是 Tight」时才需要给替代品
+        let chosen_fit = runnable
+            .iter()
+            .find(|(_, p, _, _)| p.file_name == chosen.file_name)
+            .map(|(_, _, _, f)| *f)?;
+        if chosen_fit != FitLevel::Tight {
+            return None;
+        }
+
+        // ★ 在「流畅」的候选里选准确率最高的
+        let best = runnable
+            .iter()
+            .filter(|(_, _, _, f)| *f == FitLevel::Comfortable)
+            .filter(|(_, p, _, _)| p.file_name != chosen.file_name)
+            .max_by_key(|(_, p, _, _)| p.measured_accuracy)?;
+
+        let (_, p, _, _) = best;
+        Some(ComfortableAlternative {
+            file_name: p.file_name.to_string(),
+            size_label: p.size_label.to_string(),
+            measured_accuracy: p.measured_accuracy,
+            measured: p.measured,
+            // ★ 负数 = 更准；正数 = 更差
+            accuracy_delta: p.measured_accuracy as i32 - chosen.measured_accuracy as i32,
+        })
     }
 
     /// ★★★ 生成结构化的阻塞信息（内存 / 磁盘 / 两者）
@@ -1310,17 +1594,15 @@ impl<'a> Selector<'a> {
         ceiling: HardwareTier,
     ) -> Option<String> {
         // 档位门槛（体验上限）
-        let model_tier = match lookup_model(file_name) {
-            Some(p) => p.min_tier,
-            None => match infer_tier(file_name, Some(size_bytes)) {
-                Some(t) => t,
-                None => {
-                    return Some(
-                        "无法判断模型大小（文件名里没有参数量，也无法从体积反推），为安全起见先不自动选用"
-                            .to_string(),
-                    )
-                }
-            },
+        // ★★ 走**唯一公共入口** `tier_for`，不另写一份推断。
+        let model_tier = match tier_for(file_name, size_bytes) {
+            Some(t) => t,
+            None => {
+                return Some(
+                    "无法判断模型大小（文件名里没有参数量，也无法从体积反推），为安全起见先不自动选用"
+                        .to_string(),
+                )
+            }
         };
 
         if model_tier > ceiling {
@@ -2431,5 +2713,236 @@ mod tests {
             "两个解法都要写清楚：{}",
             s.blocked_reason
         );
+    }
+
+    // ── 第十四轮：三档适配判定 ───────────────────────────────
+
+    /// ★★★★ 三档适配必须有**中间档** —— 二值会丢掉最重要的信息
+    ///
+    /// ★★★ 这条断言守护的是**竞品调研发现的真实缺口**：
+    ///   竞品全都用三档（Jan 的 `Fits`/`May be slow`/`Won't fit`），
+    ///   而本项目原来只有 `can_run: bool`。
+    ///
+    /// ★★ 缺了中间档的后果：
+    ///   16GB 机器跑 4B（流畅，50 tok/s）与
+    ///   8GB 机器跑 4B（勉强，6.7 tok/s）
+    ///   在二值模型里**完全一样** —— 但体验差 7 倍。
+    ///
+    /// ★★ 而「能跑但很慢」比「跑不动」更危险：
+    ///   用户以为一切正常，实际每次等 30 秒，然后以为软件卡死了。
+    #[test]
+    fn fit_level_has_a_meaningful_middle_grade() {
+        // ★ 可用 5GB：4B 需求 4.0GB，扣 1GB 余量后剩 4GB → 余量比 0.0 → Tight
+        //   （余量比 = (可用−需求)/需求 = (4−4)/4 = 0）
+        let d = device(16, 5, 100);
+
+        let p4 = lookup_model("qwen3.5-4b-q4km.gguf").unwrap();
+        let fit4 = d.fit_level(p4);
+
+        // 0.8B 需求 1.5GB、轻量档不扣余量 → 可用 5GB → 余量比 (5−1.5)/1.5 = 2.3 → 宽裕
+        let p08 = lookup_model("qwen3.5-0.8b-q4km.gguf").unwrap();
+        let fit08 = d.fit_level(p08);
+
+        assert_eq!(
+            fit4,
+            FitLevel::Tight,
+            "4B 在可用 5GB 下：需求 4.0GB，扣余量后 4GB，余量比 0.0 —— 刚好够跑但没有余量"
+        );
+        assert_eq!(
+            fit08,
+            FitLevel::Comfortable,
+            "0.8B 需求 1.5GB、可用 5GB，余量比 2.3 —— 宽裕"
+        );
+        assert_ne!(
+            fit4, fit08,
+            "★ 三档必须能区分「同样能跑」但余量不同的两个候选 —— \
+             二值模型做不到这一点"
+        );
+    }
+
+    /// ★ 跑不动时必须是 Blocked，且与 `can_run` 一致
+    #[test]
+    fn fit_level_blocked_matches_can_run() {
+        let d = device(16, 2, 100);
+        let p4 = lookup_model("qwen3.5-4b-q4km.gguf").unwrap();
+        assert_eq!(d.fit_level(p4), FitLevel::Blocked);
+        assert!(!d.fits_in_memory(p4), "fit_level 与 fits_in_memory 必须一致");
+    }
+
+    /// ★★★ 选型结果必须**带上**适配档位，且与实际内存状况一致
+    #[test]
+    fn selection_reports_fit_level() {
+        let avail = models(&[
+            ("qwen3.5-0.8b-q4km.gguf", 532_517_120),
+            ("qwen3.5-4b-q4km.gguf", 2_740_937_888),
+        ]);
+
+        // ── 内存充裕 → 选 4B，且是宽裕 ──
+        let s = Selector::new(&avail, device(32, 24, 100)).select();
+        assert_eq!(s.file_name, "qwen3.5-4b-q4km.gguf");
+        assert_eq!(
+            s.fit_level,
+            FitLevel::Comfortable,
+            "32GB 机器可用 24GB，跑 4B 应该很宽裕"
+        );
+
+        // ── 内存紧张 → 选 4B，但只能是 Tight ──
+        //   可用 5GB → 扣 1GB 余量后 4GB，需求 4.0GB → 余量比 0.0 → Tight
+        let s2 = Selector::new(&avail, device(16, 5, 100)).select();
+        assert_eq!(s2.file_name, "qwen3.5-4b-q4km.gguf");
+        assert_eq!(
+            s2.fit_level,
+            FitLevel::Tight,
+            "16GB 机器可用 5GB，跑 4B 需求 4GB —— 余量为零，是「能跑但会慢」"
+        );
+        assert!(s2.can_run, "Tight 档仍然是可以跑的");
+    }
+
+    /// ★★★★ 选中「能跑但会慢」时，必须给出**更流畅的替代品**
+    ///
+    /// ★★★ 这条断言守护的是产品决策的完整性：
+    ///   既不能**自动**牺牲准确率改选小模型，
+    ///   也不能对「其实有更快的选择」**一言不发**。
+    #[test]
+    fn tight_selection_offers_a_comfortable_alternative() {
+        let avail = models(&[
+            ("qwen3.5-0.8b-q4km.gguf", 532_517_120),
+            ("qwen3.5-2b-q4km.gguf", 1_280_835_840),
+            ("qwen3.5-4b-q4km.gguf", 2_740_937_888),
+        ]);
+
+        // 16GB / 可用 5GB → 4B 是 Tight，2B 是 Comfortable
+        let s = Selector::new(&avail, device(16, 5, 100)).select();
+
+        assert_eq!(s.file_name, "qwen3.5-4b-q4km.gguf");
+        assert_eq!(s.fit_level, FitLevel::Tight);
+
+        let alt = s
+            .comfortable_alternative
+            .expect("★ 选中 Tight 项时必须给出更流畅的替代品");
+
+        assert_eq!(
+            alt.file_name, "qwen3.5-2b-q4km.gguf",
+            "替代品应是流畅档里最准的那个"
+        );
+        assert!(alt.measured, "替代品来自知识库 → 是实测数据");
+        assert!(
+            alt.accuracy_delta < 0,
+            "替代品准确率必然更低（当前 {}，替代 {}）",
+            s.measured_accuracy,
+            alt.measured_accuracy
+        );
+        assert_eq!(
+            alt.accuracy_delta,
+            alt.measured_accuracy as i32 - s.measured_accuracy as i32,
+            "准确率差必须是真实差值，不能编造"
+        );
+    }
+
+    /// ★ 选中项已经宽裕时，**不**给替代品（没有更流畅的选项）
+    #[test]
+    fn comfortable_selection_has_no_alternative() {
+        let avail = models(&[
+            ("qwen3.5-0.8b-q4km.gguf", 532_517_120),
+            ("qwen3.5-4b-q4km.gguf", 2_740_937_888),
+        ]);
+        let s = Selector::new(&avail, device(32, 24, 100)).select();
+        assert_eq!(s.fit_level, FitLevel::Comfortable);
+        assert!(
+            s.comfortable_alternative.is_none(),
+            "★ 已经是宽裕档了，不该再提「更流畅的替代」"
+        );
+    }
+
+    /// ★ 全部跑不动时，适配档位必须是 Blocked 且没有替代品
+    #[test]
+    fn blocked_selection_has_no_alternative() {
+        let avail = models(&[("qwen3.5-4b-q4km.gguf", 2_740_937_888)]);
+        let s = Selector::new(&avail, device(4, 1, 100)).select();
+        assert_eq!(s.fit_level, FitLevel::Blocked);
+        assert!(
+            s.comfortable_alternative.is_none(),
+            "★ 都跑不动了，不该提替代品"
+        );
+    }
+
+    /// ★★★★★ 档案推断**只有一个入口** —— 选型器与模型列表必须看到同一份
+    ///
+    /// ★★★ 这条断言守护第十四轮最重要的一条结构性约束：
+    ///   「同一事实只能有一个计算入口」。
+    ///
+    /// ★★ 如果哪天有人为了图方便，在 `commands::list_models` 里
+    ///   又手写了一份「体积 → 档位」的推断，
+    ///   这条测试**不会**立刻失败 —— 但它会让漂移变得可被发现：
+    ///   `profile_for` 返回的档案，与选型器实际用于排序的档案，
+    ///   必须是同一份（大小、档位、准确率标记全部一致）。
+    #[test]
+    fn profile_for_is_the_single_source_of_truth() {
+        // 库内的模型
+        let known = profile_for("qwen3.5-4b-q4km.gguf", 2_740_937_888);
+        let catalog = lookup_model("qwen3.5-4b-q4km.gguf").unwrap();
+        assert_eq!(known.min_tier, catalog.min_tier);
+        assert_eq!(known.measured_accuracy, catalog.measured_accuracy);
+        assert_eq!(known.measured, catalog.measured);
+        assert_eq!(known.size_bytes, catalog.size_bytes);
+
+        // 库外的模型 → 走体积反推，且**必须标未实测**
+        let unknown = profile_for("phi-3.5-mini-instruct-q4_k_m.gguf", 2_390_000_000);
+        assert!(
+            !unknown.measured,
+            "★ 库外模型不能标成已实测 —— 否则界面会说「实测 60%」"
+        );
+        assert_eq!(unknown.file_name, "", "临时档案没有权威文件名");
+        assert_eq!(
+            unknown.size_bytes, 2_390_000_000,
+            "★ 但体积必须是磁盘上的真实体积"
+        );
+        assert_eq!(
+            unknown.min_tier,
+            HardwareTier::Performance,
+            "★ phi-3.5-mini（3.8B）按体积反推应为增强档 —— 与既有推断一致"
+        );
+
+        // ★ 同一输入必须永远得到同一结果（无隐藏状态）
+        assert_eq!(
+            profile_for("phi-3.5-mini-instruct-q4_k_m.gguf", 2_390_000_000),
+            unknown,
+            "★ 档案推断必须是纯函数"
+        );
+    }
+
+    /// ★★★★ 档位推断也只有一个入口 —— 硬门槛判定与档案推断必须一致
+    ///
+    /// ★★ `reject_reason` 用 `tier_for` 判档位，
+    ///   `profile_for` 用 `tier_for` 填档案 ——
+    ///   两者必须给出**同一个档位**。
+    ///
+    ///   不一致的后果：某个模型在「硬门槛」阶段被放行，
+    ///   但档案里却记着更高的档位 → 运行时参数（ctx）按错档位给。
+    #[test]
+    fn tier_for_and_profile_for_agree_on_tier() {
+        for (name, size) in [
+            ("qwen3.5-0.8b-q4km.gguf", 532_517_120u64),
+            ("qwen3.5-2b-q4km.gguf", 1_280_835_840),
+            ("qwen3.5-4b-q4km.gguf", 2_740_937_888),
+            ("phi-3.5-mini-instruct-q4_k_m.gguf", 2_390_000_000),
+            ("mystery.gguf", 900_000_000),
+        ] {
+            match tier_for(name, size) {
+                Some(t) => {
+                    assert_eq!(
+                        profile_for(name, size).min_tier,
+                        t,
+                        "★ {name}：档位推断与档案推断不一致"
+                    );
+                }
+                None => {
+                    assert!(
+                        tier_for(name, size).is_none(),
+                        "★ {name}：认不出大小必须是稳定结论"
+                    );
+                }
+            }
+        }
     }
 }

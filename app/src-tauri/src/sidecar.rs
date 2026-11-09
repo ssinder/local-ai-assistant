@@ -560,17 +560,46 @@ mod tests {
         assert_eq!(arg_value(&args, "--host"), Some("127.0.0.1"));
     }
 
-    /// ★★ 并发数必须跟着档位走 —— 8GB 机器多开会 OOM
+    /// ★★★★ 并发数必须**恒为 1** —— 不是「跟着档位走」
+    ///
+    /// ## 这条断言的来历（第十四轮）
+    ///
+    /// 第一版写的是「并发跟着档位走」：
+    ///   Minimal=1, Standard=1, **Performance=2**
+    ///
+    /// 看起来合理（高性能机器多开一路），但**在 llama.cpp 上是错的**：
+    /// `--ctx-size` 是**整个 KV cache 池的总预算**，
+    /// `--parallel N` 把它切成 N 份，每 slot 只拿到 `ctx / N`：
+    ///
+    /// ```text
+    /// --ctx-size 16384 --parallel 2  →  n_ctx_slot = 8192
+    /// ```
+    ///
+    /// ★★ 后果：增强档用户以为有 16K 上下文，实际只有 8K。
+    ///   长文档超过 8192 token 直接失败，报错说「上下文不够」，
+    ///   而用户明明配的是 16384 —— **这个错误无法自解释**。
+    ///
+    /// ★★ 而本应用是**单用户串行**编排（runner.ts 逐步 await），
+    ///   并发 2 换不来任何吞吐，只换来上下文砍半 + KV cache 占用翻倍。
+    ///
+    /// ★ 所以现在全部档位一律 1，ctx 给足。
+    ///   这条断言就是防止有人改回 2 —— 它守护的是一个**真实缺陷**，
+    ///   不是风格偏好。
     #[test]
-    fn parallel_follows_tier() {
-        let minimal = build_llama_args(&cfg_for(HardwareTier::Minimal));
-        assert_eq!(arg_value(&minimal, "--parallel"), Some("1"));
-
-        let standard = build_llama_args(&cfg_for(HardwareTier::Standard));
-        assert_eq!(arg_value(&standard, "--parallel"), Some("1"));
-
-        let perf = build_llama_args(&cfg_for(HardwareTier::Performance));
-        assert_eq!(arg_value(&perf, "--parallel"), Some("2"));
+    fn parallel_is_always_one() {
+        for tier in [
+            HardwareTier::Minimal,
+            HardwareTier::Standard,
+            HardwareTier::Performance,
+        ] {
+            let args = build_llama_args(&cfg_for(tier));
+            assert_eq!(
+                arg_value(&args, "--parallel"),
+                Some("1"),
+                "{tier:?} 的并发必须是 1 —— \
+                 --parallel N 会把 --ctx-size 切成 ctx/N，每请求上下文只剩一半"
+            );
+        }
     }
 
     /// ctx 必须跟着档位走

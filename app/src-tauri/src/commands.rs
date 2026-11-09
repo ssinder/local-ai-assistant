@@ -65,6 +65,12 @@ pub struct HardwareProfile {
     ///   （「体验上限 ∩ 当前可行性」），所以前端必须能拿到它 ——
     ///   否则用户看到档位变了却不知道为什么变。
     pub available_memory_gb: u32,
+    /// ★★★ 速度预期（第十四轮新增）
+    ///
+    /// ★ 与 `DeviceReport::speed` 是**同一个来源** ——
+    ///   `tier.speed_expectation()`，
+    ///   两个入口（`detect_hardware` / `autoconfigure`）显示一致。
+    pub speed: crate::hw::SpeedExpectation,
 }
 
 /// 探测硬件并给出模型档位建议
@@ -114,6 +120,8 @@ pub fn detect_hardware() -> Result<HardwareProfile, String> {
         // ★★★ 当前可用内存 —— 前端要显示它，
         //   而且它必须与自动配置报告里的数字**一致**
         available_memory_gb: device.available_memory_gb,
+        // ★★★ 速度预期 —— 与 `autoconfigure` 的 DeviceReport 同源
+        speed: tier.speed_expectation(),
     })
 }
 
@@ -179,6 +187,47 @@ pub struct DeviceReport {
     pub tier_desc: String,
     /// 该档位能到的实测准确率
     pub measured_accuracy_percent: u8,
+    /// ★★★ 速度预期（第十四轮新增）
+    ///
+    /// ★★★ 为什么要有它：
+    ///   用户无法提前知道这台机器跑起来有多快，
+    ///   只能等生成到一半才发现「怎么这么慢」。
+    ///   竞品全都做了这件事（LM Studio 显示 tokens/s、
+    ///   Msty 给出「50 → 5 tok/s」的量化对照）。
+    ///
+    /// ★★ 但绝不给精确数字 —— 我们没在用户这台机器上测量过，
+    ///   给出「23.7 tok/s」是编造测量结果。
+    ///   所以给的是**区间 + 档位名**，区间两端取自实测外推表的极值，
+    ///   保证真实值一定落在区间内。
+    pub speed: crate::hw::SpeedExpectation,
+}
+
+/// ★★★ 探测当前设备画像 —— **唯一的探测入口**
+///
+/// ★★ 为什么必须抽成函数：
+///   `autoconfigure` 和 `list_models` 都需要设备画像，
+///   而两者必须看到**同一份**数据 ——
+///   否则用户在「自动配置」页面看到 16GB 档，
+///   在「模型列表」页面看到同一台机器却是 8GB 档。
+///
+///   这就是「同一事实只能有一个计算入口」。
+fn detect_device_profile() -> DeviceProfile {
+    let total_memory_gb = crate::sidecar::total_memory_gb();
+    let available_memory_gb = crate::hw::safe_available_memory_gb(total_memory_gb);
+    let backend = crate::sidecar::detect_backend();
+    let free_disk_gb = free_disk_gb().unwrap_or(0);
+
+    DeviceProfile {
+        total_memory_gb,
+        available_memory_gb,
+        cpu_cores: cpu_cores(),
+        free_disk_gb,
+        backend,
+        // ★ 后端「可用」= 检测到了它。
+        //   更严格的判断（二进制是否存在 + 是否被编译进去）需要查 sidecar 资源目录，
+        //   留待 sidecar 真正启动时再校验 —— 那时才有确切信息。
+        backend_usable: true,
+    }
 }
 
 /// ★★★ 一键自动配置 —— 检测设备 → 扫描模型 → 自动选型
@@ -201,22 +250,11 @@ pub struct DeviceReport {
 #[tauri::command]
 pub fn autoconfigure(dir: String) -> Result<AutoConfigureResult, String> {
     // ── 1. 探测设备 ──────────────────────────────────────────
-    let total_memory_gb = crate::sidecar::total_memory_gb();
-    let available_memory_gb = crate::hw::safe_available_memory_gb(total_memory_gb);
-    let backend = crate::sidecar::detect_backend();
-    let free_disk_gb = free_disk_gb().unwrap_or(0);
-
-    let device = DeviceProfile {
-        total_memory_gb,
-        available_memory_gb,
-        cpu_cores: cpu_cores(),
-        free_disk_gb,
-        backend,
-        // ★ 后端「可用」= 检测到了它。
-        //   更严格的判断（二进制是否存在 + 是否被编译进去）需要查 sidecar 资源目录，
-        //   留待 sidecar 真正启动时再校验 —— 那时才有确切信息。
-        backend_usable: true,
-    };
+    let device = detect_device_profile();
+    let total_memory_gb = device.total_memory_gb;
+    let available_memory_gb = device.available_memory_gb;
+    let backend = device.backend;
+    let free_disk_gb = device.free_disk_gb;
 
     // ── 2. 扫描模型目录 ──────────────────────────────────────
     let models = list_models(dir.clone())?;
@@ -247,6 +285,8 @@ pub fn autoconfigure(dir: String) -> Result<AutoConfigureResult, String> {
             tier_name: crate::autopilot::tier_display_name(tier).to_string(),
             tier_desc: tier_description(tier).to_string(),
             measured_accuracy_percent: tier.measured_accuracy_percent(),
+            // ★★★ 速度预期 —— 前端要显示「大概会有多快」
+            speed: tier.speed_expectation(),
         },
         known_model: crate::autopilot::lookup_model(&selection.file_name).is_some(),
         selection,
@@ -317,14 +357,50 @@ fn cpu_cores() -> u32 {
 pub struct ModelFile {
     pub name: String,
     pub path: String,
+    /// ★ 下载体积（字节）—— 文件在磁盘上占多大
     pub size_bytes: u64,
     /// SHA-256（可选，读取大文件耗时长，只在需要时算）
     pub sha256: Option<String>,
     /// 是否通过完整性校验
     pub verified: Option<bool>,
+    /// ★★★ 运行时需要多少内存（GB）—— 第十四轮新增
+    ///
+    /// ★★★ 为什么必须与 `size_bytes` **分开列**（竞品调研的核心发现）：
+    ///   GPT4All 官方模型表就是两列：
+    ///     `Filesize 4.66 GB`  |  `RAM Required 8 GB`
+    ///
+    /// ★★ 绝大多数用户会以为「模型多大就吃多少内存」——
+    ///   于是下载了 8GB 的模型，在 8GB 内存的电脑上直接卡死。
+    ///   实测（本项目）：4B Q4_K_M 磁盘 2.74GB，实际常驻约 3.5GB。
+    ///
+    /// ★★ localai.computer 的告诫值得直接抄：
+    ///   「A positive remainder is space for overhead,
+    ///     not a certification that a workload will run.」
+    ///   —— 有余量 ≠ 一定能跑。
+    ///
+    /// ★ 为 `None` 表示「认不出这个模型的大小」（无法估算）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub required_memory_gb: Option<f64>,
+    /// ★★★ 三档适配状态 —— 第十四轮新增
+    ///
+    /// ★ 对标 Jan 的 `Fits` / `May be slow` / `Won't fit`：
+    ///   用户在选模型之前就该知道「这个在我这台电脑上会怎样」。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fit_level: Option<crate::autopilot::FitLevel>,
 }
 
 /// 扫描模型目录
+///
+/// ★★★ 第十四轮改造：**不再让前端传 `device`**。
+///
+/// ★★ 为什么改掉「前端传设备画像」这个设计：
+///   前端传参意味着**前端能伪造**设备画像 ——
+///   传一个 `totalMemoryGb: 64` 就能骗过内存检查，
+///   让选型器选一个这台机器根本跑不动的模型。
+///   内存判定是**安全相关的判断**，不能让界面层参与。
+///
+///   改为 Rust 侧**自己探测**（`detect_device_profile()`），
+///   与 `autoconfigure` 走同一个入口 —— 两处看到的必须是同一份数据。
 #[tauri::command]
 pub fn list_models(dir: String) -> Result<Vec<ModelFile>, String> {
     let p = Path::new(&dir);
@@ -332,6 +408,7 @@ pub fn list_models(dir: String) -> Result<Vec<ModelFile>, String> {
         // 目录不存在不是错误 —— 首次运行时就是这样
         return Ok(Vec::new());
     }
+    let device = detect_device_profile();
     let mut out = Vec::new();
     let entries = std::fs::read_dir(p).map_err(|e| format!("读取模型目录失败: {e}"))?;
     for e in entries.flatten() {
@@ -340,12 +417,22 @@ pub fn list_models(dir: String) -> Result<Vec<ModelFile>, String> {
             continue;
         }
         let size = e.metadata().map(|m| m.len()).unwrap_or(0);
+        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
+
+        // ★ 运行时内存需求与适配状态
+        //   —— 用与选型器**完全相同**的推断入口（`profile_for`）。
+        let profile = crate::autopilot::profile_for(&name, size);
+        let required_memory_gb = device.required_memory_gb(&profile);
+        let fit_level = device.fit_level(&profile);
+
         out.push(ModelFile {
-            name: path.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string(),
+            name,
             path: path.to_string_lossy().to_string(),
             size_bytes: size,
             sha256: None,
             verified: None,
+            required_memory_gb: Some(required_memory_gb),
+            fit_level: Some(fit_level),
         });
     }
     out.sort_by(|a, b| a.size_bytes.cmp(&b.size_bytes));

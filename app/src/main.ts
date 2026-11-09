@@ -23,9 +23,19 @@
 import { invoke } from '@tauri-apps/api/core'
 // ★★ 用户提示文案来自可测试的模块 —— 界面层不写业务规则
 import {
+  buildAlternativeHint,
+  buildFitBadge,
+  buildFitHint,
   buildLimitingHint,
+  buildMemoryHint,
+  buildModelCardSubtitle,
+  buildSpeedHint,
   buildUnmeasuredNote,
 } from './orchestrator/auto-setup.ts'
+import {
+  buildOfflineBoundary,
+  buildPrivacyPromise,
+} from './orchestrator/offline.ts'
 
 // ── 类型（与 Rust 侧 serde 输出对应）─────────────────────────
 
@@ -47,9 +57,14 @@ interface HardwareProfile {
 interface ModelFile {
   name: string
   path: string
+  /** ★ 下载体积（磁盘占用）—— 与运行内存**不是一回事** */
   sizeBytes: number
   sha256: string | null
   verified: boolean | null
+  /** ★★★ 运行时需要多少内存（GB）—— 第十四轮新增 */
+  requiredMemoryGb?: number
+  /** ★★★ 三档适配状态 —— 第十四轮新增 */
+  fitLevel?: FitLevel
 }
 
 interface SidecarStatus {
@@ -75,6 +90,8 @@ interface DeviceReport {
   tierName: string
   tierDesc: string
   measuredAccuracyPercent: number
+  /** ★★★ 速度预期 —— 面向小白的「大概会有多快」 */
+  speed?: SpeedExpectation
 }
 
 interface RejectedModel {
@@ -97,6 +114,26 @@ interface BlockedInfo {
 /** ★★★ 上限受限的原因 —— 即使能跑也要主动告知 */
 type LimitingFactor = 'diskSpace' | 'memory' | 'memoryAndDisk'
 
+/** ★★★ 三档适配判定 —— 与 Rust 的 `FitLevel` 对应 */
+type FitLevel = 'comfortable' | 'tight' | 'blocked'
+
+/** ★★★ 更流畅的替代品 */
+interface ComfortableAlternative {
+  fileName: string
+  sizeLabel: string
+  measuredAccuracy: number
+  measured: boolean
+  accuracyDelta: number
+}
+
+/** ★★★ 速度预期 */
+interface SpeedExpectation {
+  label: string
+  detail: string
+  slowTps: number
+  fastTps: number
+}
+
 interface Selection {
   fileName: string
   sizeBytes: number
@@ -115,6 +152,10 @@ interface Selection {
   rejected: RejectedModel[]
   /** ★ 能不能真的跑起来 */
   canRun: boolean
+  /** ★★★ 三档适配判定 */
+  fitLevel?: FitLevel
+  /** ★★★ 更流畅的替代品 */
+  comfortableAlternative?: ComfortableAlternative
   /** ★ 跑不起来的原因（用户可操作） */
   blockedReason: string
   /** ★ 结构化的阻塞信息 */
@@ -184,6 +225,49 @@ const state = {
 
 // ── 渲染 ──────────────────────────────────────────────────
 
+/**
+ * ★★★ 渲染「隐私能力边界」
+ *
+ * ★★ 第十四轮的核心 UX 修正：
+ *   原来的副标题写的是「完全离线运行，数据不会离开你的电脑」。
+ *   这是一句**无法验证的绝对化承诺** ——
+ *   而本应用的真实边界是：
+ *     - 内容处理与推理：确实完全本地 ✓
+ *     - 模型文件：需要用户自己下载（当前版本）
+ *
+ *   把它换成一句**能兑现**的话，并配一张可展开的边界表。
+ *
+ * ★ 为什么边界表要默认折叠：
+ *   愿意读细节的人可以展开；
+ *   不愿意读的人拿到「一句话承诺」已经够用。
+ */
+function renderPrivacyBoundary(): void {
+  const promiseEl = $('#privacy-promise')
+  if (promiseEl) promiseEl.textContent = buildPrivacyPromise()
+
+  const box = $('#privacy-boundary')
+  if (!box) return
+
+  const rows = buildOfflineBoundary(false)
+  const NET_LABEL: Record<string, string> = {
+    never: '不联网',
+    'local-only': '仅本机',
+    yes: '需要联网',
+  }
+
+  box.innerHTML = rows
+    .map(
+      (r) => `
+      <div class="boundary-row">
+        <span class="boundary-item">${esc(r.item)}</span>
+        <span class="boundary-net ${r.network}">${esc(NET_LABEL[r.network] ?? r.network)}</span>
+        <span class="boundary-detail">${esc(r.detail)}</span>
+      </div>
+    `,
+    )
+    .join('')
+}
+
 function render(): void {
   const hw = state.hardware
   const tier = hw ? TIER_LABEL[hw.tier] : null
@@ -243,11 +327,29 @@ function render(): void {
       .map((m) => {
         const isAuto = m.name === autoName
         const checked = m.path === state.selectedModel ? ' checked' : ''
+        // ★★★ 模型卡副标题：**下载体积 · 运行内存 · 适配状态**
+        //
+        // ★ 为什么必须分开显示（第十四轮竞品调研核心发现）：
+        //   用户看到「2.74 GB」会自然推断「跑起来就吃 2.74GB 内存」，
+        //   于是下载 8GB 模型到 8GB 电脑上 → 直接卡死。
+        //   GPT4All 官方模型表就是两列分列：
+        //     `Filesize 4.66 GB` | `RAM Required 8 GB`
+        const subtitle = buildModelCardSubtitle(m)
+        const fitBadge = buildFitBadge(m.fitLevel)
+        const fitClass =
+          m.fitLevel === 'blocked'
+            ? ' badge danger'
+            : m.fitLevel === 'tight'
+              ? ' badge warn'
+              : ' badge fit-ok'
         return `
           <label class="model-item">
             <input type="radio" name="model" value="${esc(m.path)}"${checked} />
-            <span class="model-name">${esc(m.name)}</span>
-            <span class="model-size">${fmtSize(m.sizeBytes)}</span>
+            <span class="model-name">
+              ${esc(m.name)}
+              <span class="model-sub">${esc(subtitle)}</span>
+            </span>
+            ${fitBadge ? `<span class="${fitClass.trim()}">${esc(fitBadge)}</span>` : ''}
             ${isAuto ? '<span class="badge">自动选择</span>' : ''}
           </label>
         `
@@ -287,11 +389,17 @@ function renderAutoReport(): void {
   const sel = selection
 
   // ★ 指标卡：把这台电脑的「能到什么水平」直接量化给用户看
+  //
+  // ★★ 第十四轮新增「速度」一项：
+  //   用户除了关心「准不准」，也关心「**等多久**」。
+  //   竞品全都做了（LM Studio 显示 tok/s、Msty 给量化对照）。
+  const speedHint = buildSpeedHint(device.speed)
   const metrics = `
     <div class="metrics">
       <div class="metric"><b>${device.availableMemoryGb} GB</b>当前可用内存</div>
       <div class="metric"><b>${device.measuredAccuracyPercent}%</b>实测准确率</div>
       <div class="metric"><b>${BACKEND_LABEL[device.backend] ?? device.backend}</b>计算方式</div>
+      ${speedHint ? `<div class="metric"><b>${esc(speedHint)}</b>大致速度</div>` : ''}
     </div>
   `
 
@@ -324,6 +432,28 @@ function renderAutoReport(): void {
     ? `<div class="decision-hint">${esc(accuracyNote)}</div>`
     : ''
 
+  // ★★★ 三档适配提示 —— 「能跑」不等于「跑得流畅」（第十四轮）
+  //
+  //   ★★ 这是竞品调研发现的核心缺口：
+  //     本项目原来只有 canRun 布尔值，
+  //     于是「16GB 跑 4B（流畅 50 tok/s）」和
+  //     「8GB 跑 4B（勉强 6.7 tok/s）」显示完全一样 —— 体验差 7 倍。
+  //
+  //   ★ 而「能跑但很慢」是最危险的中间态：
+  //     用户以为一切正常，实际每次等 30 秒，然后以为软件卡死了。
+  const fitHint = buildFitHint(sel.fitLevel)
+  const fitBlock = fitHint
+    ? `<div class="decision-warn">${esc(fitHint)}</div>`
+    : ''
+
+  // ★★★ 更流畅的替代品 —— 保持准确率优先，但告诉用户还有更快的选择
+  //
+  //   ★ 不自动改选：准确率差 12pp 是产品决策，不该由技术逻辑替用户做。
+  const altHint = buildAlternativeHint(sel.comfortableAlternative)
+  const altBlock = altHint
+    ? `<div class="decision-hint">${esc(altHint)}</div>`
+    : ''
+
   const decision = `
     <div class="decision">
       <div class="decision-title">
@@ -331,7 +461,9 @@ function renderAutoReport(): void {
       </div>
       <div class="decision-why">${esc(sel.reason)}</div>
       ${sel.degradedNote ? `<div class="decision-degraded">${esc(sel.degradedNote)}</div>` : ''}
+      ${fitBlock}
       ${accuracyBlock}
+      ${altBlock}
       ${limiting}
       ${blocked}
     </div>
@@ -520,6 +652,10 @@ async function refreshStatus(): Promise<void> {
 // ── 启动 ──────────────────────────────────────────────────
 
 async function main(): Promise<void> {
+  // ★ 隐私边界先渲染 —— 它不依赖任何异步数据，
+  //   用户一进来就能看到「数据不会出去」这句话
+  renderPrivacyBoundary()
+
   await detectHardware()
   render()
 

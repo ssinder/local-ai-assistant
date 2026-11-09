@@ -3059,3 +3059,350 @@ Vite build                                   ✅ 通过
 >
 > `detect_hardware` 与 `autoconfigure` 各算各的档位 →
 > 同一页面两个结论。修法不是「让它们差不多」，而是**走同一个函数**。
+
+---
+
+## 17. ★★★★★ 第十四轮：竞品 UX 调研带回来的 6 项改进
+
+> 详细调研见 [`research/competitive-ux-benchmark-and-improvements.md`](../research/competitive-ux-benchmark-and-improvements.md)。
+> 本节只记录**落地到代码的改动**与**它们各自的实测依据**。
+
+### 17.1 ★★ 改进 B：`--parallel` 必须恒为 1 —— 一个正在生效的技术缺陷
+
+#### 现象
+
+`HardwareTier::parallel()` 原来「跟着档位走」（Minimal=1, Standard=1, **Performance=2**）。
+看起来合理（高性能机器多开一路），但**在 llama.cpp 上是错的**。
+
+#### 根因（源码级）
+
+llama.cpp `llama-context.cpp`：
+
+```cpp
+cparams.n_ctx_seq = cparams.n_ctx / cparams.n_ctx_seq_max;
+```
+
+`--ctx-size` 是**整个 KV cache 池的总预算**，而 `--parallel N` 会把**这个池切成 N 份**，
+每 slot 只拿到 `ctx / N`：
+
+```text
+--ctx-size 16384 --parallel 2  →  n_ctx_slot = 8192
+```
+
+#### 后果
+
+增强档用户以为有 16K 上下文，**实际只有 8K**。
+长文档超过 8192 token 直接失败，报错说「上下文不够」——
+而用户明明配的是 16384，**这个错误无法自解释**。
+
+#### 为什么本项目根本不需要并发
+
+`runner.ts` 是**逐步 await 的串行执行**：单用户、单场景，一次只有一个请求在飞。
+并发 2 换不来任何吞吐，只换来：
+- 上下文砍半
+- KV cache 占用翻倍（`kv_unified` 共享池失效）
+
+> ★ 补充：显式指定 `--parallel N` 还会失去 `kv_unified` 共享池
+> （默认 `--parallel auto` 才是 4 slots + unified）。
+
+#### 修法与守护
+
+```rust
+pub fn parallel(&self) -> u32 {
+    // ★ 恒为 1 —— 见上方长注释。
+    1
+}
+```
+
+测试 `effective_context_per_request_is_not_silently_halved` 断言的是**组合行为**
+（单独断言 ctx 和 parallel 各自都通过，合起来是错的）：
+
+```rust
+assert_eq!(tier.ctx_size() / tier.parallel(), tier.ctx_size());
+```
+
+### 17.2 ★★ 改进 A：三档适配判定（`can_run` → 三档）
+
+#### 为什么二值不够
+
+竞品全都用三档：Jan `Fits`/`May be slow`/`Won't fit`、
+LM Studio `Full GPU Offload`/`Partial GPU Offload`/`Likely too large`。
+
+而我们原来只有 `can_run: bool`：
+
+| 场景 | 真实体验 | 旧界面显示 |
+|---|---|---|
+| 16GB 跑 4B | 流畅 50 tok/s | ✅ 能跑 |
+| 8GB 跑 4B | 勉强 6.7 tok/s | ✅ 能跑 |
+
+**显示完全一样 —— 而体验差 7 倍。**
+
+> ★★ 「能跑但很慢」比「跑不动」**更危险**：
+> 「跑不动」用户立刻知道；「能跑但很慢」用户以为一切正常，每次等 30 秒，
+> 然后**以为软件卡死了**。
+
+#### 判据：内存余量比（尺度无关）
+
+```rust
+pub fn fit_level(&self, model: &ModelProfile) -> FitLevel {
+    let need = self.required_memory_gb(model);
+    let avail = self.memory_headroom_gb(model);
+    if avail < need { return FitLevel::Blocked; }
+    let headroom_ratio = (avail - need) / need.max(0.5);
+    if headroom_ratio >= 0.5 { FitLevel::Comfortable } else { FitLevel::Tight }
+}
+```
+
+#### 附带修正：KV cache 估算改为按 ctx 线性推算
+
+原来 KV cache 是硬编码常数，与实际分配的上下文长度脱节。
+现在与 `hw.rs::ctx_size()` **同源**：
+
+```rust
+let ctx = model.min_tier.ctx_size();
+let kv_gb = (ctx as f64 / 4096.0) * 48.0 / 1024.0;
+let overhead = model_gb * 0.15 + 0.4;
+let raw = model_gb + kv_gb + overhead;
+(raw * 2.0).ceil() / 2.0
+```
+
+### 17.3 ★★ 改进 A 配套：更流畅的替代品（不自动降级）
+
+#### 决策依据
+
+选中 4B（92%）但内存只够 `Tight` 时，候选里往往有 2B（80%）能跑得很流畅。
+
+**为什么不自动改选**：
+准确率差 12 个百分点 —— 为了「流畅几秒」牺牲 12pp 是**产品决策**，不是技术必然。
+自动降级会让用户白白损失准确率，而且**不知情** —— 这是最坏的结果。
+
+**为什么不能不说**：
+用户看到界面只知道自己要等很久，不知道「其实有更快的选择」。
+
+#### 所以两边都做
+
+- 保持准确率优先选型
+- 选中项是 `Tight` 时，从 `Comfortable` 候选里选**准确率最高**的那个作为替代品
+- 主动告知：「换成 X 会流畅很多，准确率会从当前水平降到 Y%，相差 Z 个百分点」
+
+> 与 Msty 的 `Truncate Middle` 同思路 —— **保质降级 + 给用户选择权**。
+
+### 17.4 ★★ 改进 C：速度预期（区间 + 档位名，不给精确数字）
+
+#### 前提：我们从未在用户这台机器上测量过
+
+说「23.7 tok/s」是**编造测量结果**。所以只给**档位级区间**。
+
+#### 区间端点取自实测外推表的极值
+
+`docs/benchmarks.md` §9.4 的跨设备外推表（5 台设备）：
+
+| 设备 | 有效带宽 |
+|---|---|
+| i5-1240P | 21 GiB/s |
+| R7-7840U | 28 GiB/s |
+| U7-155H | 33 GiB/s |
+| Apple M1 | 17 GiB/s |
+| Apple M2 Air | 40 GiB/s |
+
+按 `tok/s = 有效带宽(GiB/s) ÷ 模型体积(GiB)` 换算后取极值：
+
+| 档位 | 区间 (tok/s) | 文案 |
+|---|---|---|
+| Minimal | [34.0, 80.0] | 流畅 · 秒出结果，等待时间很短 |
+| Standard | [14.0, 34.0] | 较快 · 大约十几秒出结果 |
+| Performance | [6.6, 15.8] | 较快 · 大约二十秒出结果 |
+
+#### ★ 区间端点不能用「好看的四舍五入数字」
+
+**第一次写断言就抓到了自己的错误**：
+
+```text
+✗ 速度区间未包住真实值：Apple M1 (8GB) 跑 4B 是 6.7 tok/s，
+  但增强档区间是 [6.7, 15.7] —— 真实值落在区间外
+```
+
+根因：`17.0 / 2.55 = 6.666...`，端点写 `6.7` 比真实值**高** → 低估了最慢设备。
+
+修法：端点改为**包住真实值的方向** —— Performance 改 `[6.6, 15.8]`。
+
+> ★ 教训：**区间端点不能用四舍五入后的"好看数字"**。
+> 断言 `speed_expectation_contains_every_measured_device` 会守住这一点。
+
+#### ★ 文案不得承诺精确速度
+
+`speed_expectation_makes_no_precision_promise` 断言文案里**不得**出现
+「保证」「一定」「tok/s」「tokens」。
+
+### 17.5 ★★ 改进 D：模型卡分离「下载体积」与「运行内存」
+
+#### 竞品依据（GPT4All 官方模型表）
+
+```text
+Filesize 4.66 GB  |  RAM Required 8 GB
+```
+
+**两列分列，不混为一谈。**
+
+#### 我们原来的问题
+
+模型列表只显示文件大小。用户看到「2.74 GB」会自然推断「跑起来就吃 2.74GB 内存」。
+
+> ★★ 实测依据（本项目 §2.3）：4B Q4_K_M 磁盘 2.74GB，实际常驻约 **3.5GB**。
+
+LocalAI 的告诫值得直接抄：
+
+> 「A positive remainder is space for overhead, not a certification that a workload will run.」
+
+#### 落地
+
+模型卡副标题：**下载体积 · 运行内存 · 适配状态**
+
+```
+qwen3.5-4b-q4km.gguf
+2.74 GB · 运行约需 4.0 GB 内存 · 流畅
+```
+
+#### ★ 连带的安全修正：`list_models` 不再接受前端传入的设备画像
+
+原设计是「前端传 `DeviceProfile` → Rust 算内存需求」。
+这意味着**前端能伪造**（传 `totalMemoryGb: 64` 就能骗过内存检查）。
+
+**内存判定是安全相关的判断，不能让界面层参与** → 改为 Rust 侧自己探测，
+与 `autoconfigure` 走同一个 `detect_device_profile()`。
+
+### 17.6 ★★★ 改进 F：档案推断收敛为唯一入口
+
+改进 D 需要在「模型列表」里也算内存需求。若那里另写一份档案推断，就会：
+
+> 选型器说「这个模型需要 4GB 内存」，模型列表说「需要 2.5GB」，
+> 用户在界面上同时看到两个数字 —— 而这两个数字来自同一台机器。
+
+#### 抽出的公共入口
+
+```rust
+pub fn tier_for(file_name: &str, size_bytes: u64) -> Option<HardwareTier>
+pub fn profile_for(file_name: &str, size_bytes: u64) -> ModelProfile
+```
+
+**选型器、模型列表、硬门槛判定三处共用。**
+
+#### 守护它的测试
+
+`profile_for_is_the_single_source_of_truth`：
+- 库内模型 → 档案与知识库**逐字段一致**
+- 库外模型 → 必须标 `measured: false`（不能标「实测 60%」）
+- 同一输入 → 永远同一结果（**纯函数**）
+
+`tier_for_and_profile_for_agree_on_tier`：
+硬门槛判定与档案推断必须给出**同一个档位**。
+不一致的后果：某模型在硬门槛阶段被放行，档案里却记着更高档位 →
+运行时参数（ctx）按错档位给。
+
+### 17.7 ★★★★★ 改进 E：离线能力边界变成代码里的不变量
+
+#### 为什么「只写在文档里」的离线承诺不可信
+
+「完全离线」如果只写在文档里，是**无法验证**的承诺。
+任何人（包括以后的我们自己）在加一个新功能时随手加一句
+`fetch('https://api.example.com/...')`，用户的简历内容就上去了 —— **而且不会有任何报错**。
+
+#### 三条可执行的不变量
+
+| # | 不变量 | 落地 | 失败时机 |
+|---|---|---|---|
+| ① | **端点** —— LLM 请求目标必须是回环地址 | `offline.ts::assertLoopbackEndpoint` | `LLMClient` **构造时** |
+| ② | **工具** —— `local-only` 场景不允许有联网工具 | `offline.ts::assertScenarioOffline` | 场景**加载时** |
+| ③ | **代理** —— 本地请求绝不能走系统代理 | Rust `reqwest::builder().no_proxy()` | 已在 `sidecar.rs`/`smoke.rs` |
+
+> ★★ **关于①②的当前生效范围（不夸大）**：
+>
+> `main.ts` 目前只做到了「自动配置 → 显示报告 → 启动引擎」，
+> **场景执行链路（`runner.ts` + `llm.ts` + `manifest-loader.ts`）尚未接线到前端**。
+> 所以严格地说：
+> - ③（代理）**已经 100% 生效** —— Rust 侧所有本地请求都显式 `.no_proxy()`；
+> - ①（端点）**已实现**，会在 `llm.ts` 被前端接线时自动生效；
+> - ②（工具）**已实现**，会在 `manifest-loader.ts` 被前端接线时自动生效。
+>
+> 但**还有一层更靠前的保证已经生效**：
+> Rust 侧启动引擎时强制 `--host 127.0.0.1`（`sidecar.rs::build_llama_args`，
+> 测试 `binds_loopback_only` 守着）——
+> 引擎**本身就不监听外网**，前端连不上外网地址。
+>
+> ★ 也就是说：离线保证是**分层**的，最外层（引擎只监听回环）已经生效，
+> 内层（前端/场景的细粒度检查）是**纵深防御**，等接线时自动补上。
+
+#### ★ 为什么在构造时而不是请求时
+
+发请求时抛错，用户已经付出了等待成本，而且报错会是「网络错误」这种没法自诊断的东西。
+构造时抛错 → 启动阶段就失败 → 定位成本最低。
+
+#### ★ 为什么在加载时而不是运行时
+
+运行时才发现 → 用户已经点了「开始」，可能已经跑完了前几步（读到了简历原文）。
+加载时发现 → 场景根本进不来，泄密路径被彻底堵死。
+
+#### ★ 工具网络能力用**白名单**而不是黑名单
+
+```typescript
+export const TOOL_NETWORK_SCOPE: Record<string, ToolNetworkScope> = {
+  read_file: 'none',
+  write_file: 'none',
+  // ...
+  http_get: 'network',
+}
+export function toolNetworkScope(toolName: string): ToolNetworkScope {
+  return TOOL_NETWORK_SCOPE[toolName] ?? 'network'
+}
+```
+
+黑名单的问题：新加一个工具时开发者忘了加进黑名单 → 默认安全 → **泄密**。
+白名单的问题：新工具需要显式登记 → 忘了登记 → 默认不安全 → **会被拦住**。
+
+**★ 方向选错，后果就是相反的。这里必须选白名单。**
+
+#### ★★ PROXY_LEAK —— 一个真实存在、后果严重的泄漏路径
+
+Rust 侧的 `reqwest` **默认读取环境变量** `HTTP_PROXY` / `HTTPS_PROXY`。
+
+如果用户（或公司 IT）配了代理，一条发往 `http://127.0.0.1:8080/v1/chat/completions` 的请求
+—— 里面装着用户的**完整简历原文** —— 会被**转发给那台代理服务器**。
+
+这不是理论问题：
+- 公司强制代理的办公环境非常普遍；
+- Clash / Surge / v2ray 在开发者机器上极常见；
+- 而本项目面向**电脑小白**，他们往往就是公司发的机器。
+
+**对策**：Rust 侧显式 `.no_proxy()`（已在 `sidecar.rs::wait_healthy` 与 `smoke.rs` 落实）；
+TS 侧无法直接控制 WebView 代理行为，但**端点不变量**把泄漏面压缩到最小。
+
+#### ★ 诚实边界：不给「100% 离线」这种绝对化承诺
+
+原副标题「完全离线运行，数据不会离开你的电脑」是一句**无法验证的绝对化承诺**。
+
+真实的边界是：
+
+| 功能项 | 是否联网 | 说明 |
+|---|---|---|
+| 简历 / 文档内容 | **不联网** | 只在本机处理 |
+| 模型推理 | **仅本机** | 连的是本机 127.0.0.1 |
+| 模型文件 | **不联网**（当前版本） | 用户自己下载，之后永久离线 |
+| 使用统计 / 崩溃上报 | **不联网** | 本应用不采集任何统计信息 |
+| 结果导出 | **不联网** | 保存到用户授权的文件夹 |
+
+界面改为：
+- 副标题 → 「你的简历和文档只在这台电脑上处理，不会上传到任何服务器。」（**能兑现**的话）
+- 首屏加一张可展开的**完整边界表**（这是竞品都没做的 —— 它们只写一句营销话术）
+
+测试 `★ 边界说明不含绝对化承诺` 断言文案里**不得**出现
+「100%」「完全离线」「绝对」「绝不」「保证」。
+
+### 17.8 本轮测试增量
+
+```text
+Rust 单元测试（含真机 + 弱机场景）   125 → 127  （+2：唯一入口约束）
+auto_setup（闭环编排 + 文案）          65 → 83   （+18：模型卡双列）
+offline（离线不变量）                  0  → 51   （新增套件）
+```
+
+TS 全量：42 + 10 + 28 + 59 + 9 + 83 + 51 = **282 项全绿**

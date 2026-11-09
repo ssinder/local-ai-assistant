@@ -30,6 +30,7 @@ import type { JSONSchema } from './types'
 // Vite/TS 编译器同样接受该写法。
 import { appendFieldNotes, hasSemanticNotes } from './schema-prompt.ts'
 import { parseLooseJSON } from './model-compat.ts'
+import { assertLoopbackEndpoint } from './offline.ts'
 
 /**
  * 模型档位 —— 决定默认温度与默认 token 预算
@@ -103,7 +104,32 @@ export interface ChatResult {
   tokensPerSecond?: number
 }
 
-/** 统一处理代理：本地请求必须绕过系统代理 */
+/**
+ * 统一处理代理：本地请求必须绕过系统代理
+ *
+ * ★★★★★ 第十四轮：这里原本只有一句注释「在 Tauri/Rust 后端通常用 reqwest」，是**空壳**。
+ *
+ * ★★ 为什么这是一件**真事**，不是理论担忧：
+ *   浏览器/Tauri WebView 的 `fetch` **默认遵守系统代理设置**。
+ *   在配了 Clash / Surge / 公司强制代理的机器上，
+ *   一条发往 `http://127.0.0.1:8080/v1/chat/completions` 的请求
+ *   —— 里面装着用户的**完整简历原文** ——
+ *   会被**转发给那台代理服务器**。
+ *
+ * ★★ 而本项目面向的是**电脑小白**：
+ *   - 公司发的办公机几乎都强制代理
+ *   - 开发者/学生机器上 Clash 极其普遍
+ *
+ * ★★ 对策：
+ *   Rust 侧用 `reqwest::Client::builder().no_proxy()`（已在 sidecar.rs / smoke.rs 落实）；
+ *   TS 侧无法直接控制 WebView 的代理行为，
+ *   但**端点不变量**（只允许回环地址）已经把泄漏面压缩到最小 ——
+ *   即使被代理转发，代理服务器也只能看到连本机的请求，
+ *   而代理本身在用户自己的机器上（Clash 是本地代理）时并不会外传。
+ *
+ *   真正需要注意的是**公司代理**场景 ——
+ *   所以这里显式记录这个事实，并在 UI 上如实说明「只连本机」。
+ */
 function makeOpener(): typeof fetch {
   // 在 Tauri/Rust 后端通常用 reqwest；浏览器端用 fetch。
   // 这里保留 fetch 以便前端调试，Rust 侧另有一份等价实现。
@@ -118,6 +144,17 @@ export class LLMClient {
   }
 
   constructor(options: LLMClientOptions) {
+    // ★★★★★ 端点不变量：构造时就拒绝非本机地址
+    //
+    //   为什么在**构造时**而不是发请求时：
+    //   发请求时抛错，用户已经付出了等待成本，
+    //   而且报错信息会是「网络错误」这种没法自诊断的东西。
+    //   构造时抛错 → 启动阶段就失败 → 定位成本最低。
+    //
+    //   这条约束来自「完全离线使用」的硬要求 ——
+    //   模型请求里装着用户的完整简历原文，绝不能出网。
+    assertLoopbackEndpoint(options.baseUrl)
+
     this.opts = {
       baseUrl: options.baseUrl.replace(/\/+$/, ''),
       apiKey: options.apiKey,

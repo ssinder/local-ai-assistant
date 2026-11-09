@@ -45,6 +45,7 @@ import type {
   ScenarioManifest,
   Step,
 } from './types'
+import { assertScenarioOffline } from './offline.ts'
 
 // ─────────────────────────────────────────────────────────────
 // 类型
@@ -247,6 +248,26 @@ export function loadScenario(scenarioId: string, opts: LoadOptions): LoadedScena
   }
 
   const manifest = normalizeManifest(doc, manifestPath)
+
+  // ★★★★★ 离线不变量：加载时就校验，不等到运行时
+  //
+  //   场景声明 `privacy: local-only` 却在某个脚本步骤里用了
+  //   能联网的工具 —— 这时**加载就该失败**。
+  //
+  //   ★ 为什么不能等到运行时：
+  //     运行时才发现 → 用户已经点了「开始」，
+  //     可能已经跑完了前几步（读到了简历原文）。
+  //     加载时发现 → 场景根本进不来，泄密路径被彻底堵死。
+  assertScenarioOffline({
+    id: manifest.id,
+    privacy: manifest.privacy,
+    steps: (manifest.steps as Step[]).map((s) => ({
+      id: s.id,
+      type: s.type,
+      tool: s.type === 'script' ? (s as { tool?: string }).tool : undefined,
+    })),
+  })
+
   const steps = (manifest.steps as Step[]).map((s) => loadStep(s, dir))
 
   return { dir, manifest, steps }
