@@ -27,6 +27,8 @@
 | **结果校验** | **七道关口**，不只是「格式对不对」 | ★ 第十八轮改。原四层防线中间有一条缝：「每一项单独看都合法，合起来看是垃圾」（全空 / 占位符 / 重复 / 比例失衡）——**不触发任何现有防线**；小白看不出「内容空洞」，只会觉得软件没用 |
 | **场景执行** | **接线层只接线，不重复实现校验** | ★ 第十九轮改。七道关口此前**全都没有对用户生效**（链路未接通）。最省事的做法是在前端另写一条「简化执行路径」——那会**重犯 R41 的错**且更隐蔽（测试测 A、产品跑 B，CI 全绿无信号）。→ 抽出**宿主能力抽象**（FileIO / ScenarioSource / LLMTransport），同一份 Runner 在 Node 与 Tauri 两种宿主下跑**同一份代码**；契约测试用**静态断言**守住「没有第二条执行路径」 |
 | **模型请求路径** | **必须经 Rust 转发**，不用 WebView 的 fetch | ★ 第十九轮改。WebView 的 `fetch` **遵守系统代理** → 装着简历原文的请求会被**转发给那台代理服务器**。第十四轮只在 Rust 侧堵了 `.no_proxy()`，前端这一路一直敞着 |
+| **跨语言不变量** | **验收基准只有一份**（`loopback-table.json`） | ★ 第二十轮改。Rust 侧 `is_loopback_url` 与 TS 侧 `classifyEndpoint` 的注释写着「语义一致」，**实现却不一致**（Rust 把 `[::1]:8080` 判成非回环），而**两边的测试都绿** —— 因为两边各测各的。→ 判定表改成 JSON，两种语言读同一份字节，各自跑同一张表 |
+| **验证的三个层次** | **测试通过 ≠ 构建通过 ≠ 产品能跑** | ★ 第二十轮改。`cargo test --lib` 132/132 全绿，但 `cargo build --release` 因 `MutexGuard` 跨 `.await` 编译失败（`Send` 约束只在 `main.rs` 注册 handler 时检查）。三个层次必须分别验，再加端到端兜底 |
 
 **一句话产品定义**：把「你的简历/病历/合同/论文」放在自己电脑上处理，不上传任何数据。
 
@@ -1016,6 +1018,10 @@ agent/
 | R45 | ★★★★★ **在前端另写一条「简化执行路径」= R41 的升级版** | 最省事的做法是绕开 `runner.ts` 直接调 LLM —— 能跑、测试全绿（测的是 `runner.ts`）、**但产品跑的是没有七道关口的那条路**，CI 全绿无任何信号。这是十八轮「定义了但没接线」的**更隐蔽形态**（第十九轮） | 定规则：**接线层只做接线，不重复实现任何校验逻辑**。用**静态断言**守住：`main.ts` 不得出现 `new Runner(`；桥接层不得出现 `validateSchema` / `guardStructured` / `checkSanity` / `preflightInput`。任何人在前端手写执行捷径，`npm test` 立刻红 |
 | R46 | ★★★★ **WebView 的 `fetch` 遵守系统代理 → 简历原文出网** | Tauri WebView 的 `fetch` 走系统代理设置。在配了 Clash / 公司强制代理的机器上，`http://127.0.0.1:<port>/v1/chat/completions` 会被**转发给那台代理服务器** —— 里面装着用户的**完整简历原文**。第十四轮只堵了 Rust 侧，前端这一路一直敞着（第十九轮） | 模型请求**必须经 Rust 转发**（`llm_chat` 用 `.no_proxy()`），请求永远不进 WebView 的网络栈；`is_loopback_url()` 做纵深防御，反向测试覆盖「域名里含 127.0.0.1」的伪装域名 |
 | R47 | ★★★★ **`node:` 内置模块在 WebView 里不存在** | `tools.ts` 用 `node:fs/promises`、`manifest-loader.ts` 用 `node:fs`、`path` 模块同理 → 打包失败或运行时白屏。而「顶层 import」与「动态 import」**都会被 Vite 解析报错**（第十九轮） | 抽出**宿主能力抽象**（`host.ts`：`FileIO` / `ScenarioSource` / `LLMTransport`），该文件**零 `node:` import**，Node 能力由调用方注入；`ScriptToolContext.io` 与 `RunnerOptions.io` **必填** —— 不给「默认退回 node:fs」留后门（那会在运行时炸而非构建时炸）；跨平台路径自实现于 `paths.ts`，语义与 Rust `permission::normalize()` 一致 |
+| R48 | ★★★★★ **「命令找不到」被当成「没装」，写成既定事实** | 第十九轮的结论写着「本机 `rustc` / `cargo` 均 `command not found`」——**这是误判**。工具链一直在 `~/.cargo/bin`，只是不在 PATH 上。代价不只是那几轮没编译：误判被**写进文档、变成既定事实**，下一轮读到「工具链不可用」就不会再查，直接绕过去 —— 而这一绕，就绕过了两个真实缺陷（第二十轮） | 写「环境不具备 X」之前**先把 X 找三遍**：① `which X` ② 常见安装位置（`~/.cargo/bin`、`/opt/homebrew/bin`、`/usr/local/bin`）③ 包管理器路径（`brew --prefix`）。**环境结论必须可复查** |
+| R49 | ★★★★★ **跨语言不变量：注释写了 ≠ 实现一致** | Rust 侧 `is_loopback_url` 的注释写着「与 TS 侧语义一致 —— 两处必须同步改，否则会出现「前端放行、Rust 拒绝」的割裂」。而**实际存在的 bug 正是这个割裂**（Rust 把 `[::1]:8080` 判成非回环，TS 放行）。两边测试**都绿** —— 因为两边各测各的，没有任何东西在验证「一致」这件事 | 不变量要能验证，**验收基准必须只有一份**：判定表放 JSON（`loopback-table.json`），TS 用 `import ... with { type: 'json' }`、Rust 用 `include_str!`，两边跑同一张表；并断言表**条目数**与**正反两类都有**（防「表被清空 → 断言全跳过 → 假绿」） |
+| R50 | ★★★★ **「`cargo test --lib` 全绿」不等于「能编译」** | Tauri 命令函数的 `Send` 约束**只在 `main.rs` 注册 handler 时**才被检查，而 `--lib` 测试根本不编译 `main.rs`。实测：`cargo test --lib` 132/132 全绿，`cargo build --release` 却因 `MutexGuard` 跨 `.await` 而失败 —— 且这个缺陷是第十九轮就存在的（第二十轮） | `MutexGuard` **不得跨 `.await` 存活**：先把值 `take()` 出来、让锁立即释放，再 await。验收必须分三层：**测试通过 ≠ 构建通过 ≠ 产品能跑**，各有各的门槛 |
+| R51 | ★★★★ **分段正确 ≠ 整条链路正确** | 前十九轮全部是分段验证：单元测试验函数、契约测试验接线、打包验能编译。**没有任何一个测试跑过完整的产品路径** —— 而第十八轮 `readAfterWrite` 的教训恰恰是「每段都对，整条路是错的」 | 加端到端测试（`scripts/e2e_resume.ts`）：真实模型 + 真实 HTTP + 七道关口 + 真实文件读写。**并且必须有反向版**（`e2e_resume_negative.ts`）—— 构造空文件/乱码/空洞内容/越权路径，验证关口**真的在拦**；再留一条**对照组**（正常输入不被误拦），防止「为了通过测试而把什么都拦掉」 |
 
 ---
 
@@ -1160,6 +1166,30 @@ agent/
 > 注释还写着「顶层 import 才会炸」——**错的**。
 > Vite 打包时同样会尝试解析动态 import 的 `node:` 协议。
 > → 唯一解法是**注入式**：`createNodeFileIO(fs, path)`，`fs` 由调用方传入。
+
+#### 9.3.5 ★★★★ 跨语言一致性门槛（第二十轮新增）
+
+> ★ 这四条是**可执行断言**，不是人工检查项。
+> 每一项都由 `scripts/test_offline.ts`（TS 侧）与 `cargo test --lib`（Rust 侧）守着。
+>
+> ★★ 为什么必须单独列出门槛：
+> 「Rust 与 TS 语义一致」这句注释，在两边的测试**都绿**的情况下，
+> 与「Rust 与 TS 语义不一致」是**完全等价**的 ——
+> 因为**没有任何东西在验证「一致」这件事**。
+
+| # | 门槛 | 可执行断言 | 违反时的症状 |
+|---|---|---|---|
+| 1 | **回环判定表只有一份** | `loopback-table.json` 是唯一数据源；TS 用 `import ... with { type: 'json' }`、Rust 用 `include_str!` | 两边各写一份 → 改了一处忘了另一处 → 用户看到「前端放行、Rust 拒绝」 |
+| 2 | **两边都跑同一张表** | TS `selfCheckLoopbackVerdictTable()` 返回空；Rust `loopback_verdict_table_is_shared` 全过 | 表形同虚设 —— 存在但没人跑 |
+| 3 | **表本身必须有效** | 条目数 ≥ 25；且同时含「放行」与「拒绝」两类 | 表被清空 → 断言全跳过 → **测试假绿** |
+| 4 | **回环判定必须严** | `127.0.0.1.evil.com` / `localhost.evil.com` / `my-localhost` / `http://127.0.0.1@evil.com` / `127.000.000.001` / `0.0.0.0` / `[::]` 全部拒绝 | 简历原文发到外网 —— **这个产品唯一不可退让的承诺被打破** |
+
+> ★★ 第 3 条看着像「过度防御」，其实是这类自检的**经典陷阱**：
+> 如果表被误清空，「逐条比对」会**全部跳过**并返回「一致」——
+> 测试变绿，而保护完全消失。
+>
+> ★ 方向不对称：**把非回环误判为回环 → 简历出网（严重）**；
+> 把回环误判为非回环 → 合法端点被拒（烦人但不致命）→ **拿不准时倾向拒绝**。
 
 ### 9.4 兼容性门槛（Qwen3.5 迁移专项）
 
@@ -1371,16 +1401,118 @@ npm test       退出码 0 ✅
 | 场景包目前只有 `resume-rewrite` | 其余 11 个场景包待实现 |
 | 端到端真机跑通 | 需 Rust 编译通过后打包验证 |
 
+---
+
+**第二十轮（2026-11-10）：Rust 工具链其实一直都在 —— 然后跑通了真机端到端**
+
+> 本轮起点是第十九轮留下的唯一高杠杆待办：
+> **「Rust 工具链可用后，编译验证三个新命令」**。
+> 详细记录见 [`docs/benchmarks.md` §20](./benchmarks.md)。
+
+**★★★ 本轮最重要的一件事：第十九轮的那条结论是误判**
+
+```text
+$ ls ~/.cargo/bin
+cargo  cargo-miri  cargo-clippy  rust-analyzer  rustc  rustfmt  rustup ...
+$ export PATH="$HOME/.cargo/bin:$PATH" && rustc --version
+rustc 1.99.1 (58cf8f9c3 2026-10-13)
+```
+
+**工具链一直在，只是 PATH 里没有。** 第十九轮写的「本机 `rustc`/`cargo` 均 `command not found`」是错的。
+
+> ★★★ 这条教训比「装上 Rust」本身重要得多：
+> 「命令找不到」有两种可能 —— **没装**，或**没在 PATH 上**。
+> 前者要几十分钟，后者只要一秒。搞错方向，代价差几十倍。
+>
+> ★ 而且误判会被**写进文档、变成既定事实** ——
+> 下一轮读到「工具链不可用」就不会再查，直接绕过去。
+> 而这一绕，就绕过了**两个真实缺陷**。
+>
+> → **在写「环境不具备 X」之前，先把 X 找三遍。**
+
+**编译一开就抓到两个真缺陷**：
+
+| 缺陷 | 后果 | 修法 |
+|---|---|---|
+| Rust 的 `is_loopback_url` 用 `split(':').next()` 取主机名 | `[::1]:8080` 切出 `'['` → **合法 IPv6 回环被误判为非回环** | 重写主机名提取；方括号 IPv6 / 裸 IPv6 / 端口分别处理 |
+| Rust 与 TS 的回环判定**口径分裂** | Rust 拒绝 `[::1]:8080`、TS 放行 —— 而**两边测试都绿** | 判定表改成 JSON，**两种语言读同一份字节** |
+
+> ★★★ 最讽刺的是：Rust 侧那段函数的注释写着
+> 「与 TS 侧语义一致 —— 两处必须同步改，否则会出现「前端放行、Rust 拒绝」的割裂」。
+> **注释描述的正是实际存在的那个 bug。**
+
+**★★ 一个更隐蔽的缺陷（`cargo test --lib` 全绿也发现不了）**：
+
+```text
+error[E0277]: `MutexGuard<'_, Option<Child>>` cannot be sent between threads safely
+   --> src/main.rs:20:25  (.invoke_handler(tauri::generate_handler![...]))
+```
+
+`sidecar.rs::stop()` 与 `diagnose_exit()` 里，`MutexGuard` **跨 `.await` 存活** →
+整个 Future 不是 `Send` → Tauri 的 `generate_handler!` 编译失败。
+**这是第十九轮就存在的隐藏缺陷** —— 那轮没编译，所以没发现。
+
+→ 修法：把值 `take()` 出来、让锁立即释放，再 await。
+→ 教训：**`cargo test --lib` 全绿 ≠ 能编译**（`Send` 约束只在 `main.rs` 里检查）。
+
+**★★★ Tauri 应用完整构建成功 —— 第十九轮遗留的核心缺口解除**：
+
+```text
+$ npx tauri build --no-bundle
+    Finished `release` profile [optimized] target(s) in 19.72s
+$ ls -lh target/release/local-ai-assistant
+-rwxr-xr-x  12M  Mach-O 64-bit executable arm64
+```
+
+**★★★★ 真机端到端跑通「简历改写」（前十九轮从未有过）**：
+
+真实模型（Qwen3.5-2B）+ 真实 HTTP + 七道关口 + 真实文件读写，**10.0 秒**跑完：
+
+```text
+· step_start [read_resume]     · step_ok [read_resume] — 19ms
+· step_start [extract_profile] · step_ok [extract_profile] — 2383ms
+· step_start [rewrite]         · step_ok [rewrite] — 7557ms
+· step_start [export]          · step_ok [export] — 29ms
+· scenario_end
+```
+
+产出 1199 字符的合法 JSON，**内容忠于原文**（「字节跳动」「提升召回率 30%」「日均 2 亿次」逐字保留）。
+
+**★★★★ 反向验收（9/9）—— 关口真的在拦**：
+
+| 坏输入 | 结果 |
+|---|---|
+| 空文件 | ✓ 拦下（报错说清「文件是空的」） |
+| 乱码文件 | ✓ 拦下 |
+| 空洞内容（60 个 `a`） | ✓ 拦下（「输出内容全为空值或占位符」） |
+| 未授权路径 | ✓ 拦下（报错提到授权） |
+| **对照组：正常输入** | ✓ **没有被误拦** |
+
+> ★ 对照组最关键 —— 防止「为了通过测试而把什么都拦掉」。
+> 一个把全部输入都拒绝的程序，也能让「拦截率 100%」这个指标毫无意义。
+
+**测试与构建增量**：
+
+```text
+TS 全量        456 → 464（offline 51 → 59）
+Rust 单元测试  127 → 132
+Vite 打包      101 → 103 modules
+Tauri 打包     ★ 首次成功 —— 12MB arm64 可执行文件
+端到端正向    ★ 22 项断言全过
+端到端反向    ★ 9 项断言全过
+```
+
 ### 11.2 待做
 
 ```bash
 # ★ 最高优先级
 #   ① 4B 模型实测（qwen3-4b-2507 / qwen3.5-4b），补全四档对比表
-#   ② ★ Tauri 应用的完整打包（main.rs / tauri.conf.json / commands.rs 尚未写）
-#      → sidecar.rs 只是库模块，还缺 Tauri 入口与 invoke 接口
+#   ② ★★ Windows 真机端到端验收（任务 #41）
+#      → 当前只有 macOS arm64；弱机（8GB）闭环、GPU_OOM 降级路径、
+#        Vulkan 核显 tok/s 均**未在真实 Windows 机器上确认**（风险 R1）
 #   ③ 实现模型切换的 LRU 编排（多模型常驻，sidecar.rs 已有 --models-memory-margin）
-#   ③.1 ★★ 第十九轮遗留：Rust 工具链可用后，先编译验证三个新命令
-#        （llm_chat / file_size / pick_file）—— 当前**未经编译**，见 §11.1 缺口表
+#   ③.1 ★★★ Windows 版 llama-server 产物（Vulkan 核显路径依赖它）
+#        → 当前只有 macOS arm64 侧的 sidecar 可执行文件
 
 # ★ 场景包扩充
 #   ④ 按 12 个场景清单逐个实现（当前只有 resume-rewrite 一个跑通）
@@ -1391,8 +1523,25 @@ npm test       退出码 0 ✅
 ```
 
 ```bash
-# 1. 安装 Rust（Tauri 前置）
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+# ✅ 已完成（第二十轮）：Rust 工具链与完整构建
+#    ★ 第一步不是「装 Rust」，而是「**先查 PATH**」：
+#      ls ~/.cargo/bin 2>/dev/null && export PATH="$HOME/.cargo/bin:$PATH"
+#      → 本机 rustc 1.99.1 / cargo 1.99.1 **早就装好了**，只是不在 PATH 上。
+#        第十九轮把它误判成「工具链不可用」写进了文档，导致后续轮次直接绕开，
+#        一绕就绕过了两个真实缺陷（见 R48）。
+#    ✓ cargo test --lib                    # 132/132
+#    ✓ cargo build --release               # 零警告（--lib 全绿但 release 曾炸过，见 R50）
+#    ✓ npx tauri build --no-bundle         # 12MB arm64 可执行文件
+#    ✓ 端到端正向 22 项断言 / 反向 9 项断言（scripts/e2e_resume*.ts）
+#    → 详见 docs/benchmarks.md §20
+```
+
+```bash
+# 1. ★ 已完成 —— 但**先查 PATH 再决定要不要装**
+#    ls ~/.cargo/bin 2>/dev/null && export PATH="$HOME/.cargo/bin:$PATH"
+#    → 本机 rustc 1.99.1 / cargo 1.99.1 早已装好，只是 shell PATH 里没有。
+#    → 真要装（仅当上面 ls 无输出）：
+#      curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 
 # 2. 初始化 Tauri 2 项目
 npm create tauri-app@latest app -- --template react-ts
@@ -1414,9 +1563,11 @@ npm create tauri-app@latest app -- --template react-ts
 #      0.8B 正确率 0/6，应改用正则从原文定位，而不是交给模型
 #    → 「项目名称」同理：内嵌写法 2B 0/6，显式标签写法 5/6
 
-# 4.2 ★ 已完成（第八轮）：Rust 侧真机验证链路
-#    cargo test --lib                                    # 32/32
+# 4.2 ★ 已完成（第八轮 + 第二十轮）：Rust 侧真机验证链路
+#    cargo test --lib                                    # 32/32 → 132/132
 #    cargo run --example sidecar_smoke -- <model.gguf>    # 真机冒烟
+#    cargo build --release                                # ★ 第二十轮：零警告通过
+#    npx tauri build --no-bundle                          # ★ 第二十轮：12MB arm64
 
 # 5. 实机验证（在真实 8GB Windows 机器上）★ 仍待做
 #    → 内存检测准确性（Windows 分支已实现，待实机确认）

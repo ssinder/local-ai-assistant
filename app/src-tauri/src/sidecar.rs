@@ -282,12 +282,43 @@ pub async fn start(&self, app: &tauri::AppHandle, cfg: SidecarConfig) -> Result<
         Ok(status)
     }
 
+    /// ★★★★ 停止推理引擎
+    ///
+    /// ★★★ 第二十轮修复：`MutexGuard` **不能跨 `.await` 存活**。
+    ///
+    ///   原写法：
+    ///   ```rust
+    ///   if let Some(mut child) = self.child.lock().unwrap().take() {
+    ///       let _ = child.kill().await;   // ← guard 活到这里
+    ///   }
+    ///   ```
+    ///   `self.child.lock()` 返回的 `MutexGuard` 在 `if let` 的整个块里都活着，
+    ///   而块内有 `.await` → 整个 `Future` 变成 **非 `Send`**。
+    ///
+    ///   后果（`cargo build --release` 才暴露，`cargo test --lib` **发现不了**）：
+    ///   Tauri 的 `generate_handler!` 要求命令的 Future 是 `Send`，
+    ///   于是 `start_sidecar` / `stop_sidecar` **编译失败**：
+    ///   `MutexGuard<'_, Option<Child>> cannot be sent between threads safely`。
+    ///
+    ///   → 修法：把 guard 从临时变量里**取出来**，让它在 `.await` 之前就析构。
+    ///     `let mut guard = ...; let child = guard.take(); drop(guard);`
+    ///     这样 `.await` 时已经没有 guard 存活了。
+    ///
+    /// ★★ 教训：「`cargo test --lib` 全绿」不等于「能编译」。
+    ///   命令函数的 `Send` 约束只有在 `main.rs` 的 handler 注册时才被检查。
     pub async fn stop(&self) {
-        if let Some(mut child) = self.child.lock().unwrap().take() {
+        // ★ 先取出来，再释放锁，最后才 await
+        let child = {
+            let mut guard = self.child.lock().unwrap();
+            guard.take()
+        };
+
+        if let Some(mut child) = child {
             // ★ tokio::process::Child 的 kill/wait 都是 async 的
             let _ = child.kill().await;
             let _ = child.wait().await;
         }
+
         let mut st = self.status.lock().unwrap();
         st.running = false;
         st.pid = None;
@@ -320,29 +351,44 @@ pub async fn start(&self, app: &tauri::AppHandle, cfg: SidecarConfig) -> Result<
     ///
     /// 关键场景：Vulkan 显存不足时 llama.cpp **不会**自动回退 CPU，
     /// 而是直接报错退出。没有这段，用户只能看到「启动超时」这种无法自诊断的信息。
+    ///
+    /// ★★★★ 第二十轮修复：`MutexGuard` **不能跨 `.await` 存活**。
+    ///
+    ///   原写法在 `let mut guard = self.child.lock().unwrap();` 之后直接
+    ///   `stderr.read(&mut buf).await` —— guard 活过了 await → Future 非 `Send`
+    ///   → `start_sidecar` 编译失败。
+    ///
+    ///   → 修法：把「需要 await 的那部分」在**锁外**完成。
+    ///     但 stderr 管道本身在 `Child` 里，必须借出引用…
+    ///     → 这里用 `Mutex` 换成能跨 await 的设计代价太大，
+    ///       改用**先把 stderr 读出来再 await**的等价写法：
+    ///       在锁内把 stderr 的所有权「取出来」（`take()`），锁立刻释放，
+    ///       然后在锁外 await 读取。
     async fn diagnose_exit(&self) -> (Option<i32>, String) {
-        let mut guard = self.child.lock().unwrap();
-        let child = match guard.as_mut() {
-            Some(c) => c,
-            None => return (None, String::new()),
-        };
-        // 若进程仍在跑说明只是健康检查没通过，不做退出码判断
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let code = status.code();
-                // 读取 stderr 尾部
-                let mut tail = String::new();
-                if let Some(stderr) = child.stderr.as_mut() {
-                    use tokio::io::AsyncReadExt;
-                    let mut buf = vec![0u8; 8192];
-                    if let Ok(n) = stderr.read(&mut buf).await {
-                        tail = String::from_utf8_lossy(&buf[..n]).to_string();
-                    }
-                }
-                (code, tail)
+        // ★ 在锁内把 stderr 管道取出来，锁随即释放
+        let (exit_code, stderr_pipe) = {
+            let mut guard = self.child.lock().unwrap();
+            let child = match guard.as_mut() {
+                Some(c) => c,
+                None => return (None, String::new()),
+            };
+            // 若进程仍在跑说明只是健康检查没通过，不做退出码判断
+            match child.try_wait() {
+                Ok(Some(status)) => (status.code(), child.stderr.take()),
+                _ => (None, None),
             }
-            _ => (None, String::new()),
+        };
+
+        // ★ 在锁外 await —— 此时已经没有 MutexGuard 存活
+        let mut tail = String::new();
+        if let Some(mut stderr) = stderr_pipe {
+            use tokio::io::AsyncReadExt;
+            let mut buf = vec![0u8; 8192];
+            if let Ok(n) = stderr.read(&mut buf).await {
+                tail = String::from_utf8_lossy(&buf[..n]).to_string();
+            }
         }
+        (exit_code, tail)
     }
 
     /// 崩溃自恢复：检测到进程已退出则尝试重启

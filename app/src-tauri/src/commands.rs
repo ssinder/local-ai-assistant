@@ -758,14 +758,135 @@ pub async fn llm_chat(
 ///
 /// ★ 与 TS 侧 `offline.ts::assertLoopbackEndpoint` 语义一致 ——
 ///   两处必须同步改，否则会出现「前端放行、Rust 拒绝」或反之的割裂。
+///
+/// ★★★ 第二十轮修复：**Rust 版此前与 TS 版口径并不一致**。
+///   Rust 版用 `host.split(':').next()` 取主机名，
+///   在 `http://[::1]:8080` 上切出 `'['` → IPv6 回环被**误判为非回环**。
+///   （是单元测试 `loopback_check_rejects_non_local_hosts` 抓到的 —— 第十九轮
+///   强调的「反向测试」第一次真的派上了用场。）
+///   → 改为：先剥 IPv6 方括号，再取主机名，最后走与 TS 版一致的判定。
+///
+/// ★ 为什么这不只是「多支持一个地址」：
+///   本函数的**语义是安全边界**。判错的方向有两个，后果完全不同：
+///   - 把回环误判为非回环 → **误杀**（合法端点被拒，产品跑不起来）
+///   - 把非回环误判为回环 → **漏放**（简历原文发到外网）
+///   两者都不可接受，但后者更严重。
+///   → 所以判定必须与 TS 侧**逐条对齐**，并且两边都有反向测试。
 fn is_loopback_url(url: &str) -> bool {
     let rest = match url.split_once("://") {
         Some((_, r)) => r,
         None => return false,
     };
-    let host = rest.split('/').next().unwrap_or("");
-    let host = host.split(':').next().unwrap_or("");
-    matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]")
+
+    // 去掉 path / query / fragment
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+
+    // 去掉 userinfo@（`user:pass@host` 形式）
+    let authority = match authority.rsplit_once('@') {
+        Some((_, after)) => after,
+        None => authority,
+    };
+
+    // ★★★ IPv6：方括号里是完整地址，端口在 `]` 之后
+    //   `host.split(':').next()` 在这里会切出 `'['` —— 这是此前的真实缺陷。
+    let host = if let Some(close) = authority.find(']') {
+        if !authority.starts_with('[') {
+            return false; // 形如 `foo]bar` —— 不是合法 IPv6 字面量
+        }
+        &authority[1..close]
+    } else if authority.matches(':').count() >= 2 {
+        // ★ 裸 IPv6（无方括号）—— 整个 authority 就是地址
+        //   `::1` 里有 2 个冒号；`::1:8080` 里有 3 个。
+        //   → **不能**按「最后一个冒号后是端口」切，否则 `::1` 会被切成 `:`。
+        //   注意：裸 IPv6 带端口在 URL 里本来就必须写方括号
+        //   （`http://::1:8080` 按 RFC 3986 是歧义的），
+        //   这里按「整个当地址」处理，与 TS 侧 `isLoopbackHost` 口径一致。
+        authority
+    } else {
+        // 非 IPv6：最后一个 `:` 之后是端口
+        match authority.rsplit_once(':') {
+            Some((h, _port)) => h,
+            None => authority,
+        }
+    };
+
+    let host = host.trim().to_ascii_lowercase();
+    if host.is_empty() {
+        return false;
+    }
+
+    // FQDN 尾点（`localhost.` ≡ `localhost`）
+    let host = host.strip_suffix('.').unwrap_or(&host);
+
+    if host == "localhost" || host == "::1" || host == "0:0:0:0:0:0:0:1" {
+        return true;
+    }
+
+    // IPv4 回环段 127.0.0.0/8
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.len() == 4 {
+        let mut ok = true;
+        let mut first = 0u32;
+        for (i, p) in parts.iter().enumerate() {
+            if p.is_empty() || !p.chars().all(|c| c.is_ascii_digit()) {
+                ok = false;
+                break;
+            }
+            // 拒绝前导零（`127.000.000.001` 不是合法 IP 写法）
+            if p.len() > 1 && p.starts_with('0') {
+                ok = false;
+                break;
+            }
+            match p.parse::<u32>() {
+                Ok(n) if n <= 255 => {
+                    if i == 0 {
+                        first = n;
+                    }
+                }
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok && first == 127 {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// ★★★★ 共享回环判定表（第二十轮新增）
+///
+/// ★★★ 为什么表要放在 JSON 里、而不是 Rust 里写死一份：
+///   TS 侧与 Rust 侧必须验收**同一批用例**。
+///   此前两边各写各的表、各测各的 —— 两边都绿，但**两边的绿不是同一件事**
+///   （Rust 侧把 `http://[::1]:8080` 判成非回环，TS 侧判成回环）。
+///   → 判定表只有一份，两种语言读同一份字节。
+///
+/// ★ `include_str!` 在**编译期**把文件内容嵌进二进制 ——
+///   不依赖运行时文件路径，所以打包成 .app / NSIS 安装包后依然有效。
+///
+/// ★ 只在测试里用（`#[cfg(test)]`）—— 生产构建不读这张表，
+///   避免「非测试构建」也背上测试数据的体积。
+#[cfg(test)]
+const SHARED_VERDICT_TABLE_JSON: &str =
+    include_str!("../../src/orchestrator/loopback-table.json");
+
+/// 读取共享判定表 —— 返回 (url, 期望放行) 列表
+///
+/// ★ 解析失败时**直接 panic**：判定表坏了却静默跳过所有断言，
+///   测试就会「假绿」—— 那比没有测试更危险。
+#[cfg(test)]
+fn shared_verdict_table() -> Vec<(String, bool)> {
+    let raw: Vec<(String, bool)> = serde_json::from_str(SHARED_VERDICT_TABLE_JSON)
+        .unwrap_or_else(|e| {
+            panic!(
+                "共享回环判定表解析失败: {e}\n  → 表文件: src/orchestrator/loopback-table.json"
+            )
+        });
+    raw
 }
 
 /// ★★ 打开系统文件选择器 —— 返回用户选中的文件
@@ -884,6 +1005,119 @@ mod tests {
         // ★ 没有协议头 —— 不认
         assert!(!is_loopback_url("127.0.0.1:8080"));
         assert!(!is_loopback_url(""));
+    }
+
+    /// ★★★★ 第二十轮新增：Rust 版与 TS 版判定口径必须**逐条一致**
+    ///
+    /// ★★★ 这个测试是为了防住一次真实的口径分裂：
+    ///   Rust 版原来用 `host.split(':').next()` 取主机名，
+    ///   在 `http://[::1]:8080` 上切出 `'['` → IPv6 回环被误判为**非回环**。
+    ///   而 Rust 的注释却写着「与 TS 侧语义一致」——
+    ///   **注释是假的**，而且当时的测试**根本没覆盖 IPv6**。
+    ///
+    /// ★★ 为什么这类缺陷危险：
+    ///   它不报错，只是「某个合法地址被误杀」或「某个非法地址被漏放」。
+    ///   后者会让简历原文出网。
+    ///   → 所以两处实现必须用**同一组用例**验证，且用例要包含边界形式。
+    #[test]
+    fn loopback_check_matches_ts_side_semantics() {
+        // ── IPv6 回环（Rust 版此前在这里判错）──
+        assert!(is_loopback_url("http://[::1]:8080"));
+        assert!(is_loopback_url("http://[::1]"));
+        assert!(is_loopback_url("http://[0:0:0:0:0:0:0:1]:8080"));
+        assert!(is_loopback_url("http://[::1]:8080/v1/chat/completions"));
+        // 裸 ::1（无方括号）—— 整个 authority 就是地址
+        assert!(is_loopback_url("http://::1"));
+        // ★ 裸 IPv6 带端口在 RFC 3986 里是**歧义**的（`::1:8080` 既可读成
+        //   地址 `::1` + 端口 8080，也可读成地址 `::1:8080`）。
+        //   → 一律**拒绝**：拿不准时倾向拒绝（漏放的代价是简历出网）。
+        assert!(!is_loopback_url("http://::1:8080"));
+
+        // ── IPv4 回环段 127.0.0.0/8 ──
+        assert!(is_loopback_url("http://127.0.0.1:8080"));
+        assert!(is_loopback_url("http://127.0.0.2:8080"));
+        assert!(is_loopback_url("http://127.1.2.3:8080"));
+        assert!(is_loopback_url("http://127.255.255.255:8080"));
+
+        // ── localhost 及其变体 ──
+        assert!(is_loopback_url("http://localhost:8080"));
+        assert!(is_loopback_url("http://localhost"));
+        // FQDN 尾点
+        assert!(is_loopback_url("http://localhost.:8080"));
+
+        // ── 必须拒绝：非回环 ──
+        assert!(!is_loopback_url("http://0.0.0.0:8080")); // 「监听所有网卡」
+        assert!(!is_loopback_url("http://[::]:8080")); // IPv6 的「所有网卡」
+        assert!(!is_loopback_url("http://128.0.0.1:8080"));
+        assert!(!is_loopback_url("http://126.255.255.255:8080"));
+        assert!(!is_loopback_url("http://example.com:8080"));
+
+        // ── 必须拒绝：伪装 ──
+        assert!(!is_loopback_url("http://127.0.0.1.evil.com:8080"));
+        assert!(!is_loopback_url("http://localhost.evil.com:8080"));
+        assert!(!is_loopback_url("http://my-localhost:8080"));
+        assert!(!is_loopback_url("http://notlocalhost:8080"));
+        // ★ userinfo 伪装：`http://127.0.0.1@evil.com` 的**主机是 evil.com**
+        assert!(!is_loopback_url("http://127.0.0.1@evil.com:8080"));
+        // ★ 前导零 IP 不是合法写法
+        assert!(!is_loopback_url("http://127.000.000.001:8080"));
+        // ★ 越界八位组
+        assert!(!is_loopback_url("http://127.0.0.256:8080"));
+
+        // ── 必须拒绝：畸形输入 ──
+        assert!(!is_loopback_url(""));
+        assert!(!is_loopback_url("127.0.0.1:8080"));
+        assert!(!is_loopback_url("http://"));
+        assert!(!is_loopback_url("http://:8080"));
+        assert!(!is_loopback_url("http://[]:8080"));
+    }
+
+    /// ★★★ 两处实现的**判定表**必须逐格相同
+    ///
+    ///   这是第二十轮新增的「跨语言口径一致性」测试。
+    ///   之前的做法是「两边各写各的测试」——
+    ///   两边都绿，但**两边的绿可能不是同一件事**。
+    ///   → 现在判定表只有一份（`loopback-table.json`），
+    ///     TS 侧与 Rust 侧**读同一份数据**，各自跑同一张表。
+    #[test]
+    fn loopback_verdict_table_is_shared() {
+        let cases = shared_verdict_table();
+        assert!(
+            cases.len() >= 25,
+            "判定表条目过少（{}）—— 共享表可能被截断了",
+            cases.len()
+        );
+        for (url, expected) in &cases {
+            let actual = is_loopback_url(url);
+            assert_eq!(
+                actual, *expected,
+                "回环判定与共享判定表不一致: {url} → 放行={actual}，期望放行={expected}"
+            );
+        }
+    }
+
+    /// ★★★ 共享判定表本身必须能被正确解析
+    ///
+    ///   如果 JSON 格式坏了，上面的测试会「全部条目都没跑」而假绿。
+    ///   → 必须单独断言条目数与首末条目。
+    #[test]
+    fn shared_verdict_table_is_well_formed() {
+        let cases = shared_verdict_table();
+        assert!(!cases.is_empty(), "共享判定表解析为空");
+        assert_eq!(
+            cases.first().map(|c| c.0.as_str()),
+            Some("http://127.0.0.1:8080"),
+            "共享判定表首条不是预期的 127.0.0.1"
+        );
+        // 必须同时包含「放行」与「拒绝」两类 —— 只有一类的表是无效的自检
+        assert!(
+            cases.iter().any(|c| c.1),
+            "共享判定表里没有一条「放行」用例"
+        );
+        assert!(
+            cases.iter().any(|c| !c.1),
+            "共享判定表里没有一条「拒绝」用例"
+        );
     }
 
     /// ★★★ 「相似主机名」不得被当成回环

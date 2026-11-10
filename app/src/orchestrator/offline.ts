@@ -53,6 +53,9 @@
  *   后者一旦被打破，用户的信任就没了。
  */
 
+// ★ 共享判定表 —— 与 Rust 侧共用同一份验收基准（第二十轮新增）
+import { checkLoopbackVerdictTable } from './loopback-table.ts'
+
 // ─────────────────────────────────────────────────────────────
 // 端点判定
 // ─────────────────────────────────────────────────────────────
@@ -89,6 +92,9 @@ export function isLoopbackHost(host: string): boolean {
   if (m) {
     const octets = m.slice(1).map((x) => Number(x))
     if (octets.some((n) => n > 255)) return false
+    // ★ 前导零不是合法 IP 写法（`127.000.000.001`）——
+    //   第二十轮：Rust 侧拒绝、TS 侧放行，是一处真实的口径分裂。
+    if (m.slice(1).some((x) => x.length > 1 && x.startsWith('0'))) return false
     return octets[0] === 127
   }
 
@@ -124,29 +130,40 @@ export function classifyEndpoint(url: string): EndpointPolicy {
   if (m) {
     scheme = raw.slice(0, raw.indexOf('://')).toLowerCase()
     host = m[1]!
-    // 去掉 userinfo@host:port
-    const at = host.lastIndexOf('@')
-    if (at >= 0) host = host.slice(at + 1)
     // 去掉 path/query/fragment
     const cut = host.search(/[/?#]/)
     if (cut >= 0) host = host.slice(0, cut)
-    // 去掉端口
-    const colon = host.lastIndexOf(':')
-    // IPv6 要先去掉方括号
+    // 去掉 userinfo@（`user:pass@host` 形式）——
+    // ★ 注意必须用 rsplit：`http://a@b@host` 的真实主机是 `host`。
+    const at = host.lastIndexOf('@')
+    if (at >= 0) host = host.slice(at + 1)
+
+    // ★★★ 提取主机名 —— 第二十轮重写，与 Rust 版 `is_loopback_url` 逐条对齐
     if (host.startsWith('[')) {
+      // IPv6 字面量：方括号内是完整地址，端口在 `]` 之后
       const close = host.indexOf(']')
-      if (close >= 0) {
-        const after = host.slice(close + 1)
-        host = host.slice(0, close + 1)
-        if (after.startsWith(':')) host = host
+      if (close < 0) {
+        return { allowed: false, reason: 'IPv6 地址的方括号没有闭合', host }
       }
-    } else if (colon >= 0) {
-      host = host.slice(0, colon)
+      host = host.slice(0, close + 1)
+    } else if ((host.match(/:/g) ?? []).length >= 2) {
+      // ★ 裸 IPv6（无方括号）—— 整个 host 就是地址。
+      //   `::1` 有 2 个冒号；`::1:8080` 有 3 个。
+      //   → **不能**按「最后一个冒号后是端口」切，否则 `::1` 会被切成 `:`。
+      //   （此前 TS 侧正是这么切的，导致 `http://::1` 被判成非回环，
+      //     而 `http://::1:8080` 被判成回环 —— 自相矛盾。）
+    } else {
+      // 非 IPv6：最后一个 `:` 之后是端口
+      const colon = host.lastIndexOf(':')
+      if (colon >= 0) host = host.slice(0, colon)
     }
   } else {
-    // 裸 host 或 host:port
-    const colon = host.lastIndexOf(':')
-    if (colon >= 0 && !host.startsWith('[')) host = host.slice(0, colon)
+    // 裸 host 或 host:port —— ★ 没有协议头一律不认（与 Rust 版一致）
+    return {
+      allowed: false,
+      reason: '地址缺少协议头（http:// 或 https://）',
+      host,
+    }
   }
 
   if (scheme && scheme !== 'http' && scheme !== 'https') {
@@ -184,6 +201,28 @@ export function assertLoopbackEndpoint(url: string): void {
       `  → 本应用的模型推理只允许连本机的 llama-server（127.0.0.1 / localhost）。`,
     )
   }
+}
+
+/**
+ * ★★★★ 自检：TS 侧判定必须与共享判定表逐格一致
+ *
+ * ★★★ 这是第二十轮的核心防线。
+ *   此前 Rust 侧与 TS 侧**注释写着「语义一致」，实现却不一致** ——
+ *   而且两边的测试**都是绿的**。
+ *   → 因为两边各测各的，没有共享的验收基准。
+ *
+ * ★ 现在的做法：判定表只有一份（`loopback-table.ts`），
+ *   两边各自实现、但**都跑同一张表**。
+ *   任何一边改出口径而忘了另一边，测试立刻红。
+ *
+ * @returns 不一致的条目（空数组 = 全部一致）
+ */
+export function selfCheckLoopbackVerdictTable(): Array<{
+  url: string
+  expected: boolean
+  actual: boolean
+}> {
+  return checkLoopbackVerdictTable('TS/offline.ts', (url) => classifyEndpoint(url).allowed)
 }
 
 // ─────────────────────────────────────────────────────────────

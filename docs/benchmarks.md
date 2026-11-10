@@ -3906,3 +3906,385 @@ Rust 单元测试  ⚠️ 本轮未验证（工具链不可用，见下）
 ★ 这三条必须写进文档 ——
    「测试全绿」不等于「产品可用」，
    而 Rust 侧那三条命令是本轮**唯一没有编译器把关**的代码。
+
+---
+
+## 20. ★★★★★ 第二十轮：把「Rust 装好了」这件事查清楚，然后跑通真机端到端
+
+> 本轮起点是第十九轮留下的唯一高杠杆待办：
+> **「Rust 工具链可用后，编译验证三个新命令」**。
+
+### 20.1 ★★★ 起点：工具链不是「没装」，是「不在 PATH 上」
+
+第十九轮的结论写着「本机 `rustc` / `cargo` 均 `command not found`」。
+
+**本轮第一件事就是去查这句话的真伪** —— 结果是：
+
+```text
+$ ls ~/.cargo/bin
+cargo  cargo-miri  cargo-clippy  clippy-driver  rust-analyzer
+rustc   rustfmt    cargo-fmt    rls           rust-lldb
+rustdoc rustup      rust-gdb      rust-gdbgui
+
+$ export PATH="$HOME/.cargo/bin:$PATH"
+$ rustc --version
+rustc 1.99.1 (58cf8f9c3 2026-10-13)
+$ cargo --version
+cargo 1.99.1 (5f94df478 2026-08-27)
+```
+
+**★★ 工具链一直在，只是 shell 的 PATH 里没有 `~/.cargo/bin`。**
+
+> ★★★ 这条教训比「装上 Rust」本身重要得多：
+> **「命令找不到」有两种可能 —— 没装，或者没在 PATH 上。**
+> 前者要装（耗时几十分钟），后者只要 `export PATH=...`（一秒）。
+> 搞错方向，就要付出几十倍的代价。
+>
+> → 而且这类误判会被**写进文档、变成既定事实**，
+>   下一轮读到「工具链不可用」就不会再查一遍，直接绕过去。
+>
+> ★ 铁律：**在写「环境不具备 X」之前，先把 X 找三遍** ——
+>   ① `which X` ② 常见安装位置（`~/.cargo/bin`、`/opt/homebrew/bin`、`/usr/local/bin`）
+>   ③ 包管理器的路径（`brew --prefix`）。
+
+### 20.2 ★★★★★ 编译一开就抓到两个真缺陷
+
+有了工具链，第一件事就是编译。**`cargo test --lib` 立刻红了一个：**
+
+```text
+---- commands::tests::loopback_check_rejects_non_local_hosts stdout ----
+thread '...' panicked at src/commands.rs:877:9:
+assertion failed: is_loopback_url("http://[::1]:8080")
+test result: FAILED. 128 passed; 1 failed
+```
+
+**根因**：`is_loopback_url` 用 `host.split(':').next()` 取主机名，
+在 `[::1]:8080` 上切出 `'['` → **合法的 IPv6 回环地址被误判为非回环**。
+
+**★★ 这个缺陷是第十九轮自己写进去的** —— 那轮加了这条断言，但**从没编译过**，
+所以断言「写对了」却「跑不起来」。
+
+#### ★★★★ 缺陷二：Rust 与 TS 的回环判定口径分裂
+
+修好第一个，立刻暴露第二个 —— 而且这个更严重：
+
+| URL | TS 侧（`offline.ts`） | Rust 侧（修复前） | 一致？ |
+|---|---|---|---|
+| `http://[::1]:8080` | 放行 | **拒绝** | ✗ |
+| `http://::1` | **拒绝** | 拒绝 | ✓（但都是错的口径）|
+| `http://::1:8080` | 放行 | 拒绝 | ✗ |
+| `http://127.000.000.001:8080` | 放行 | 拒绝 | ✗ |
+
+> ★★★ **最讽刺的一点**：Rust 侧那段函数的注释写着
+> 「★ 与 TS 侧 `offline.ts::assertLoopbackEndpoint` 语义一致 ——
+>   两处必须同步改，否则会出现「前端放行、Rust 拒绝」或反之的割裂。」
+>
+> **注释描述的正是实际存在的那个 bug。**
+> 注释在，缺陷在，测试绿（因为两边各测各的）。
+>
+> ★★ 这就是第十八轮「定义了但没接线 = 形同虚设」的**跨语言版本**：
+> 不变量写了、注释写了、函数写了 —— **但没有一处验证两边的行为真的相同。**
+
+#### 修法：判定表只有一份，两种语言读同一份字节
+
+| 做法 | 问题 |
+|---|---|
+| 各写各的表 | 回到老路 —— 两边都绿，但绿的不是同一件事 |
+| 把表写死成 TS 数组 | Rust 侧只能**手抄**一份 —— 还是两份 |
+| **表放 JSON，两边都读** | ✓ 改口径只改一处 |
+
+```typescript
+// app/src/orchestrator/loopback-table.ts
+import rawTable from './loopback-table.json' with { type: 'json' }
+export const LOOPBACK_VERDICT_TABLE = rawTable
+```
+
+```rust
+// app/src-tauri/src/commands.rs
+#[cfg(test)]
+const SHARED_VERDICT_TABLE_JSON: &str =
+    include_str!("../../src/orchestrator/loopback-table.json");
+```
+
+★ `include_str!` 在**编译期**嵌入 —— 打包成 .app / NSIS 后依然有效，不依赖运行时路径。
+
+**判定表定稿（29 条，含边界与伪装形式）**：
+
+| 类别 | 例子 | 期望 |
+|---|---|---|
+| IPv4 回环段 | `127.0.0.1` / `127.0.0.2` / `127.255.255.255` | 放行 |
+| localhost | `localhost` / `LOCALHOST` / `localhost.`（FQDN 尾点） | 放行 |
+| IPv6 回环 | `[::1]:8080` / `[::1]` / `[0:0:0:0:0:0:0:1]:8080` | 放行 |
+| 裸 IPv6 | `::1` | 放行 |
+| 「所有网卡」 | `0.0.0.0` / `[::]` | **拒绝** |
+| 非回环 | `128.0.0.1` / `192.168.x.x` / `example.com` | 拒绝 |
+| 伪装 | `127.0.0.1.evil.com` / `localhost.evil.com` / `my-localhost` | 拒绝 |
+| **userinfo 伪装** | `http://127.0.0.1@evil.com`（真实主机是 evil.com） | 拒绝 |
+| 畸形 IP | `127.000.000.001`（前导零）/ `127.0.0.256`（越界） | 拒绝 |
+| 缺协议头 | `127.0.0.1:8080`（裸写） | 拒绝 |
+| 畸形 | `http://` / `http://:8080` / `http://[]:8080` | 拒绝 |
+
+★ **裸 IPv6 带端口（`http://::1:8080`）一律拒绝** ——
+  RFC 3986 里它是歧义的（既可读成地址+端口，也可读成地址本身），
+  而漏放的代价是简历出网 → **拿不准时倾向拒绝**。
+
+**修完之后又暴露出 TS 侧自己的一个自相矛盾**：
+`http://::1` 判 false、`http://::1:8080` 判 true —— 同一个地址，加个端口就变了。
+根因是「按最后一个冒号切端口」对裸 IPv6 不成立 → 改为「冒号数 ≥ 2 时整体当地址」。
+
+#### 判定表的三道防线
+
+```typescript
+// TS 侧自检
+check('★★ TS 侧判定与共享表逐格一致', selfCheckLoopbackVerdictTable().length === 0)
+check('★ 共享表条目不少于 25 条（防止表被清空后「假绿」）', LOOPBACK_VERDICT_TABLE.length >= 25)
+check('★ 共享表同时包含「放行」与「拒绝」用例', ...)
+```
+
+```rust
+// Rust 侧
+assert!(cases.len() >= 25, "判定表条目过少 —— 共享表可能被截断了");
+assert!(cases.iter().any(|c| c.1), "共享判定表里没有一条「放行」用例");
+```
+
+★ **「表被清空 → 断言全跳过 → 测试假绿」**是这类自检的经典陷阱，
+  所以必须同时断言**条目数**与**正反两类都有**。
+
+### 20.3 ★★★★ `cargo test --lib` 全绿，但 `cargo build --release` 编译失败
+
+修完回环判定，`cargo test --lib` **132/132 全绿**。
+
+但 `cargo build --release` 炸了：
+
+```text
+error[E0277]: `MutexGuard<'_, Option<Child>>` cannot be sent between threads safely
+   --> src/main.rs:20:25
+    |
+ 20 |   .invoke_handler(tauri::generate_handler![
+    |   ^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: required by a bound in `tauri::ipc::private::ResultFutureTag::future`
+```
+
+**根因**：`sidecar.rs::stop()` 里
+
+```rust
+if let Some(mut child) = self.child.lock().unwrap().take() {
+    let _ = child.kill().await;      // ← MutexGuard 活到了这里
+    let _ = child.wait().await;
+}
+```
+
+`self.child.lock()` 返回的 `MutexGuard` 在整个 `if let` 块里都活着，
+而块内有 `.await` → 整个 `Future` **不是 `Send`**。
+Tauri 的 `generate_handler!` 要求命令的 Future 是 `Send` → 编译失败。
+
+**★★ 这是第十九轮就存在的隐藏缺陷**，只是那轮没编译所以没发现。
+
+> ★★★★ **「`cargo test --lib` 全绿」不等于「能编译」**：
+> 命令函数的 `Send` 约束**只在 `main.rs` 注册 handler 时**才被检查，
+> 而 `--lib` 测试根本不编译 `main.rs`。
+>
+> → 结论：**测试通过 ≠ 构建通过 ≠ 产品能跑**。三者必须分别验。
+
+**修法**（两处）：
+
+```rust
+// stop()：先把值取出来，锁随即释放，最后才 await
+let child = {
+    let mut guard = self.child.lock().unwrap();
+    guard.take()
+};
+if let Some(mut child) = child {
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+}
+```
+
+```rust
+// diagnose_exit()：把 stderr 管道在锁内 take() 出来，在锁外 await 读
+let (exit_code, stderr_pipe) = {
+    let mut guard = self.child.lock().unwrap();
+    /* ... try_wait() ... */
+};
+// ← 锁已释放，这里才 await
+if let Some(mut stderr) = stderr_pipe { stderr.read(&mut buf).await; }
+```
+
+### 20.4 ★★★★★ Tauri 应用完整构建成功 —— 第十九轮遗留的核心缺口解除
+
+```text
+$ npx tauri build --no-bundle
+   Compiling tauri v2.12.5
+   Compiling local-ai-assistant v0.1.0
+   Compiling wry v0.57.1
+    Finished `release` profile [optimized] target(s) in 19.72s
+       Built application at: .../target/release/local-ai-assistant
+
+$ ls -lh target/release/local-ai-assistant
+-rwxr-xr-x  12M  Mach-O 64-bit executable arm64
+```
+
+★★ **12MB 的 arm64 可执行文件** —— 这是「安装包 3-15MB」这个产品承诺的第一个实物证据。
+
+### 20.5 ★★★★★ 真机端到端：完整跑通「简历改写」
+
+> ★★★ 前十九轮**没有任何一个测试跑过完整的产品路径**。
+> 全部是分段验证：单元测试验函数、契约测试验接线、打包验能编译。
+>
+> 但「每段都对」**推不出**「整条路对」——
+> 第十八轮的 `readAfterWrite` 就是「每段都对，整条路是错的」。
+
+#### 20.5.1 第一次跑：失败 —— 而且失败得很有价值
+
+```text
+  · step_start [extract_profile]
+  · step_retry [extract_profile] — 模型产生了 3059 字思考内容（content 可能为空）。
+                                  请确认 sidecar 启动参数包含 --reasoning off，且所用模型是非思考型。
+  · step_retry [extract_profile] — 模型产生了 3273 字思考内容…
+  · step_fail  [extract_profile] — 步骤「extract_profile」重试 2 次仍未通过校验。
+```
+
+★ 关口**正确地拦下了**空输出并重试 —— 这本身说明关口在工作。
+
+但根因是**我的测试环境配错了**：手敲的 llama-server 漏了 `--reasoning off`。
+产品代码 `build_llama_args()` 里是有的（第 126 行，还带着完整的实测记录注释）。
+
+> ★★ 顺带说明一件事：**这个坑早就被实测记录下来了**
+> （`llm.ts` 文件头第 15 条 + `sidecar.rs` 第 114~127 行），
+> 所以产品没踩。踩的是我手搓的测试环境。
+> → **测试环境必须复用产品的配置**，否则测的就不是产品了。
+
+#### 20.5.2 按产品参数重启后：全绿
+
+```text
+$ llama-server --model qwen3.5-2b-q4km.gguf --host 127.0.0.1 --port 8399 \
+    --ctx-size 4096 --parallel 1 --threads 8 --api-key ... \
+    --cors-origins "tauri://localhost" --no-webui --jinja --reasoning off
+```
+
+**正向验收（22 项断言全过）**：
+
+```text
+── 3. 完整链路执行（七道关口） ──
+  ✓ 执行成功（10.0s）
+  事件序列（共 9 条）:
+    · step_start [read_resume]     · step_ok [read_resume] — 19ms
+    · step_start [extract_profile] · step_ok [extract_profile] — 2383ms
+    · step_start [rewrite]         · step_ok [rewrite] — 7557ms
+    · step_start [export]          · step_ok [export] — 29ms
+    · scenario_end
+
+── 4. 断言：各道关口的状态 ──
+  ✓ 4 个步骤都启动了 / 都成功
+  · 重试次数: 0
+  ✓ 没有致命校验失败
+  ✓ 抽取到了工作经历（不是空壳）
+  ✓ 抽取到了教育经历（不是空壳）
+  ★ 抽取到的公司名确实出自原文
+  ★ 抽取到的学校名确实出自原文
+
+── 5. 断言：产出物 ──
+  ✓ 产出文件存在且非空（1199 字符）
+  ✓ 产出物不少于 50 字符（产出物验收门槛）
+  ✓ 产出物是合法 JSON
+  ★ 产出物里没有校验提示语泄漏
+  ★ 改写后工作经历条数与抽取阶段一致
+  ★ 改写后公司名确实出自原文（不得凭空编造）
+  ★ 岗位匹配度是 高/中/低 之一
+  ★ 改写说明非空且每条原因不少于 8 字
+```
+
+**实际产出**（模型真跑出来的，不是构造的）：
+
+```json
+{
+  "岗位匹配度": "高",
+  "个人简介": "拥有清华大学计算机科学与技术本科背景，具备 2 年字节跳动高级后端开发经验，
+               精通 Go 语言及微服务架构，擅长通过 Go 与 Redis 优化推荐召回系统…",
+  "工作经历": [{
+    "公司": "字节跳动", "职位": "高级后端开发工程师", "时间": "2022-至今",
+    "职责描述": "负责推荐召回优化项目，使用 Go 与 Redis 提升召回率 30%；
+                 搭建微服务网关，日均处理请求 2 亿次。"
+  }],
+  "技能": ["Go", "Python", "Java", "MySQL", "Redis", "Kafka", ...]
+}
+```
+
+> ★★★ 值得注意的是：**改写后的内容依然忠于原文**
+> （「字节跳动」「推荐召回优化项目」「提升召回率 30%」「日均 2 亿次」全部逐字保留），
+> 只是表达被重组了。这正是业务规则 `array_items_from_source` 与
+> `experience_count_consistent` 想要保证的东西 —— 现在**实测确认了它们真的在起作用**。
+
+#### 20.5.3 ★★★★ 反向验收：关口真的在拦（9/9）
+
+> ★★ **只会放行的自检是假保护。**
+> 第十八轮那条教训必须在这里兑现 ——
+> 每道关口都要有「构造它该拒绝的输入」的测试。
+
+| 坏输入 | 应被哪道关口拦 | 实测 |
+|---|---|---|
+| **空文件** | ⑤ 输入预检 | ✓ 拦下，报错说清「文件是空的」 |
+| **乱码文件**（不可打印字符占 > 30%） | ⑤ 输入预检 | ✓ 拦下 |
+| **空洞内容**（60 个 `a`） | ④ 合理性校验 | ✓ 拦下，报「输出内容全为空值或占位符（3 个字段全部没有有效信息）」 |
+| **未授权路径**（授权目录之外的文件） | Rust 授权检查 | ✓ 拦下，报错提到授权 |
+| **对照组：正常输入** | —— | ✓ **没有被误拦**，产出合格产出物 |
+
+★ 最后那条对照组最关键：**防止「为了通过测试而把什么都拦掉」**。
+一个把所有输入都拒绝的程序，也能让「拦截率 100%」这个指标变得毫无意义。
+
+### 20.6 本轮的全部测试增量
+
+```text
+TypeScript 全量
+  runner            59
+  orchestrator      42
+  collapse_guard    10
+  model_compat       9
+  verify_flow       28
+  auto_setup        83
+  validation       114
+  offline           59   ← 51 → 59（共享判定表自检 +8）
+  wiring            60
+  ─────────────────────
+  合计             464   （原 456 → +8）
+
+Rust 单元测试      132   （原 127 → +5）
+Vite build   ✅ 103 modules
+Tauri build ✅ 12MB arm64 可执行文件（★ 首次成功）
+端到端正向  ✅ 22 项断言
+端到端反向  ✅ 9 项断言
+```
+
+### 20.7 ★★★★ 本轮的三条方法论
+
+**① 「命令找不到」有两种可能，别搞错方向**
+
+装 Rust 要几十分钟，加一行 PATH 只要一秒。
+而且搞错方向的代价不只是浪费时间 —— 它会被**写进文档、变成既定事实**，
+下一轮读到「工具链不可用」就不会再查，直接绕过去。
+→ **在写「环境不具备 X」之前，先把 X 找三遍。**
+
+**② 跨语言的不变量，需要一张共享的表才能验证**
+
+「两处实现语义一致」这句注释，在两边的测试**都绿**的情况下，
+与「两处实现语义不一致」是**完全等价**的 —— 因为没有任何东西在验证它。
+→ 不变量要能验证，验收基准就必须**只有一份**。
+
+**③ 测试通过 ≠ 构建通过 ≠ 产品能跑**
+
+- `cargo test --lib` 全绿 → 但 `cargo build --release` 炸（`Send` 约束只在 `main.rs` 里检查）
+- 打包成功 → 但前端没接线（第十九轮）
+- 每段都对 → 但整条路是错的（第十八轮）
+
+→ **三个层次必须分别验，且要有能贯通全程的端到端测试兜底。**
+
+### 20.8 ⚠️ 本轮的已知缺口（如实记录）
+
+| 缺口 | 状态 | 说明 |
+|---|---|---|
+| **Windows 真机** | ❌ 仍未做 | 只有 macOS。Vulkan 核显路径、`GPU_OOM` 降级、Windows 内存检测都要在真机验（任务 #41） |
+| **Windows 打包** | ❌ 未做 | 只验证了 macOS 的 dmg/app。NSIS 打包、签名公证、MSIX 都未验证 |
+| **其余 11 个场景包** | ❌ 未实现 | 只有 `resume-rewrite` 跑通 |
+| **`clippy`** | ⚠️ 装不上 | 离线环境无法 `rustup component add clippy` |
+| **端到端只覆盖正向 1 条链路** | ⚠️ 部分 | `resume-rewrite` 的正向 + 反向都验了，但另外 11 个场景没有 |
+| **模型只测了 Qwen3.5-2B** | ⚠️ 部分 | MiniCPM5-2B 的塌陷问题在单元测试里覆盖了，但没在端到端里复现 |

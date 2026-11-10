@@ -23,9 +23,11 @@ import {
   checkScenarioOffline,
   classifyEndpoint,
   isLoopbackHost,
+  selfCheckLoopbackVerdictTable,
   toolNetworkScope,
   type OfflineCheckableScenario,
 } from '../app/src/orchestrator/offline.ts'
+import { LOOPBACK_VERDICT_TABLE } from '../app/src/orchestrator/loopback-table.ts'
 import { LLMClient } from '../app/src/orchestrator/llm.ts'
 
 let passed = 0
@@ -95,6 +97,58 @@ section('端点分类')
 
   // ★ 端口不影响判定
   check('端口不影响回环判定', classifyEndpoint('http://127.0.0.1:1').allowed)
+}
+
+// ─────────────────────────────────────────────────────────────
+section('跨语言共享判定表（第二十轮新增）')
+
+{
+  // ★★★ 这是本轮的核心防线：
+  //   此前 Rust 侧与 TS 侧**注释写着「语义一致」，实现却不一致** ——
+  //   而两边的测试**都是绿的**。
+  //   根因：两边各写各的判定逻辑，各自的测试也只测自己那套。
+  //   → 现在判定表只有一份（loopback-table.json），两边读同一份字节。
+
+  const mismatches = selfCheckLoopbackVerdictTable()
+  check(
+    '★★ TS 侧判定与共享表逐格一致',
+    mismatches.length === 0,
+    mismatches
+      .map((m) => `  ${JSON.stringify(m.url)}：期望 ${m.expected}，实际 ${m.actual}`)
+      .join('\n'),
+  )
+
+  check(
+    '★ 共享表条目不少于 25 条（防止表被清空后「假绿」）',
+    LOOPBACK_VERDICT_TABLE.length >= 25,
+    `实际 ${LOOPBACK_VERDICT_TABLE.length} 条`,
+  )
+  check(
+    '★ 共享表同时包含「放行」与「拒绝」用例（只有一类的表是无效自检）',
+    LOOPBACK_VERDICT_TABLE.some((c) => c[1]) && LOOPBACK_VERDICT_TABLE.some((c) => !c[1]),
+  )
+
+  // ★ 这几条是第二十轮实测抓到的真实分歧点，单独钉住
+  check(
+    '★★ IPv6 回环 [::1] 被放行（Rust 侧修复前会拒绝）',
+    classifyEndpoint('http://[::1]:8080').allowed,
+  )
+  check(
+    '★★ 裸 ::1 被放行（TS 侧修复前会拒绝，与 ::1:8080 自相矛盾）',
+    classifyEndpoint('http://::1').allowed,
+  )
+  check(
+    '★★ 前导零 IP 被拒绝（127.000.000.001 不是合法写法）',
+    !classifyEndpoint('http://127.000.000.001:8080').allowed,
+  )
+  check(
+    '★★ 裸 IPv6 带端口被拒绝（RFC 3986 歧义，拿不准时倾向拒绝）',
+    !classifyEndpoint('http://::1:8080').allowed,
+  )
+  check(
+    '★★ 缺协议头的裸地址被拒绝（避免绕过判定）',
+    !classifyEndpoint('127.0.0.1:8080').allowed,
+  )
 }
 
 // ─────────────────────────────────────────────────────────────
