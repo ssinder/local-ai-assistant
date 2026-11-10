@@ -43,6 +43,13 @@ import {
   type PreflightOptions,
 } from './preflight.ts'
 import { parseLooseJSON, stripCodeFence } from './model-compat.ts'
+import { BudgetGuard, DEFAULT_BUDGET, type BudgetOptions, type BudgetUsage } from './budget.ts'
+import {
+  classifyFailure,
+  realSleep,
+  type FailureClassification,
+  type Sleeper,
+} from './failure-profile.ts'
 import type { LLMClient } from './llm.ts'
 import type { FileIO } from './host.ts'
 import type {
@@ -78,6 +85,19 @@ import { renderTemplate } from './manifest-loader.ts'
  *   4096 的输出预算 + 2000 的输入 = 6096 < 8192，留了余量。
  */
 const TRUNCATION_RETRY_MAX_TOKENS = 4096
+
+/**
+ * ★★★ 默认失败画像策略（第二十二轮新增）
+ *
+ * ★ 为什么是「函数」而不是「对象 + switch」：
+ *   策略对象让「重试判定」成为一个**可替换**的单元，
+ *   测试可以注入自定义策略来验证「策略真的被调用了」。
+ *
+ * ★ 详细设计见 failure-profile.ts。
+ */
+const DEFAULT_FAILURE_POLICY: FailurePolicy = {
+  classify: (opts) => classifyFailure(opts),
+}
 
 // ─────────────────────────────────────────────────────────────
 // 类型
@@ -159,6 +179,61 @@ export interface RunnerOptions {
   acceptance?: AcceptanceOptions
   /** ★ 关闭产出物验收 */
   disableAcceptance?: boolean
+
+  // ── 第二十二轮新增：运行预算与失败画像 ──────────────────
+  //
+  // ★ 为什么单列一节：
+  //   第十八轮的校验是「拦错误结果」，第二十二轮的预算是「拦失控运行」。
+  //   前者管质量，后者管**成本与时间**——
+  //   对离线产品来说，后者同样致命：一次失控的运行会把用户的机器卡死。
+
+  /**
+   * ★★★ 运行预算配置（第二十二轮新增）
+   *
+   * ★ 优先级：调用方传入 > 场景 manifest 的 `budget:` 段 > 引擎默认值。
+   *   与 preflight / sanity 的优先级规则一致。
+   */
+  budget?: BudgetOptions
+
+  /**
+   * ★★★ 失败画像策略（第二十二轮新增）
+   *
+   * ★ 作用：决定「该不该重试」「要不要退避」。
+   *   默认用 `classifyFailure` 的标准策略。
+   *   传 null = 禁用失败画像（所有失败一律重试，等于回到旧行为）。
+   */
+  failurePolicy?: FailurePolicy | null
+
+  /**
+   * ★ 退避用的睡眠函数（测试注入用）
+   *
+   * ★ 为什么要有：退避 200/400/800ms 会让每个测试多花几百毫秒，
+   *   而测试要跑几百次。→ 注入 noop 让测试瞬间完成。
+   */
+  sleep?: Sleeper
+}
+
+/**
+ * ★★★ 失败画像策略（第二十二轮新增）
+ *
+ * ★ 为什么用「策略对象」而不是简单的布尔开关：
+ *   不同失败需要不同处理，而处理方式未来还会变
+ *   （比如「截断时换小一点的 maxTokens 而不是提高」）。
+ *   → 策略对象让这些变化不需要动 runner 主体。
+ */
+export interface FailurePolicy {
+  /**
+   * 判断一次失败是否值得重试。
+   *
+   * @param err 错误文案
+   * @param finishReason 服务端上报的 finish_reason
+   * @param attempt 当前是第几次尝试（0 = 第一次）
+   */
+  classify: (opts: {
+    err?: string
+    finishReason?: string
+    attempt?: number
+  }) => FailureClassification
 }
 
 export interface RunnerEvent {
@@ -186,6 +261,23 @@ export class Runner {
     confirm?: RunnerOptions['confirm']
     onProgress?: RunnerOptions['onProgress']
   }
+  /**
+   * ★★★ 运行预算守卫（第二十二轮新增）
+   *
+   * ★ 为什么是「每次 run 新建」而不是「构造时新建」：
+   *   预算是**每次运行**的，不是整个 Runner 生命周期的。
+   *   同一个 Runner 实例可能被复用来跑多次（前端每次点「开始」都复用）——
+   *   如果预算在构造时分配，第二次运行就会带着第一次的用量，
+   *   而用户完全不知道。这是「状态泄漏到下一次运行」的典型形态。
+   *
+   * ★ 不是 readonly：run() 里会根据 manifest 的 `budget:` 段重新分配。
+   */
+  private budget: BudgetGuard
+  /** ★ 失败画像策略 */
+  private failurePolicy: FailurePolicy
+  /** ★ 退避睡眠函数 */
+  private sleep: Sleeper
+
   constructor(options: RunnerOptions) {
     this.opts = {
       llm: options.llm,
@@ -197,7 +289,13 @@ export class Runner {
       maxRetries: options.maxRetries ?? 2,
       confirm: options.confirm,
       onProgress: options.onProgress,
+      budget: options.budget ?? {},
+      failurePolicy: options.failurePolicy === undefined ? DEFAULT_FAILURE_POLICY : options.failurePolicy,
+      sleep: options.sleep ?? realSleep,
     }
+    this.budget = new BudgetGuard(this.opts.budget)
+    this.failurePolicy = this.opts.failurePolicy ?? DEFAULT_FAILURE_POLICY
+    this.sleep = this.opts.sleep ?? realSleep
   }
 
   /**
@@ -210,6 +308,23 @@ export class Runner {
     onEvent?: (e: RunnerEvent) => void,
   ): Promise<RunResult> {
     const t0 = Date.now()
+
+    // ★★★ 预算配置解析（第二十二轮新增）★★★
+    //
+    // ★ 优先级：调用方传入 > 场景 manifest 的 `budget:` 段 > 引擎默认值。
+    //   与 preflight / sanity 的优先级规则一致。
+    //
+    // ★★ 为什么要在 run() 里（而不是构造函数里）解析：
+    //   manifest 里的预算是**场景级**的，而 Runner 实例可能跑多个场景。
+    //   在构造函数里读的话，预算会「粘」在第一个场景上 ——
+    //   这是典型的「状态泄漏到下一次运行」。
+    const resolvedBudget: BudgetOptions = {
+      ...DEFAULT_BUDGET,
+      ...(scenario.budget ?? {}),
+      ...(this.opts.budget ?? {}),
+    }
+    this.budget = new BudgetGuard(resolvedBudget)
+
     const emit = (e: RunnerEvent) => {
       try {
         onEvent?.(e)
@@ -223,6 +338,31 @@ export class Runner {
     const stepValues: Record<string, unknown> = {}
     const stepOutputs: Record<string, string> = {}
     const results: StepResult[] = []
+
+    // ★★★ 预算配置合法性检查（第二十二轮新增）★★★
+    //
+    // ★ 为什么在流程开始前就验：
+    //   一个 `maxSteps: 0` 的配置会让流程一步都跑不了，
+    //   而错误发生在「第一步就撞上限」时，用户看到的是
+    //   「超出步骤上限」而不是「配置写错了」——
+    //   后者才是真正该修的东西。
+    const budgetErr = this.budget.validate()
+    if (budgetErr) {
+      emit({
+        type: 'check_fail',
+        message: '预算配置无效，已中止',
+        detail: budgetErr,
+      })
+      return this.fail(
+        scenario,
+        results,
+        t0,
+        'BUDGET_CONFIG_INVALID',
+        `预算配置无效：${budgetErr}`,
+        emit,
+        this.budget.getUsage(),
+      )
+    }
 
     // ★★★ 流程开始前：输入预检 ★★★
     //
@@ -274,6 +414,33 @@ export class Runner {
 
       const step = queue[cursor]!
       const stepId = step.id
+
+      // ★★★ 预算检查点（第二十二轮新增）★★★
+      //
+      // ★★★ 为什么在「发请求之前」而不是「之后」：
+      //   预算超了之后再检查 = 「多做了一步才说超了」。
+      //   那一步可能又花了几千 token 和几十秒 ——
+      //   对离线产品来说，那就是用户在干等。
+      //   → 必须在花钱之前拦。
+      const budgetViolation = this.budget.checkBeforeStep(stepId)
+      if (budgetViolation) {
+        emit({
+          type: 'check_fail',
+          message: '超出运行预算，已停止',
+          detail: budgetViolation.message,
+        })
+        return this.fail(
+          scenario,
+          results,
+          t0,
+          budgetViolation.code,
+          budgetViolation.message,
+          emit,
+          this.budget.getUsage(),
+        )
+      }
+
+      this.budget.recordStep()
       emit({ type: 'step_start', stepId, message: `开始步骤 ${stepId}` })
 
       const res = await this.runStep(step, scenario, stepValues, stepOutputs, emit)
@@ -307,6 +474,7 @@ export class Runner {
           res.error?.code ?? 'STEP_FAILED',
           res.error?.message ?? `步骤「${stepId}」失败`,
           emit,
+          this.budget.getUsage(),
         )
       }
 
@@ -365,6 +533,7 @@ export class Runner {
           `结果一致性检查未通过：\n` +
           audit.issues.map((i) => `  - ${i.message}`).join('\n'),
           emit,
+          this.budget.getUsage(),
         )
       }
       const warns = audit.issues.filter((i) => i.level === 'warning')
@@ -379,12 +548,26 @@ export class Runner {
 
     emit({ type: 'scenario_end', message: '场景执行完成' })
 
+    // ★★★ 可观测性指标（第二十二轮新增）★★★
+    //
+    // ★ 对齐 FinOps guardrails 的 metrics 清单：
+    //   - cost per completed task → 本项目无 API 账单，用 token 数代替
+    //   - budget-hit rate → 由失败时的 error.code 判定
+    //   - retries per task → usage.retries
+    //   - steps per task → usage.steps
+    //   - tool-call 分布 → usage.perTool
+    //
+    // ★★ 为什么必须记在**成功路径**上：
+    //   只记失败路径的话，统计出来的「平均 token 消耗」全是失败的消耗，
+    //   而失败的消耗通常远高于成功 —— 拿它调预算会调错方向。
+    const usage = this.budget.getUsage()
     return {
       scenarioId: scenario.manifest.id,
       ok: true,
       steps: results,
       finalValue: last?.value,
       totalLatencyMs: Date.now() - t0,
+      usage,
     }
   }
 
@@ -539,6 +722,30 @@ export class Runner {
       )
     }
 
+    // ★★★ 工具调用预算检查（第二十二轮新增）★★★
+    //
+    // ★★★ 为什么放在「渲染之后」而不是「渲染之前」：
+    //   重复调用检测需要**真实参数**才能算指纹。
+    //   如果在渲染前检查，「同一个工具 + 同一个模板」会看起来都一样，
+    //   但渲染后它们可能指向不同的文件（模板变量不同）——
+    //   → 误报重复调用，拦掉合法的操作。
+    //
+    // ★★★ 为什么这条检查重要（本项目的特殊性）：
+    //   本项目的脚本步骤是**确定性纯函数** ——
+    //   同一个工具 + 同样的参数 = 同样的结果。
+    //   → 重复调用**必然是浪费**，而且强烈暗示配置写错了
+    //     （分支条件写反、参数模板写错）。
+    //   → 这正是 CrewAI 的 `MAX_REPEATED_TOOL_CALLS` 要解决的问题，
+    //     本项目把它提前到了「结果相同」之前 —— 因为我们能**证明**结果会相同。
+    const toolViolation = this.budget.checkToolCall(step.tool, rendered)
+    if (toolViolation) {
+      // ★ 用一个专门的错误码，便于前端区分「预算问题」与「工具本身出错」
+      const err = new Error(toolViolation.message)
+      ;(err as Error & { budgetCode?: string }).budgetCode = toolViolation.code
+      throw err
+    }
+    this.budget.recordToolCall(step.tool, rendered)
+
     return tool(rendered, {
       grantedPaths: this.opts.grantedPaths,
       // ★★★ 文件 IO 宿主透传（第十九轮）—— 工具代码在两种宿主下完全相同
@@ -604,6 +811,44 @@ export class Runner {
         })
       }
 
+      // ★★★★★ 预算检查点（第二十二轮新增）—— 在**每次模型调用之前** ★★★★★
+      //
+      // ★★★★ 为什么不能只在「步骤之间」检查：
+      //   步骤之间的检查拦不住**步骤内的重试**。
+      //   而重试恰恰是最烧 token 的地方 ——
+      //   一个步骤重试 3 次 = 3 倍消耗，全在「步骤之间」检查的盲区里。
+      //
+      // ★★★ 为什么还要「预估」而不是只看「已用」：
+      //   已用 800、预算 900、再发一次 400 token 的调用 → 总共 1200，超 33%。
+      //   而那 400 token 已经在小模型上跑了十几秒，用户白等。
+      //   → 必须在发请求**之前**判断「这次会不会超」。
+      //
+      // ★★ 这条检查同时覆盖了「重试」与「下一步」两种情况：
+      //   因为它就在 `llm.chat` 的正上方 ——
+      //   无论这次调用是首次尝试还是第 N 次重试，都要过这一关。
+      const llmViolation = this.budget.checkBeforeLLMCall(step.id)
+      if (llmViolation) {
+        emit({
+          type: 'check_fail',
+          stepId: step.id,
+          message: '超出运行预算，已停止',
+          detail: llmViolation.message,
+        })
+        // ★ 直接终止整个运行 —— 不再重试
+        //   （重试只会再花一次钱，而预算已经不够了）
+        return {
+          stepId: step.id,
+          ok: false,
+          error: {
+            code: llmViolation.code,
+            message: llmViolation.message,
+          },
+          attempts,
+          latencyMs: Date.now() - t0,
+          degraded: false,
+        }
+      }
+
       const r = await this.opts.llm.chat({
         system: step.system,
         user,
@@ -612,6 +857,13 @@ export class Runner {
         temperature: step.temperature,
         maxTokens,
       })
+
+      // ★★★ token 记账（第二十二轮新增）★★★
+      //
+      // ★ 必须在**每次**调用后记，包括失败的那次 ——
+      //   失败的调用同样消耗了 prompt tokens（prompt 每次都要重新 eval）。
+      //   只记成功的会**低估**真实消耗。
+      this.budget.recordLLMCall(r.usage)
 
       if (!r.ok) {
         lastErr = r.error ?? '未知错误'
@@ -650,6 +902,45 @@ export class Runner {
             lastIssues = [{ path: '$', message: lastErr, level: 'error' }]
           }
         }
+
+        // ★★★★★ 第二十二轮：按失败画像决定要不要重试 ★★★★★
+        //
+        // ★★★ 为什么这是本轮最实用的改进之一：
+        //   旧逻辑：**任何**失败都重试 2 次。
+        //   → 但「模型产生了思考内容」（sidecar 参数错）、
+        //     「连不上本地模型服务」（引擎没启动）这两类，
+        //     重试 2 次 = 让用户**白等 1~2 分钟**，最后还是同一个错。
+        //
+        //   ★★ 对本地模型尤其致命：单次推理要几秒到几十秒，
+        //     2B 模型在轻薄本上更慢 —— 「明知不会成功还重试」
+        //     是「软件很卡」的最主要来源。
+        //
+        // ★★★ 对齐 Temporal 的做法：
+        //   「按失败画像分组，各自独立的 Retry Policy ——
+        //     配置错误应该 fail fast 而不是烧掉重试次数。」
+        const classification = this.failurePolicy.classify({
+          err: lastErr,
+          finishReason: r.finishReason,
+          attempt,
+        })
+        if (!classification.retryable) {
+          // ★ 不该重试 → 立刻失败，把**原因分类**告诉用户
+          lastErr = `${lastErr}（${classification.reason}）`
+          lastIssues = [{ path: '$', message: lastErr, level: 'error' }]
+          break
+        }
+
+        // ★ 瞬时故障 → 退避后重试（让引擎/服务有时间恢复）
+        if (classification.backoffMs > 0) {
+          emit({
+            type: 'step_retry',
+            stepId: step.id,
+            message: `步骤 ${step.id} 遇到临时问题，稍后重试`,
+            detail: `${classification.reason}（${classification.backoffMs}ms 后重试）`,
+          })
+          await this.sleep(classification.backoffMs)
+        }
+        this.budget.recordRetry()
         continue
       }
 
@@ -669,6 +960,8 @@ export class Runner {
           ? guarded.issues
           : [{ path: '$', message: '校验未通过', level: 'error' }]
         lastErr = lastIssues.map((i) => i.message).join('; ')
+        // ★ 记账 —— 校验失败也是一次重试（第二十二轮）
+        this.budget.recordRetry()
         continue
       }
 
@@ -709,6 +1002,8 @@ export class Runner {
             message: `步骤 ${step.id} 的结果不合理，重试`,
             detail: lastIssues.map((i) => i.message).join('; ').slice(0, 200),
           })
+          // ★ 记账 —— 合理性失败也是一次重试（第二十二轮）
+          this.budget.recordRetry()
           continue
         }
         // warning 级不阻断，但要让用户看见
@@ -733,16 +1028,33 @@ export class Runner {
       }
     }
 
+    // ★★★ 区分「校验没过」与「配置/环境问题」（第二十二轮新增）★★★
+    //
+    // ★ 为什么必须区分：
+    //   用户看到「重试 2 次仍未通过校验」会以为是**内容问题**，
+    //   于是去改 prompt、改模型 —— 但真实原因可能是「引擎没启动」，
+    //   用户应该去**启动引擎**。
+    //   → 两种情况给用户的建议完全不同，不能混成一句话。
+    const failedProfile = this.failurePolicy.classify({
+      err: lastErr,
+      attempt: this.opts.maxRetries,
+    })
+    const isConfigFailure = failedProfile.profile === 'config'
+
     return {
       stepId: step.id,
       ok: false,
       error: {
-        code: 'VALIDATION_FAILED',
-        message:
-          `步骤「${step.id}」重试 ${this.opts.maxRetries} 次仍未通过校验。\n` +
-          `最后一次的问题：\n` +
-          lastIssues.map((i) => `  - ${i.path}: ${i.message}`).join('\n') +
-          (lastErr ? `\n模型返回：${lastErr.slice(0, 300)}` : ''),
+        code: isConfigFailure ? 'CONFIG_FAILED' : 'VALIDATION_FAILED',
+        message: isConfigFailure
+          ? `步骤「${step.id}」失败：${failedProfile.reason}。\n` +
+            `最后一次的问题：\n` +
+            lastIssues.map((i) => `  - ${i.path}: ${i.message}`).join('\n') +
+            `\n  → 这类问题重试也没用，请检查本地模型服务是否已启动、模型档位是否匹配。`
+          : `步骤「${step.id}」重试 ${this.opts.maxRetries} 次仍未通过校验。\n` +
+            `最后一次的问题：\n` +
+            lastIssues.map((i) => `  - ${i.path}: ${i.message}`).join('\n') +
+            (lastErr ? `\n模型返回：${lastErr.slice(0, 300)}` : ''),
       },
       attempts,
       latencyMs: Date.now() - t0,
@@ -908,6 +1220,7 @@ export class Runner {
     code: string,
     message: string,
     emit?: (e: RunnerEvent) => void,
+    usage?: BudgetUsage,
   ): RunResult {
     // ★★★★★ 第二十一轮修正：失败路径也必须发 `scenario_end` ★★★★★
     //
@@ -937,6 +1250,8 @@ export class Runner {
       steps,
       error: { code, message },
       totalLatencyMs: Date.now() - t0,
+      // ★ 用量也必须带上 —— 失败的运行恰恰是最需要知道花了多少的
+      usage: usage ?? this.budget.getUsage(),
     }
   }
 }

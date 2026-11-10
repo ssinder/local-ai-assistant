@@ -44,6 +44,7 @@ import type {
   Step,
 } from './types'
 import type { PreflightOptions } from './preflight.ts'
+import type { BudgetOptions } from './budget.ts'
 import { assertScenarioOffline } from './offline.ts'
 import type { ScenarioSource } from './host.ts'
 import { basename, isAbsolute, resolve } from './paths.ts'
@@ -80,6 +81,8 @@ export interface LoadedScenario {
   steps: LoadedStep[]
   /** ★★ 输入预检配置（第十八轮新增）—— 从 manifest 的 `preflight:` 段读出 */
   preflight?: PreflightOptions
+  /** ★★★ 运行预算配置（第二十二轮新增）—— 从 manifest 的 `budget:` 段读出 */
+  budget?: BudgetOptions
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -423,7 +426,56 @@ export async function loadScenario(
   //   静默忽略 = 场景作者以为自己配了检查，实际上没有。
   const preflight = parsePreflight(doc['preflight'], manifestPath)
 
-  return { dir, manifest, steps, preflight }
+  // ★ 运行预算配置（第二十二轮新增）
+  //
+  //   从 manifest 的 `budget:` 段读出，供 Runner 使用。
+  //   解析失败**明确报错** —— 与 preflight 同样的理由：
+  //   静默忽略 = 场景作者以为自己配了预算，实际上没有。
+  const budget = parseBudget(doc['budget'], manifestPath)
+
+  return { dir, manifest, steps, preflight, budget }
+}
+
+/**
+ * 解析 manifest 的 `budget:` 段。
+ *
+ * ★ 与 preflight 同样的原则：
+ *   拼错的配置项如果被静默忽略，用户会以为预算生效了，
+ *   而实际上根本没有 —— 这正是我们要消灭的那类「空承诺」。
+ *
+ * ★ 每一项都要校验为**正数**：
+ *   maxSteps: 0 会让流程一步都跑不了，
+ *   而它必须是一个「明显的错」而不是「悄悄生效的怪值」。
+ */
+function parseBudget(raw: unknown, manifestPath: string): BudgetOptions | undefined {
+  if (raw === undefined || raw === null) return undefined
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error(`场景清单的 budget 段必须是对象: ${manifestPath}`)
+  }
+  const o = raw as Record<string, unknown>
+  const out: BudgetOptions = {}
+
+  const numericKeys: Array<keyof BudgetOptions> = [
+    'totalTokenBudget',
+    'maxSteps',
+    'maxToolCalls',
+    'maxRepeatCalls',
+    'perToolCallCap',
+  ]
+
+  for (const k of numericKeys) {
+    const v = o[k]
+    if (v === undefined) continue
+    const n = Number(v)
+    if (!Number.isFinite(n) || n <= 0) {
+      throw new Error(
+        `场景清单的 budget.${k} 必须是正数，当前值 ${String(v)}: ${manifestPath}`,
+      )
+    }
+    out[k] = n
+  }
+
+  return out
 }
 
 /**

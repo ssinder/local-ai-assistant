@@ -245,6 +245,35 @@ export interface RunResult {
   finalValue?: unknown
   error?: { code: string; message: string }
   totalLatencyMs: number
+  /**
+   * ★★★ 运行用量指标（第二十二轮新增）
+   *
+   * ★ 对齐 FinOps guardrails 的 metrics 清单：
+   *   cost per completed task / budget-hit rate / retries per task /
+   *   steps per task / tool-call 分布
+   *
+   * ★ 本项目没有 API 账单（完全离线），
+   *   所以用 token 数代替「成本」—— 它是本地推理耗时的直接代理指标。
+   *
+   * ★ 成功与失败路径**都**要填 —— 只记成功会低估消耗，
+   *   而失败的消耗通常更高。
+   */
+  usage?: {
+    /** 已消耗 token（输入 + 输出） */
+    tokens: number
+    promptTokens: number
+    completionTokens: number
+    /** 实际执行的步骤数 */
+    steps: number
+    /** 脚本工具调用总次数 */
+    toolCalls: number
+    /** 重试总次数 */
+    retries: number
+    /** 模型调用总次数 */
+    llmCalls: number
+    /** 每个工具的调用次数 */
+    perTool: Record<string, number>
+  }
 }
 
 // ─────────────────────────────────────────────────────────────
