@@ -312,10 +312,26 @@ export class LLMClient {
       // ★ 输出被截断要单独识别 —— 重试提示不同（见 chatWithRetry）
       if (result.finishReason === 'length') {
         result.ok = false
+        // ★★★★ 第二十一轮修正：报错必须说**实际生效的** max_tokens
+        //
+        // ★★★ 为什么这是一个真实缺陷（而且很危险）：
+        //   原实现写死了「档默认 XXX 不够」——
+        //   但步骤可以配 `maxTokens`，实际生效的是**步骤配的那个值**。
+        //   → 报错说「small 档默认 1024 不够」，
+        //     而实际用的是步骤里配的 2000 —— **报错在撒谎**。
+        //   → 后果：用户/开发者看到「1024 不够」就去改档位默认值，
+        //     改了也没用（真正该调的是步骤的 maxTokens 或内容长度）。
+        //   → 这正是第九轮 R19「注释/文档描述了不存在的机制」的变种：
+        //     **报错信息描述了一个不存在的机制**。
+        const effective = opts.maxTokens ?? tierDefaults.maxTokens
+        const source = opts.maxTokens !== undefined ? '场景步骤配置' : `${this.opts.modelTier} 档默认`
         result.error =
-          `输出被截断（max_tokens=${this.opts.modelTier} 档默认 ` +
-          `${TIER_DEFAULTS[this.opts.modelTier].maxTokens} 不够）。` +
-          `请精简内容后重新输出。`
+          `输出被截断（${source} max_tokens=${effective} 不够）。` +
+          `请缩短输出内容后重新输出。`
+        // ★★ 附上实际用量 —— 让排查有据可依
+        if (result.usage?.completion) {
+          result.error += `（本次已生成 ${result.usage.completion} tokens）`
+        }
         return result
       }
 

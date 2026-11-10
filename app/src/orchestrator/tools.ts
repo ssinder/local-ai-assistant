@@ -49,6 +49,7 @@ import {
 } from './preflight.ts'
 import type { ScriptTool, ScriptToolContext } from './runner.ts'
 import { isAbsolute, isWithin, resolve } from './paths.ts'
+import { splitContract, scanContractRules } from './contract-tools.ts'
 
 /**
  * 路径是否在授权目录内。
@@ -198,7 +199,24 @@ export const readFileTool: ScriptTool = async (args, ctx) => {
  */
 export const writeFileTool: ScriptTool = async (args, ctx) => {
   const path = String(args['path'] ?? '')
-  const content = String(args['content'] ?? '')
+  // ★★★ 第二十一轮：content 可能是**对象**（结构化产出物），要序列化成 JSON
+  //
+  //   背景：模板渲染现在会保留占位符的**原始类型**
+  //   （`{{steps.rewrite.value}}` → 对象，而不是 JSON 字符串）。
+  //   → 如果这里直接 `String(obj)`，会写出 `"[object Object]"` ——
+  //     文件写成功了、字节校验也过了，但**内容全是垃圾**。
+  //
+  //   ★★ 这正是第十八轮「产出物验收」存在的意义：
+  //     read-after-write 只证明「字节写进去了」，
+  //     产出物验收（minChars）才抓住了这个 15 字符的垃圾。
+  //   → 如果没有那道验收，这个 bug 会一路静默到用户手里。
+  const rawContent = args['content']
+  const content =
+    typeof rawContent === 'string'
+      ? rawContent
+      : rawContent === undefined || rawContent === null
+        ? ''
+        : JSON.stringify(rawContent, null, 2)
   const abs = assertReadable(path, ctx)
 
   const io = ctx.io
@@ -249,6 +267,152 @@ export const writeFileTool: ScriptTool = async (args, ctx) => {
 }
 
 /**
+ * ★★★★ 合同分条 —— 读文件 + 按「第X条」切开（第二十一轮新增）
+ *
+ * ★ 为什么这一步必须是脚本而不是模型：
+ *   切点是**确定性的字符串位置**，模型切会飘移 ——
+ *   同一个合同切两次，条款边界不一样，后面每一步的判断都跟着错。
+ *
+ * ★ 为什么它自己读文件而不是复用 read_file 工具：
+ *   场景 manifest 的 script 步骤只能调一个工具，
+ *   而这里需要「读文件 → 切条」两个动作合成一个输出。
+ *   → 在工具内部调 readFileTool（**复用**，不是复制），
+ *     这样输入预检（空文件/乱码/截断）这条防线自动生效。
+ */
+export const splitContractTool: ScriptTool = async (args, ctx) => {
+  const path = String(args['path'] ?? '')
+  const maxChars = Number(args['maxChars'] ?? 40000)
+
+  // ★ 复用 readFileTool —— 输入预检（空/乱码/截断）全部继承
+  const text = await readFileTool({ path, maxChars }, ctx)
+  if (typeof text !== 'string') {
+    throw new Error(`读取合同文件失败：${path}`)
+  }
+
+  const clauses = splitContract(text)
+  if (clauses.length === 0) {
+    throw new Error(
+      `合同文件里没有可识别的条款: ${path}\n` +
+      `  → 请确认文件是纯文本合同（带「第X条」这类条款编号），` +
+      `     而不是扫描件图片或 PDF。`,
+    )
+  }
+
+  ctx.onProgress?.(`已切分出 ${clauses.length} 条条款`)
+  return clauses
+}
+
+/**
+ * ★★★★ 合同规则扫描 —— 纯计算，0 模型参与（第二十一轮新增）
+ *
+ * ★ 这个工具的输出是**确定性的**：同样的条款永远得到同样的命中项。
+ *   它是整条链路里「确定性问题 0 模型参与」这条主张的落点。
+ *
+ * ★ 它不碰文件 —— 输入是上一步（split_contract）的输出。
+ *   这也让它可以被单元测试直接测，不需要文件系统。
+ */
+export const scanContractRulesTool: ScriptTool = async (args) => {
+  const clauses = args['clauses']
+  if (!Array.isArray(clauses)) {
+    throw new Error(
+      `scan_contract_rules 需要 clauses 参数（上一环节的分条结果），但收到的是 ${
+        typeof clauses
+      }`,
+    )
+  }
+  const hits = scanContractRules(clauses as never)
+  return {
+    hits,
+    scannedClauses: clauses.length,
+    hitCount: hits.length,
+    highCount: hits.filter((h) => h.level === 'high').length,
+  }
+}
+
+/**
+ * ★★★★ 整理待判定清单 —— 把规则命中的条款取回完整正文（第二十一轮新增）
+ *
+ * ★ 为什么需要这一步：
+ *   规则命中项里带的「原文证据」是**截断的片段**（前 60 字），
+ *   直接丢给模型 → 模型基于半句话下判断 → 结论不可靠。
+ *   → 这里把命中条款的**完整正文**取回来。
+ *
+ * ★ 为什么用脚本而不是让模型自己去原文里找：
+ *   「找到第 4 条的完整正文」是**确定性定位**，不是理解任务。
+ *   让模型定位 = 它可能找到别的条款 = 风险张冠李戴。
+ *
+ * ★ 输出两样东西：
+ *   flagged —— 结构化数组（给上游 businessRules 用）
+ *   text   —— 拼好的清单文本（给 LLM 步骤的 prompt 用）
+ *
+ * ★ 同一条款被多条规则命中时，只出现一次（去重）——
+ *   否则模型会对着同一条款判好几次，产出重复的风险点。
+ */
+export const collectFlaggedClausesTool: ScriptTool = async (args) => {
+  const clauses = args['clauses']
+  const scan = args['scan']
+
+  if (!Array.isArray(clauses)) {
+    throw new Error(
+      `collect_flagged_clauses 需要 clauses 参数（分条结果），但收到的是 ${typeof clauses}`,
+    )
+  }
+  if (!scan || typeof scan !== 'object') {
+    throw new Error(
+      `collect_flagged_clauses 需要 scan 参数（规则扫描结果），但收到的是 ${typeof scan}`,
+    )
+  }
+
+  const hits = Array.isArray((scan as Record<string, unknown>)['hits'])
+    ? ((scan as Record<string, unknown>)['hits'] as Array<Record<string, unknown>>)
+    : []
+
+  // 去重：按条款序号
+  const seen = new Set<number>()
+  const flagged: Array<Record<string, unknown>> = []
+  for (const h of hits) {
+    const idx = Number(h?.['clauseIndex'])
+    if (!Number.isFinite(idx)) continue
+    if (seen.has(idx)) continue
+    seen.add(idx)
+
+    const clause = clauses.find(
+      (c) => (c as Record<string, unknown>)['index'] === idx,
+    ) as Record<string, unknown> | undefined
+    if (!clause) continue
+
+    // ★ 同一个条款可能被多条规则命中 —— 全部记下来，
+    //   模型需要知道「这一条有 2 个问题」
+    const ruleNames = hits
+      .filter((x) => Number(x?.['clauseIndex']) === idx)
+      .map((x) => String(x?.['ruleName'] ?? ''))
+      .filter(Boolean)
+
+    flagged.push({
+      clauseIndex: idx,
+      title: String(clause['title'] ?? ''),
+      body: String(clause['body'] ?? ''),
+      ruleNames,
+      levels: hits
+        .filter((x) => Number(x?.['clauseIndex']) === idx)
+        .map((x) => String(x?.['level'] ?? '')),
+    })
+  }
+
+  // ★ 拼成给模型看的清单 —— 编号清晰，便于模型逐条对应
+  const text = flagged
+    .map((f, i) => {
+      const names = (f['ruleNames'] as string[]).join('、')
+      return `【条款 ${i + 1}】（原文第 ${f['clauseIndex']} 条 · ${f['title']}）\n` +
+        `已命中规则：${names}\n` +
+        `条款正文：\n${f['body']}`
+    })
+    .join('\n\n')
+
+  return { flagged, text, count: flagged.length }
+}
+
+/**
  * ★★★ 标准工具注册表 —— manifest 里的 tool 名对应这里的键
  *
  * ★ 第十九轮的关键变化：**工具本身不再绑定任何 IO 实现**。
@@ -263,4 +427,15 @@ export const writeFileTool: ScriptTool = async (args, ctx) => {
 export const BUILTIN_TOOLS: Record<string, ScriptTool> = {
   read_file: readFileTool,
   write_file: writeFileTool,
+
+  // ★★ 合同审查专用（第二十一轮新增）
+  //
+  // ★ 为什么合同工具要单独放一个文件而不是塞进这里：
+  //   这里放的是「通用 IO 工具」，与场景无关；
+  //   合同工具带着一整套领域规则库，塞进来会让本文件从
+  //   「工具层」退化成「工具层 + 某个场景的实现」。
+  //   → 分开放，通用层与领域层各司其职。
+  split_contract: splitContractTool,
+  scan_contract_rules: scanContractRulesTool,
+  collect_flagged_clauses: collectFlaggedClausesTool,
 }

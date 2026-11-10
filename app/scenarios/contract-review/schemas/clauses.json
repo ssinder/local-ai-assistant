@@ -1,0 +1,45 @@
+{
+  "type": "array",
+  "minItems": 0,
+  "maxItems": 20,
+  "items": {
+    "type": "object",
+    "properties": {
+      "条款类型": {
+        "type": "string",
+        "enum": [
+          "付款与结算",
+          "交付与验收",
+          "违约与赔偿",
+          "知识产权",
+          "保密",
+          "合同变更与解除",
+          "责任限制",
+          "竞业限制",
+          "争议解决",
+          "其他"
+        ],
+        "description": "这条条款属于哪一类。只能填上面这些词之一。"
+      },
+      "是否对你不利": {
+        "type": "string",
+        "enum": ["是", "否", "不确定"],
+        "description": "这条条款对签署方（你）是否不利。只能填「是」「否」「不确定」三者之一。看不清就填「不确定」，绝对不要猜。"
+      },
+      "理由": {
+        "type": "string",
+        "minLength": 8,
+        "maxLength": 300,
+        "description": "为什么做出这个判断，一句话说清。如果判断是「不确定」，理由要写清是哪一点看不清。"
+      },
+      "原文引用": {
+        "type": "string",
+        "minLength": 4,
+        "maxLength": 120,
+        "description": "这条条款正文开头的一小段原文，逐字复制，不要改写、不要概括。必须能在原文里找到。"
+      }
+    },
+    "required": ["条款类型", "是否对你不利", "理由", "原文引用"],
+    "additionalProperties": false
+  }
+}

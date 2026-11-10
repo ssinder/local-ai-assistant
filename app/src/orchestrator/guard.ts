@@ -342,6 +342,35 @@ export function validateBusiness(
   const issues: ValidationIssue[] = []
   for (const rule of rules) {
     try {
+      // ★★★★ 第二十一轮：根数组时**逐元素**校验（第二十一轮新增）
+      //
+      //   ★ 为什么需要：
+      //     场景的 LLM 步骤经常要输出一个**数组**
+      //     （如「逐条判定每一份条款」）。
+      //     而业务规则的写法是 `value['字段名']` —— 那是**对象**的写法。
+      //     对数组直接跑 → 取不到字段 → 规则永远返回「字段为空」→
+      //     **无论模型输出什么都会失败**。
+      //
+      //   ★★★ 这个缺口在 resume-rewrite 里也暴露不了：
+      //     那个场景的 LLM 步骤输出的是**对象**，不是数组。
+      //     → 又一个「一个场景跑通 ≠ 引擎通用」的实例。
+      //
+      //   ★ 语义：数组里**每个元素**都要通过；
+      //     任一元素不通过 → 报出**具体是第几个**（带下标路径）。
+      if (Array.isArray(value)) {
+        value.forEach((item, idx) => {
+          const msg = rule.check(item, ctx)
+          if (msg) {
+            issues.push({
+              path: `$[${idx}]`,
+              message: `[${ruleId(rule)}] ${msg}`,
+              level: 'error',
+            })
+          }
+        })
+        continue
+      }
+
       const msg = rule.check(value, ctx)
       if (msg) issues.push({ path: '$', message: `[${ruleId(rule)}] ${msg}`, level: 'error' })
     } catch (e) {

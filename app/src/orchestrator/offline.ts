@@ -258,6 +258,11 @@ export const TOOL_NETWORK_SCOPE: Record<string, ToolNetworkScope> = {
   regex_extract: 'none',
   read_json: 'none',
   write_json: 'none',
+  // ★ 合同审查工具（第二十一轮新增）—— 纯本地处理，不碰网络
+  // ★ 必须显式登记 —— 白名单语义下「忘了登记 = 默认不安全 = 会被拦住」。
+  split_contract: 'none',
+  scan_contract_rules: 'none',
+  collect_flagged_clauses: 'none',
   // ★ 明确标注：这些工具连本机也是不允许的
   http_get: 'network',
   http_post: 'network',

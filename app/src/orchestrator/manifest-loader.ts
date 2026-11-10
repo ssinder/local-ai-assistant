@@ -160,6 +160,51 @@ export interface TemplateResolution {
   text: string
   /** 没解析到的变量名 */
   missing: string[]
+  /**
+   * ★★★ 原始值 —— 当模板**整体就是一个占位符**时保留其原始类型
+   *
+   * ★★★ 第二十一轮新增。这是修一个**真实引擎缺陷**：
+   *
+   *   缺陷：`script` 步骤的参数渲染只对字符串生效，
+   *     `clauses: "{{steps.read_contract.value}}"` 会被
+   *     `stringify()` 变成一段 **JSON 字符串**，
+   *     而下游工具期望的是**数组** —— 参数类型在步骤之间「变形」了。
+   *
+   *   ★★ 为什么这个缺陷在 resume-rewrite 里永远不会暴露：
+   *     那个场景的 script 步骤参数**全是路径字符串**，
+   *     从来没有传递过结构化对象。
+   *     → 这就是「一个场景跑通 ≠ 引擎通用」的直接证据。
+   *
+   * ★ 修法：**整体就是一个占位符**时保留原始类型；
+   *   否则仍走 stringify（prompt 模板需要的是文本）。
+   *   → 判定依据是「整串 trim 后是否恰好等于一个 {{...}}」。
+   */
+  raw?: unknown
+}
+
+/**
+ * ★★★ 按路径取值 —— 支持 `a.b.c` 形式的嵌套访问（第二十一轮新增）
+ *
+ * ★ 中间任一段不存在就返回 undefined（而不是抛错）：
+ *   模板渲染会把它记进 `missing`，由调用方决定是报错还是容忍。
+ *
+ * ★ 数组下标也支持：`hits.0.ruleName` → 数组第 0 项的 ruleName。
+ */
+function getPath(root: unknown, path: string[] | string): unknown {
+  const segs = Array.isArray(path) ? path : path.split('.').filter((x) => x.length > 0)
+  let cur: unknown = root
+  for (const seg of segs) {
+    if (cur === null || cur === undefined) return undefined
+    if (Array.isArray(cur)) {
+      const i = Number(seg)
+      if (!Number.isInteger(i) || i < 0 || i >= cur.length) return undefined
+      cur = cur[i]
+      continue
+    }
+    if (typeof cur !== 'object') return undefined
+    cur = (cur as Record<string, unknown>)[seg]
+  }
+  return cur
 }
 
 /**
@@ -171,6 +216,26 @@ export interface TemplateResolution {
  */
 export function renderTemplate(tpl: string, vars: TemplateVars): TemplateResolution {
   const missing: string[] = []
+
+  // ★★★ 第二十一轮：整串就是一个占位符 → 保留原始类型
+  //
+  //   这是「script 步骤消费上游结构化输出」的前提。
+  //   若不特殊处理，`{{steps.x.value}}` 会被 stringify 成 JSON 字符串。
+  const sole = /^\s*\{\{\s*([^}]+?)\s*\}\}\s*$/.exec(tpl)
+  if (sole) {
+    const key = sole[1]!.trim()
+    const v = lookup(key, vars)
+    if (v === undefined) {
+      missing.push(key)
+      return { text: tpl, missing }
+    }
+    return {
+      text: stringify(v),
+      missing,
+      raw: v,
+    }
+  }
+
   const text = tpl.replace(/\{\{\s*([^}]+?)\s*\}\}/g, (_m, expr: string) => {
     const key = expr.trim()
     const v = lookup(key, vars)
@@ -185,17 +250,36 @@ export function renderTemplate(tpl: string, vars: TemplateVars): TemplateResolut
 
 function lookup(key: string, vars: TemplateVars): unknown {
   // 显式命名空间
-  if (key.startsWith('input.')) return vars.input[key.slice('input.'.length)]
-  if (key.startsWith('output.')) return vars.output[key.slice('output.'.length)]
+  if (key.startsWith('input.')) return getPath(vars.input, key.slice('input.'.length))
+  if (key.startsWith('output.')) return getPath(vars.output, key.slice('output.'.length))
   if (key.startsWith('steps.')) {
     const rest = key.slice('steps.'.length)
-    const dot = rest.lastIndexOf('.')
+    // ★★★ 按**第一个**点切分步骤 id 与字段路径（第二十一轮修正）
+    //
+    //   ★ 为什么不能用 lastIndexOf：
+    //     `steps.scan_rules.value.hits` 用 lastIndexOf 会切成
+    //     stepId=`scan_rules.value` / field=`hits` → 永远找不到。
+    //   ★ 步骤 id 是标识符，不含点 → 第一个点就是 id 与路径的分界。
+    const dot = rest.indexOf('.')
     if (dot < 0) return undefined
     const stepId = rest.slice(0, dot)
-    const field = rest.slice(dot + 1)
-    if (field !== 'value') return undefined
+    const remainder = rest.slice(dot + 1)
     if (!(stepId in vars.stepValues)) return undefined
-    return vars.stepValues[stepId]
+
+    // ★★★ 支持嵌套路径（steps.<id>.value.<字段>）
+    //
+    //   为什么需要：
+    //     上游步骤的输出常常是**结构化对象**（如规则扫描结果
+    //     `{hits, hitCount, highCount}`），
+    //     场景作者需要引用它的**某一个字段**，
+    //     而不是整个对象 stringify 成一坨 JSON 塞进 prompt。
+    //
+    //   ★ 没有它的话，「script 产出结构化数据 → LLM 步骤消费其中一部分」
+    //     这条用法就没法写 —— 而这正是 contract-review 的核心链路。
+    if (!remainder.startsWith('value')) return undefined
+    const path = remainder.slice('value'.length).split('.').filter((x) => x.length > 0)
+    if (path.length === 0) return vars.stepValues[stepId]
+    return getPath(vars.stepValues[stepId], path)
   }
 
   // 扁平兜底：input 优先，其次步骤的 output 名

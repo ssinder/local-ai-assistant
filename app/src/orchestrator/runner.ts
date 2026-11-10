@@ -61,6 +61,25 @@ import type {
 import { renderTemplate } from './manifest-loader.ts'
 
 // ─────────────────────────────────────────────────────────────
+// 常量
+// ─────────────────────────────────────────────────────────────
+
+/**
+ * ★★★★ 截断重试时的 token 上限（第二十一轮新增）
+ *
+ * ★ 为什么要有上限：
+ *   截断重试会按比例提高 max_tokens，但 ctx_size 是有限资源 ——
+ *   在 8GB 机器上把 max_tokens 拉到 8192 会让 prompt+output 逼近 ctx 上限，
+ *   反而触发「上下文不够」这类更隐蔽的失败。
+ *
+ * ★ 4096 的依据：
+ *   本项目的默认 ctx 是 8192（见 §5.2 硬件分档）；
+ *   prompt 通常占 1000~2000 tokens，
+ *   4096 的输出预算 + 2000 的输入 = 6096 < 8192，留了余量。
+ */
+const TRUNCATION_RETRY_MAX_TOKENS = 4096
+
+// ─────────────────────────────────────────────────────────────
 // 类型
 // ─────────────────────────────────────────────────────────────
 
@@ -225,6 +244,7 @@ export class Runner {
         'PREFLIGHT_FAILED',
         `输入检查未通过，流程未执行：\n` +
         pre.issues.map((i) => `  - ${i.message}`).join('\n'),
+        emit,
       )
     }
     if (pre.issues.length > 0) {
@@ -248,6 +268,7 @@ export class Runner {
           t0,
           'RUNNER_LOOP',
           '场景步骤超过 1000 次，可能是 branch 形成了死循环',
+          emit,
         )
       }
 
@@ -265,13 +286,28 @@ export class Runner {
           message: `步骤 ${stepId} 失败`,
           detail: res.error?.message,
         })
-        return {
-          scenarioId: scenario.manifest.id,
-          ok: false,
-          steps: results,
-          error: res.error,
-          totalLatencyMs: Date.now() - t0,
-        }
+        // ★★★★★ 第二十一轮修正：步骤失败也必须发 `scenario_end` ★★★★★
+        //
+        // ★★★ 这是**最主要**的失败路径 —— 模型输出没通过校验时走的就是这里。
+        //   原来它直接 `return`，不发终止事件 ——
+        //   前端会一直转圈，用户以为软件卡死了。
+        //
+        // ★★★ 为什么第十九轮只修了一半：
+        //   那一轮把「静默重试 = 用户以为软件卡住」列为必须修的问题，
+        //   给重试补了 `step_retry` 事件；
+        //   但**流程的终点**（无论成功还是失败）没有统一的事件出口 ——
+        //   于是「最终失败」仍然对用户不可见。
+        //
+        // ★★ 修法：统一走 `fail()`，由它负责发终止事件。
+        //   → 成功与失败**都有** `scenario_end`，前端只需认这一个信号。
+        return this.fail(
+          scenario,
+          results,
+          t0,
+          res.error?.code ?? 'STEP_FAILED',
+          res.error?.message ?? `步骤「${stepId}」失败`,
+          emit,
+        )
       }
 
       // 登记输出
@@ -328,6 +364,7 @@ export class Runner {
           'AUDIT_FAILED',
           `结果一致性检查未通过：\n` +
           audit.issues.map((i) => `  - ${i.message}`).join('\n'),
+          emit,
         )
       }
       const warns = audit.issues.filter((i) => i.level === 'warning')
@@ -482,7 +519,15 @@ export class Runner {
       if (typeof v === 'string') {
         const r = renderTemplate(v, vars)
         if (r.missing.length) missing.push(...r.missing)
-        rendered[k] = r.text
+        // ★★★ 第二十一轮：整串就是一个占位符 → 用原始值，保持参数类型
+        //
+        //   不这么做的话，`clauses: "{{steps.read_contract.value}}"`
+        //   会被 stringify 成 JSON **字符串**，
+        //   而下游工具期望的是**数组** —— 类型在步骤之间变形了。
+        //
+        //   ★★ 这个缺陷在 resume-rewrite 里永远暴露不出来：
+        //     那个场景的 script 参数全是路径字符串。
+        rendered[k] = r.raw !== undefined ? r.raw : r.text
       } else {
         rendered[k] = v
       }
@@ -539,6 +584,9 @@ export class Runner {
     let attempts = 0
     let lastIssues: ValidationIssue[] = []
     let lastErr = ''
+    // ★★★★ 第二十一轮新增：截断重试的 token 预算
+    //   详见下方「截断重试」注释。undefined = 未触发过截断。
+    let maxTokens = step.maxTokens
 
     for (let attempt = 0; attempt <= this.opts.maxRetries; attempt++) {
       attempts = attempt + 1
@@ -562,12 +610,46 @@ export class Runner {
         schema: step.resolvedSchema,
         schemaName: step.schemaName,
         temperature: step.temperature,
-        maxTokens: step.maxTokens,
+        maxTokens,
       })
 
       if (!r.ok) {
         lastErr = r.error ?? '未知错误'
         lastIssues = [{ path: '$', message: lastErr, level: 'error' }]
+
+        // ★★★★ 第二十一轮修正：截断重试必须**真的改变请求** ★★★★★
+        //
+        // ★★★ 为什么这是一个真实缺陷（而且是最隐蔽的一种）：
+        //   截断（finish_reason === 'length'）的原因是**输出太长**。
+        //   而原来的重试逻辑把**完全相同的请求**再发一遍 ——
+        //   同样的 prompt、同样的 max_tokens、同样的温度。
+        //   → 结果必然还是截断。
+        //   → 重试次数用光了，流程就以「校验失败」结束。
+        //
+        //   ★★ 表面上看「重试了 2 次」，实际上**一次都没成功过** ——
+        //     这就是「重试在假装努力」：
+        //     它让日志看起来有弹性，但对截断这种确定性失败毫无作用。
+        //
+        // ★★★ 实测数据（第二十一轮，Qwen3.5-2B，合同精查路径）：
+        //   20 轮 risky 输入 → 1 轮失败，失败原因 100% 是
+        //   「输出被截断（max_tokens=2000 不够）」，
+        //   重试 2 次后仍然失败 → **流程失败，用户拿不到任何产出**。
+        //
+        // ★★ 修法：截断时**按比例提高 max_tokens** 后重试。
+        //   上限是 `TRUNCATION_RETRY_MAX_TOKENS`，
+        //   防止在小内存机器上把 ctx 撑爆。
+        if (r.finishReason === 'length') {
+          const base = step.maxTokens ?? 1024
+          const bumped = Math.min(
+            TRUNCATION_RETRY_MAX_TOKENS,
+            Math.max(maxTokens ?? base, base) * 2,
+          )
+          if (bumped > (maxTokens ?? 0)) {
+            maxTokens = bumped
+            lastErr = `${lastErr}（已把 token 上限提高到 ${bumped} 后重试）`
+            lastIssues = [{ path: '$', message: lastErr, level: 'error' }]
+          }
+        }
         continue
       }
 
@@ -605,6 +687,14 @@ export class Runner {
       if (!this.opts.disableSanity) {
         const sanity = checkSanity(guarded.value, {
           ...this.opts.sanity,
+          // ★★★★ 步骤级的 sanity 配置（第二十一轮新增）
+          //   场景包可以在 manifest 里声明跳过某些检查项，
+          //   前提是**显式写出来** —— 「引擎发现误伤就自动关」
+          //   等于让约束自动失效，比误伤本身更危险。
+          skip: [
+            ...(this.opts.sanity?.skip ?? []),
+            ...(step.sanity?.skip ?? []),
+          ],
           // ★ 原始输入要传进来：比例检查与断言检查都依赖它
           inputText: this.extractInputText(),
         })
@@ -817,7 +907,30 @@ export class Runner {
     t0: number,
     code: string,
     message: string,
+    emit?: (e: RunnerEvent) => void,
   ): RunResult {
+    // ★★★★★ 第二十一轮修正：失败路径也必须发 `scenario_end` ★★★★★
+    //
+    // ★★★ 为什么这是一个真实缺陷（不是「锦上添花」）：
+    //   `scenario_end` 原本**只在成功路径**发出。
+    //   → 流程失败时，前端**收不到任何终止信号** ——
+    //     进度条会一直转下去，用户以为软件卡死了。
+    //
+    // ★★★ 为什么它符合第十九轮「校验必须对用户可见」的原则：
+    //   那一轮把「静默重试 = 用户以为软件卡住」列为必须修的问题。
+    //   但只修了一半 —— 重试现在有事件了，
+    //   **最终失败却没有事件**，于是「校验失败」仍然对用户不可见。
+    //
+    // ★★ 为什么端到端测试没能立刻发现：
+    //   `e2e_contract.ts` 里 `if (report) { ... }` —— 报告为空时**整节跳过**，
+    //   断言数从 27 掉到 11，看起来像「测试自己少跑了」，
+    //   而不像「产品少发了一个事件」。
+    //   → 断言必须**无条件执行**，不能被 if 吞掉。
+    emit?.({
+      type: 'scenario_end',
+      message: '场景执行失败',
+      detail: `[${code}] ${message}`,
+    })
     return {
       scenarioId: scenario.manifest.id,
       ok: false,

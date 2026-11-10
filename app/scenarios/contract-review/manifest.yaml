@@ -1,0 +1,295 @@
+id: contract-review
+name: 合同审查
+version: 1.0.0
+description: 读取合同文件，规则扫描确定风险，逐条判定条款性质，输出风险清单与谈判建议，全程本地处理
+icon: contract
+privacy: local-only
+
+triggers:
+  - 合同
+  - 审查合同
+  - 合同审查
+  - 看合同
+  - 合同风险
+  - contract
+
+# ★ 与 resume-rewrite 同档 —— 2B 模型够用（只判规则命中的条款）
+minRamGB: 6
+minModelTier: small
+backends: [cuda, vulkan, metal, cpu]
+
+# ★★ 输入预检 —— 合同比简历更怕「输入不完整」
+#   合同条款被截断 = 漏掉的风险条款 = 用户以为没问题
+preflight:
+  minChars: 100
+  expectExtensions: [".txt", ".md", ".text"]
+  expectKeywords: ["第", "条", "合同", "甲方", "乙方"]
+
+steps:
+  # ── 1. 读合同 + 按条切开（脚本，确定性）──────────────────
+  - id: read_contract
+    type: script
+    tool: split_contract
+    args:
+      path: "{{input.file}}"
+      maxChars: 40000
+    permission: read
+    output: clauses
+
+  # ── 2. 规则库扫描（脚本，100% 确定性）────────────────────
+  #   ★★★ 这一步是整个场景的架构基石：
+  #     「确定性问题 0 模型参与」—— 付款周期、违约金比例、
+  #     竞业年限这些都能用正则 + 数值阈值算出来，
+  #     交给 2B 小模型判断的结果是**不可复现的**。
+  #   ★ 规则命中项在后面的汇总步骤里是**必须照抄**的，
+  #     模型无权改写 —— 这是本场景可信度的来源。
+  - id: scan_rules
+    type: script
+    tool: scan_contract_rules
+    args:
+      clauses: "{{steps.read_contract.value}}"
+    permission: none
+    output: rule_scan
+
+  # ── 3. 整理待判定清单（脚本，确定性）──────────────────────
+  #   ★ 为什么这一步不能省：
+  #     规则命中项里带着「原文证据」，但那是**截断的片段**（前 60 字），
+  #     直接丢给模型会让它基于半句话下判断。
+  #     → 这里把**完整条款正文**取回来，拼成一份清单。
+  #   ★ 为什么用脚本而不是让模型自己去原文里找：
+  #     「找到第 4 条的完整正文」是确定性定位，不是理解任务。
+  #     让模型做定位 = 让它可能找到别的条款 = 风险张冠李戴。
+  - id: collect_flagged
+    type: script
+    tool: collect_flagged_clauses
+    args:
+      clauses: "{{steps.read_contract.value}}"
+      scan: "{{steps.scan_rules.value}}"
+    permission: none
+    output: flagged
+
+  # ── 5. 分支（脚本产出，确定性判断）────────────────────────
+  #   ★★★ 这个 branch 步骤是**验证引擎通用性**的关键：
+  #     branch 至今从未被任何场景使用过，也从未被任何测试覆盖。
+  #   ★ 判定依据是上一步「规则扫描」的结果 ——
+  #     那是脚本算出来的确定值，不是模型的主观判断。
+  #   ★ 语义：命中高危规则 → 走「精查路径」；
+  #     没命中 → 走「轻量路径」（只出总体评价，不做逐条精查）。
+  #   ★ 这条互斥路径如果失效（两条路都跑），
+  #     用户会看到两份矛盾的结果 —— 所以必须有测试守着。
+  #
+  #   ★★★ 分支目标为什么指向 analyze_clauses 而不是 deep_review
+  #     （第二十一轮真机实测踩到的坑）：
+  #     branch 的语义是「选中目标**拥有**从它自己到下一个目标之前的全部步骤」。
+  #     如果 default 指向 deep_review，
+  #     那么 analyze_clauses（在 deep_review 之前）就归 light_review 那条路径 ——
+  #     精查路径跑的时候 clause_finding 根本没产出，
+  #     deep_review 的 prompt 变量解析不了 → 流程失败。
+  #   → 指向路径的**第一个步骤**，区间才会包含整条路径。
+  - id: judge_risk
+    type: branch
+    basedOn: scan_rules.highCount
+    branches:
+      "0": light_review
+      default: analyze_clauses
+
+  # ── 6a. 轻量路径：没有高危规则 ───────────────────────────
+  - id: light_review
+    type: llm
+    system: 你是合同审查报告撰写者，只做客观汇总。
+    prompt_ref: prompts/summarize_light.tmpl
+    schema_ref: schemas/report.json
+    schema_name: contract_report
+    temperature: 0.2
+    maxTokens: 1500
+    output: report
+    # ★ 同 deep_review —— 合同审查语境下「承诺」是合法业务术语
+    sanity:
+      skip: [assertion]
+    businessRules:
+      # ★★ 没有高危规则时，风险点必须为空 ——
+      #   规则库没命中却报一堆风险点 = 模型在编造风险。
+      #   这是「只会放行的自检是假保护」的反向：这条规则拦住「乱报」。
+      - id: no_risk_when_no_hit
+        description: 规则库没有命中时，不允许凭空产出风险点
+        check: |
+          (value, ctx) => {
+            const v = value || {};
+            const upstream = (ctx && ctx.upstream) || {};
+            const scan = upstream['rule_scan'];
+            if (!scan || typeof scan !== 'object') return null;
+            const hits = Array.isArray(scan['hits']) ? scan['hits'] : [];
+            if (hits.length > 0) return null;
+            const risks = Array.isArray(v['风险点']) ? v['风险点'] : [];
+            if (risks.length > 0) {
+              return `规则库没有命中任何风险，但产出物里有 ${risks.length} 条风险点，属于凭空生成`;
+            }
+            return null;
+          }
+
+  # ── 轻量路径的导出 ────────────────────────────────────────
+  #   ★★★ 为什么两条路径各自带一个 export，而不是共用一个：
+  #     branch 的语义是「选中路径拥有从自己到下一个目标之前的全部步骤」，
+  #     候选区到队列末尾。共用一个 export 的话，
+  #     export 会落在**最后一条路径**（精查路径）里 ——
+  #     轻量路径就永远不产出文件（第二十一轮真机实测踩到）。
+  #   ★ 两条路径的 export 都写到同一个 {{output.path}}，
+  #     但只有一条会执行 —— 互斥路径保证了这一点。
+  - id: export_light
+    type: script
+    tool: write_file
+    args:
+      path: "{{output.path}}"
+      content: "{{steps.light_review.value}}"
+      accept:
+        minChars: 30
+    permission: write
+    requiresPermission: true
+
+  # ── 6b. 精查路径：命中高危规则 ───────────────────────────
+  # ── 精查路径内部 · 第 1 步：逐条判定（模型）────────────────
+  #   ★ 只判**规则命中的条款**，不判全部条款：
+  #     - 小模型在长文本里定位条款的准确率显著下降
+  #     - 未命中的条款大概率是常规条款，判了也只是消耗时间
+  #   ★ 一次判定一批：规则命中数通常只有 0~5 条，
+  #     一次判定不会撑爆上下文，也不必为「遍历数组」新增引擎能力。
+  #   ★★★ 为什么它排在 branch **之后**（第二十一轮实测踩到的坑）：
+  #     轻量路径下规则库没命中 → 待判定清单为空 →
+  #     模型被要求对空清单「逐条判定」→ 返回空数组 →
+  #     合理性校验判定「输出没有任何内容」→ **整个流程失败**。
+  #     → 所以它必须**只在精查路径里跑**。
+  - id: analyze_clauses
+    type: llm
+    system: 你是合同条款分析器，只按给定条款原文归类与判断，不创作。
+    prompt_ref: prompts/analyze.tmpl
+    schema_ref: schemas/clauses.json
+    schema_name: contract_clause
+    temperature: 0.1
+    maxTokens: 1500
+    output: clause_finding
+    businessRules:
+      # ★ 原文引用必须逐字出自原文 —— 抓「模型编造原文」
+      - id: quote_from_source
+        description: 原文引用必须能在被判定条款的原文中找到
+        check: |
+          (value, ctx) => {
+            const v = value || {};
+            const quote = String(v['原文引用'] || '').trim();
+            if (!quote) return '「原文引用」为空';
+            const upstream = (ctx && ctx.upstream) || {};
+            const flagged = upstream['flagged'];
+            const raw = (flagged && typeof flagged === 'object') ? flagged['text'] : undefined;
+            if (typeof raw !== 'string' || raw.length === 0) return null;
+            const flatRaw = raw.replace(/\s+/g, '');
+            const flatQuote = quote.replace(/\s+/g, '');
+            if (flatQuote.length >= 4 && flatRaw.indexOf(flatQuote) < 0) {
+              return `「原文引用」中的「${quote}」在条款原文中找不到，可能是编造`;
+            }
+            return null;
+          }
+      # ★ 理由不能太短 —— 空理由或一两个字必是编造
+      - id: reason_not_trivial
+        description: 判断理由不能过短（少于 8 字）
+        check: |
+          (value) => {
+            const v = value || {};
+            const reason = String(v['理由'] || '').trim();
+            if (reason.length < 8) {
+              return '「理由」过短（少于 8 字），很可能是编造的判断依据';
+            }
+            return null;
+          }
+      # ★ 不允许硬猜 —— 「不确定」是合法答案
+      - id: allow_uncertain
+        description: 判断只能是 是/否/不确定，不得取其它值
+        check: |
+          (value) => {
+            const v = value || {};
+            const j = v['是否对你不利'];
+            if (!['是', '否', '不确定'].includes(j)) {
+              return '「是否对你不利」取值非法，只能是 是 / 否 / 不确定';
+            }
+            return null;
+          }
+
+  - id: deep_review
+    type: llm
+    system: 你是合同审查报告撰写者，确定性命中项必须照抄。
+    prompt_ref: prompts/summarize.tmpl
+    schema_ref: schemas/report.json
+    schema_name: contract_report
+    temperature: 0.2
+    maxTokens: 2000
+    output: report
+    # ★★★★ 显式关闭「结论性断言」检查（第二十一轮新增）
+    #   ★★★ 为什么必须显式关闭，而不是「让引擎自己判断」：
+    #     这条检查的词表（保证/承诺/一定能/最适合…）是**为简历改写**设计的。
+    #     在简历里，「保证」「承诺」几乎必然是模型编造。
+    #     但在合同审查里，「要求对方承诺在 30 天内付款」
+    #     是**完全正常的谈判建议** —— 不是编造。
+    #   ★★ 实测（Qwen3.5-2B，20 轮 risky 输入）：
+    #     1 轮因「输出里出现了原文没有的结论性断言「承诺」」而失败。
+    #   ★★★ 为什么「显式关闭」比「自动豁免」好：
+    #     自动豁免 = 引擎自己判断「这次是误伤」——
+    #     那就意味着「约束会在某些时候自动失效」，
+    #     而第九轮 R19 已经说过：**从未生效的约束比没有约束更危险**。
+    #     写在这里 = 有人明确知道它的存在、明确选择关掉它。
+    sanity:
+      skip: [assertion]
+    businessRules:
+      # ★★★ 规则命中项一条都不能漏 ——
+      #   规则是确定性算出来的，模型漏掉 = 用户漏掉一个真实风险。
+      - id: rule_hits_all_included
+        description: 规则库命中的风险必须全部出现在风险点里
+        check: |
+          (value, ctx) => {
+            const v = value || {};
+            const upstream = (ctx && ctx.upstream) || {};
+            const scan = upstream['rule_scan'];
+            if (!scan || typeof scan !== 'object') return null;
+            const hits = Array.isArray(scan['hits']) ? scan['hits'] : [];
+            if (hits.length === 0) return null;
+            const risks = Array.isArray(v['风险点']) ? v['风险点'] : [];
+            const flat = JSON.stringify(risks);
+            const missing = [];
+            for (const h of hits) {
+              const name = String((h && h['ruleName']) || '');
+              if (!name) continue;
+              if (flat.indexOf(name) < 0) missing.push(name);
+            }
+            if (missing.length > 0) {
+              return `规则库命中了「${missing.join('、')}」，但风险点里没有对应项 —— 确定性风险不允许被漏掉`;
+            }
+            return null;
+          }
+      # ★★ 风险点数量不得超过规则命中数 + 模型判定数（防凭空膨胀）
+      - id: risk_count_sane
+        description: 风险点数量必须与可解释的风险来源数量相符
+        check: |
+          (value, ctx) => {
+            const v = value || {};
+            const upstream = (ctx && ctx.upstream) || {};
+            const scan = upstream['rule_scan'];
+            const hits = (scan && Array.isArray(scan['hits'])) ? scan['hits'].length : 0;
+            const findings = (ctx && ctx.upstream && Array.isArray(ctx.upstream['clause_finding']))
+              ? ctx.upstream['clause_finding'].length : 0;
+            const risks = Array.isArray(v['风险点']) ? v['风险点'].length : 0;
+            const cap = hits + findings + 2;
+            if (risks > cap) {
+              return `风险点有 ${risks} 条，但可解释的来源最多 ${cap} 条（规则命中 ${hits} + 模型判定 ${findings}）—— 多出来的多半是编造的`;
+            }
+            return null;
+          }
+
+  # ── 精查路径的导出 ────────────────────────────────────────
+  - id: export_deep
+    type: script
+    tool: write_file
+    args:
+      path: "{{output.path}}"
+      content: "{{steps.deep_review.value}}"
+      accept:
+        minChars: 50
+    permission: write
+    requiresPermission: true
+
