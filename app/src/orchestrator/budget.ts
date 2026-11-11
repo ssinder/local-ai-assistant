@@ -53,6 +53,134 @@
  */
 
 /**
+ * ★★ 模型档位 —— 与 llm.ts 的 ModelTier 对齐
+ *
+ * ★ 档位定义从 tier.ts 统一引入（第二十六轮新增）——
+ *   避免「llm.ts 一份、budget.ts 一份」各自声明档位。
+ */
+import { TIER_ORDER, type ModelTier } from './tier.ts'
+
+export { TIER_ORDER, type ModelTier } from './tier.ts'
+
+/**
+ * ★★★ 按档位的预算预设（第二十六轮新增）
+ *
+ * ★★★ 第一性原理：为什么预算必须分档
+ *
+ *   预算衡量的是「一次运行能烧多少 token」。
+ *   而 token 消耗的**决定因素**是模型档位 ——
+ *   同一个场景、同样的输入：
+ *     - 0.8B（tiny）：输出短、表达简略 → 每次调用 800~1500 tokens
+ *     - 2B（small）：输出中等             → 每次调用 2000~3000 tokens
+ *     - 9B（large）：输出详尽、思考更长   → 每次调用可能是 2B 的 5 倍
+ *
+ *   ★★ 原来的单一值 120000 是**按 2B 标定**的：
+ *     - 对 9B 太松  → 一次失控的运行能烧掉 12 万 token，
+ *       在 8GB 机器上就是几分钟的卡死，用户直接关掉软件。
+ *     - 对 0.8B 太紧 → 而 0.8B 本身每步输出就短，
+ *       合同精查路径几乎必然在输出截断处失败（maxTokens=768），
+ *       预算就算够也跑不完 —— 撞的是**另一个**上限。
+ *
+ *   → 一套预设在所有档位上都「够用但不失控」。
+ *
+ * ★★ 各档位总预算的标定依据：
+ *   合同精查路径实测（2B）：4 次 LLM 调用 ≈ 8k~12k tokens。
+ *   → small 档给 120000 ≈ 10 次完整流程的量级，留足重试余量。
+ *   → tiny 档输出更短但**重试更频繁**（小模型更容易触发校验失败），
+ *     给 60k：既够跑完精查路径（~6k），又留了 10 倍余量。
+ *   → medium/large 档单次调用贵，给 240000/360000：
+ *     既能覆盖 9B 的 5 倍单次消耗，也能在失控时及时止损。
+ *
+ * ★★ maxSteps 也分档的理由：
+ *   小模型更容易「校验失败 → 重试 → 再校验」，
+ *   同一个逻辑步骤会消耗更多次尝试 →
+ *   tiny 档反而需要**更小**的步骤上限（14），
+ *   否则「反复重试」会伪装成「正常运行」。
+ */
+export const TIER_BUDGET_PRESETS: Record<ModelTier, Required<BudgetOptions>> = {
+  // 0.8B：输出短、易触发校验失败 → 预算收紧，步骤上限更小
+  tiny: {
+    totalTokenBudget: 60_000,
+    maxSteps: 14,
+    maxToolCalls: 40,
+    maxRepeatCalls: 3,
+    perToolCallCap: 10,
+  },
+  // 2B：本项目的基准档，120000 是原始默认值
+  small: {
+    totalTokenBudget: 120_000,
+    maxSteps: 20,
+    maxToolCalls: 40,
+    maxRepeatCalls: 3,
+    perToolCallCap: 10,
+  },
+  // 4B
+  medium: {
+    totalTokenBudget: 240_000,
+    maxSteps: 20,
+    maxToolCalls: 40,
+    maxRepeatCalls: 3,
+    perToolCallCap: 10,
+  },
+  // 9B：单次调用最贵 → 需要更大的总预算，但要靠 maxSteps 防止失控
+  large: {
+    totalTokenBudget: 360_000,
+    maxSteps: 24,
+    maxToolCalls: 40,
+    maxRepeatCalls: 3,
+    perToolCallCap: 10,
+  },
+}
+
+/**
+ * ★★★ 解析本次运行实际生效的预算
+ *
+ * ★★★ 优先级链（从高到低）：
+ *
+ *   1. 调用方显式传入      （`options.budget`）
+ *   2. 场景 manifest 声明  （`scenario.budget`）
+ *   3. ★ 模型档位预设      （`TIER_BUDGET_PRESETS[tier]`）
+ *   4. 引擎默认            （`DEFAULT_BUDGET`）
+ *
+ * ★★★ 为什么档位预设排在 manifest **之后**：
+ *   场景作者比引擎更了解这个场景要烧多少 token。
+ *   引擎只应该在「场景没说」时给出与设备匹配的兜底。
+ *   —— 这与 preflight / sanity 的优先级规则一致。
+ *
+ * ★★★ 为什么档位预设排在引擎默认**之前**：
+ *   引擎默认是**按 small（2B）标定**的，
+ *   在 9B 机器上它太松（失控），在 0.8B 机器上它太紧（跑不完）。
+ *   → 档位预设是「按设备调整」，引擎默认是「按基准档标定」。
+ *   两者不是一回事。
+ *
+ * @param options 调用方传入的预算（可空）
+ * @param scenarioBudget 场景 manifest 里的 budget 段（可空）
+ * @param tier 当前模型档位（缺省 small —— 与 LLMClient 的缺省一致）
+ */
+export function resolveBudget(
+  options?: BudgetOptions | null,
+  scenarioBudget?: BudgetOptions | null,
+  tier: ModelTier = 'small',
+): Required<BudgetOptions> {
+  const preset = TIER_BUDGET_PRESETS[tier] ?? TIER_BUDGET_PRESETS.small
+  // ★★★ 合并顺序至关重要（第二十六轮写测试时抓到的真实缺陷）：
+  //
+  //   ★ 错误写法：{ ...preset, ...DEFAULT_BUDGET, ... }
+  //     → DEFAULT_BUDGET 在**后面**，会把 preset 的每个字段都覆盖掉
+  //     → 档位分档完全没生效（tiny 档拿到的仍是 120000）
+  //     → 这正是「定义了但没接线」的形态：代码看起来做了分档，实际没有。
+  //
+  //   ★ 正确写法：DEFAULT_BUDGET 在**最底层**，preset 覆盖它。
+  //   → 层次是「引擎兜底 → 档位调整 → 场景声明 → 调用方显式」
+  return {
+    ...DEFAULT_BUDGET,
+    ...preset,
+    ...(scenarioBudget ?? {}),
+    ...(options ?? {}),
+  }
+}
+
+/**
  * 预算配置
  *
  * ★ 默认值的标定依据（来自本项目实测，见 docs/benchmarks.md）：
@@ -64,6 +192,8 @@
  *     1000 步（几十分钟）压到 20 步（几十秒）。
  *
  *   - totalTokenBudget: 120000
+ *     ★★ 第二十六轮修正：这个值只对 **small（2B）** 档成立。
+ *     其余档位见 `TIER_BUDGET_PRESETS`。
  *     合同精查路径单次实测约 8k~12k tokens（4 次 LLM 调用 × ~2.5k）。
  *     120k ≈ 10 次完整流程的量级 —— 足够跑完带重试的正常流程，
  *     又能在「上下文膨胀 / 工具调用扇出」失控时及时止损。

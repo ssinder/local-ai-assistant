@@ -32,23 +32,23 @@ import { appendFieldNotes, hasSemanticNotes } from './schema-prompt.ts'
 import { parseLooseJSON } from './model-compat.ts'
 import { assertLoopbackEndpoint } from './offline.ts'
 import type { LLMTransport } from './host.ts'
+// ★★ 档位定义从 tier.ts 统一引入（第二十六轮新增）
+//   → 避免「llm.ts 一份、budget.ts 一份、types.ts 一份」各自声明档位，
+//     那是 R19「从未生效的约束」的变体：约束看起来在，实际上没人保证一致。
+import { TIER_DEFAULTS, type ModelTier } from './tier.ts'
+
+export { TIER_DEFAULTS, type ModelTier } from './tier.ts'
 
 /**
  * 模型档位 —— 决定默认温度与默认 token 预算
+ *
+ * ★★ 档位定义已移到 tier.ts（全项目唯一真相源，第二十六轮新增）。
+ *   这里保留 re-export 是为了不破坏既有 import 路径。
  *
  * 实测依据（Qwen3.5，research/qwen35-migration-compat.md §S4）：
  * - 0.8B：temp 0.1 → 6/6 JSON 合法、0 幻觉；temp 0.5 → 2 幻觉；temp 0.9 → 3 幻觉
  * - max_tokens 扫描：256 → 截断失败；384/512/768/1024 → 全部成功（实际输出 ~281 tok）
  */
-export type ModelTier = 'tiny' | 'small' | 'medium' | 'large'
-
-/** 各档位的默认参数 —— 实测标定，不要随意调高温度 */
-const TIER_DEFAULTS: Record<ModelTier, { temperature: number; maxTokens: number }> = {
-  tiny: { temperature: 0.1, maxTokens: 768 },   // 0.8B：最保守
-  small: { temperature: 0.2, maxTokens: 1024 }, // 2B
-  medium: { temperature: 0.3, maxTokens: 2048 },// 4B
-  large: { temperature: 0.3, maxTokens: 2048 }, // 9B
-}
 
 export interface LLMClientOptions {
   baseUrl: string

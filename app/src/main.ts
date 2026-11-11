@@ -551,7 +551,7 @@ function updateStartButton(): void {
 
 // ── 消息提示 ──────────────────────────────────────────────
 
-function showMessage(text: string, kind: 'info' | 'error' | 'ok' = 'info'): void {
+function showMessage(text: string, kind: 'info' | 'error' | 'ok' | 'warn' = 'info'): void {
   const box = $('#message')
   box.className = `message ${kind}`
   box.textContent = text
@@ -861,6 +861,19 @@ async function runResumeRewrite(): Promise<void> {
           改写完成，结果已保存到：<br />${esc(outPath)}
         </div>`
       showMessage('改写完成。', 'ok')
+    } else if (res.degraded?.ok) {
+      // ★★★ 降级交付（第二十六轮新增）—— 部分成功必须说清楚 ★★★
+      //
+      // ★★★ 为什么不能走普通的失败分支：
+      //   降级交付时用户手上**已经有可用结果**了，
+      //   但如果显示「执行失败」，用户会以为白等了。
+      //   → 明确告诉他「前面的结果可以用，缺了什么」。
+      $('#scenario-result').innerHTML = `
+        <div class="result-box degraded">
+          没有完整做完，但前面的结果已经可以使用。<br />
+          <div class="result-detail">${esc(res.degraded.message)}</div>
+        </div>`
+      showMessage('部分完成：前面的结果可用。', 'warn')
     } else {
       // ★ Rust / 编排层返回的错误已经是「用户看得懂」的文本
       showMessage(res.error?.message ?? '执行失败', 'error')

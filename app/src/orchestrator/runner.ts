@@ -37,13 +37,14 @@ import { checkSanity, type SanityOptions } from './sanity.ts'
 import {
   acceptArtifact,
   auditConsistency,
+  checkCapability,
   preflightInput,
   preflightParams,
   type AcceptanceOptions,
   type PreflightOptions,
 } from './preflight.ts'
 import { parseLooseJSON, stripCodeFence } from './model-compat.ts'
-import { BudgetGuard, DEFAULT_BUDGET, type BudgetOptions, type BudgetUsage } from './budget.ts'
+import { BudgetGuard, resolveBudget, type BudgetOptions, type BudgetUsage } from './budget.ts'
 import {
   classifyFailure,
   realSleep,
@@ -51,6 +52,7 @@ import {
   type Sleeper,
 } from './failure-profile.ts'
 import type { LLMClient } from './llm.ts'
+import { tierAtLeast, type ModelTier } from './tier.ts'
 import type { FileIO } from './host.ts'
 import type {
   BranchStep,
@@ -196,6 +198,35 @@ export interface RunnerOptions {
   budget?: BudgetOptions
 
   /**
+   * ★★★ 当前使用的模型档位（第二十六轮新增）
+   *
+   * ★★ 为什么必须显式传进来，而不是让 Runner 去问 LLMClient：
+   *   LLMClient 确实知道自己的档位，但：
+   *     ① 那是它的**私有**实现细节，暴露 getter 会让「档位」变成
+   *        两个模块都持有的可变状态；
+   *     ② Runner 需要的档位不止一处用 ——
+   *        既要选预算预设，又要判断「场景要求的最低档位是否被满足」，
+   *        这两处都应该在**运行开始时确定一次**并固定下来，
+   *        而不是每次用的时候现问。
+   *
+   * ★★ 缺省是 'small'（2B）—— 与 LLMClient 的缺省一致，
+   *   与 DEFAULT_BUDGET 的标定档位一致。
+   */
+  modelTier?: ModelTier
+
+  /**
+   * ★★ 设备能力不足时是否**严格阻断**（第二十六轮新增）
+   *
+   * ★ 默认 false = 警告并继续。
+   *   理由见 preflight.ts 的 checkCapability 注释：
+   *   档位不够只是「可能做不好」，不是「必然做不对」。
+   *
+   * ★ 场景可以在 manifest 里要求严格（后续扩展），
+   *   调用方也可以为特定场景强制开启。
+   */
+  strictCapability?: boolean
+
+  /**
    * ★★★ 失败画像策略（第二十二轮新增）
    *
    * ★ 作用：决定「该不该重试」「要不要退避」。
@@ -290,6 +321,8 @@ export class Runner {
       confirm: options.confirm,
       onProgress: options.onProgress,
       budget: options.budget ?? {},
+      modelTier: options.modelTier ?? 'small',
+      strictCapability: options.strictCapability ?? false,
       failurePolicy: options.failurePolicy === undefined ? DEFAULT_FAILURE_POLICY : options.failurePolicy,
       sleep: options.sleep ?? realSleep,
     }
@@ -309,20 +342,24 @@ export class Runner {
   ): Promise<RunResult> {
     const t0 = Date.now()
 
-    // ★★★ 预算配置解析（第二十二轮新增）★★★
+    // ★★★ 预算配置解析（第二十二轮新增 / 第二十六轮按档位分档）★★★
     //
-    // ★ 优先级：调用方传入 > 场景 manifest 的 `budget:` 段 > 引擎默认值。
+    // ★ 优先级：调用方传入 > 场景 manifest 的 `budget:` 段 > 档位预设 > 引擎默认。
     //   与 preflight / sanity 的优先级规则一致。
     //
     // ★★ 为什么要在 run() 里（而不是构造函数里）解析：
     //   manifest 里的预算是**场景级**的，而 Runner 实例可能跑多个场景。
     //   在构造函数里读的话，预算会「粘」在第一个场景上 ——
     //   这是典型的「状态泄漏到下一次运行」。
-    const resolvedBudget: BudgetOptions = {
-      ...DEFAULT_BUDGET,
-      ...(scenario.budget ?? {}),
-      ...(this.opts.budget ?? {}),
-    }
+    //
+    // ★★ 第二十六轮修正：档位预设必须参与这条链。
+    //   原来只有「manifest > 引擎默认」，而引擎默认是按 2B 标定的 120000 ——
+    //   在 9B 机器上太松（失控），在 0.8B 机器上太紧（跑不完）。
+    const resolvedBudget: Required<BudgetOptions> = resolveBudget(
+      this.opts.budget,
+      scenario.budget ?? null,
+      this.opts.modelTier,
+    )
     this.budget = new BudgetGuard(resolvedBudget)
 
     const emit = (e: RunnerEvent) => {
@@ -362,6 +399,51 @@ export class Runner {
         emit,
         this.budget.getUsage(),
       )
+    }
+
+    // ★★★ 流程开始前：设备能力预检（第二十六轮新增）★★★
+    //
+    // ★★★ 这是把 `minModelTier` 从「声明」变成「有效约束」的地方：
+    //   两个场景包的 manifest 里都写了 `minModelTier: small`，
+    //   但在接线之前，全项目没有任何一处消费它 ——
+    //   用户用 0.8B 档点「合同审查」，流程照跑，
+    //   直到输出被截断才失败（R19：从未生效的约束比没有约束更危险）。
+    //
+    // ★★ 为什么放在输入预检**之前**：
+    //   档位不够是「设备能力问题」，比「文件内容问题」更根本 ——
+    //   文件再完美，0.8B 也装不下合同精查的输出。
+    //   → 先说最根本的那个。
+    const cap = checkCapability({
+      currentTier: this.opts.modelTier,
+      minModelTier: scenario.manifest.minModelTier,
+      strict: this.opts.strictCapability,
+    })
+    if (!cap.ok) {
+      emit({
+        type: 'check_fail',
+        message: '当前设备配置不足以运行这个场景，已中止',
+        detail: cap.issues.map((i) => i.message).join('; '),
+      })
+      return this.fail(
+        scenario,
+        results,
+        t0,
+        'CAPABILITY_INSUFFICIENT',
+        `当前设备配置不足以运行这个场景：\n` +
+        cap.issues.map((i) => `  - ${i.message}`).join('\n'),
+        emit,
+        this.budget.getUsage(),
+      )
+    }
+    if (cap.issues.length > 0) {
+      // ★★★ 默认是「警告并继续」—— 见 checkCapability 的注释：
+      //   档位不够只是「可能做不好」，不是「必然做不对」。
+      //   对电脑小白来说，「这次做得差但有结果」好过「什么都做不了」。
+      emit({
+        type: 'check_warn',
+        message: '当前模型可能处理不好这个场景',
+        detail: cap.issues.map((i) => i.message).join('; '),
+      })
     }
 
     // ★★★ 流程开始前：输入预检 ★★★
@@ -437,6 +519,9 @@ export class Runner {
           budgetViolation.message,
           emit,
           this.budget.getUsage(),
+          // ★ 第二十六轮：预算类失败走降级交付 ——
+          //   前面的脚本步骤（读文件 / 规则扫描）产出物是干净的，不该被丢掉。
+          { stepValues, scenario, cursor },
         )
       }
 
@@ -467,6 +552,12 @@ export class Runner {
         //
         // ★★ 修法：统一走 `fail()`，由它负责发终止事件。
         //   → 成功与失败**都有** `scenario_end`，前端只需认这一个信号。
+        //
+        // ★★★ 第二十六轮：预算类失败也要能降级交付。
+        //   LLM 调用级预算检查（checkBeforeLLMCall）失败时，
+        //   错误是以 StepResult 的形式返回的（而不是直接 fail），
+        //   → 所以这里必须把预算码也传下去，
+        //     否则「模型调用前撞预算」这条最常见的路径不会降级。
         return this.fail(
           scenario,
           results,
@@ -475,6 +566,7 @@ export class Runner {
           res.error?.message ?? `步骤「${stepId}」失败`,
           emit,
           this.budget.getUsage(),
+          { stepValues, scenario, cursor },
         )
       }
 
@@ -657,10 +749,29 @@ export class Runner {
 
       return await this.runLLM(step as LoadedLLMStep, scenario, stepValues, stepOutputs, emit)
     } catch (e) {
+      // ★★★ 第二十六轮修正：预算类错误必须保留自己的错误码 ★★★
+      //
+      // ★★★ 这是一个**真实的死代码**（写的时候以为接上了，其实没接）：
+      //   `runScript` 在工具调用撞预算时，把 `budgetCode` 挂到 Error 上抛出，
+      //   但这里的 catch **完全没读它** ——
+      //   所有异常都被压成 `STEP_EXCEPTION`。
+      //
+      // ★★ 后果（不是「不好看」，是功能缺失）：
+      //   工具级预算错误（BUDGET_REPEAT_CALL / BUDGET_TOOL_CAP_EXCEEDED 等）
+      //   在这里被伪装成普通异常 → `fail()` 的 `isBudgetErrorCode` 判定为 false
+      //   → **不会降级交付** → 用户什么都拿不到。
+      //   而降级交付恰恰是这类错误最该做的事
+      //   （重复调用说明前一步已成功，只是后续被拦）。
+      //
+      // ★★ 修法：优先取 `budgetCode`，没有再退回通用码。
+      const budgetCode = (e as Error & { budgetCode?: string }).budgetCode
       return {
         stepId: step.id,
         ok: false,
-        error: { code: 'STEP_EXCEPTION', message: (e as Error).message },
+        error: {
+          code: budgetCode ?? 'STEP_EXCEPTION',
+          message: (e as Error).message,
+        },
         attempts: 1,
         latencyMs: Date.now() - t0,
         degraded: false,
@@ -1221,6 +1332,22 @@ export class Runner {
     message: string,
     emit?: (e: RunnerEvent) => void,
     usage?: BudgetUsage,
+    /**
+     * ★★★ 降级交付所需的上下文（第二十六轮新增）
+     *
+     * ★ 为什么单独传而不是让 fail() 自己去猜：
+     *   fail() 拿不到「哪些步骤已完成」「每个步骤声明的 output 名是什么」——
+     *   这些信息在 run() 的局部变量里（stepValues / scenario.steps）。
+     *   → 由调用方传进来，fail() 只负责组装。
+     */
+    degradeCtx?: {
+      /** 已完成步骤的输出值（stepId → value） */
+      stepValues: Record<string, unknown>
+      /** 场景声明的步骤（用来知道 output 名与未执行步骤） */
+      scenario: LoadedScenario
+      /** 已执行到的位置（用来知道哪些步骤被跳过） */
+      cursor: number
+    },
   ): RunResult {
     // ★★★★★ 第二十一轮修正：失败路径也必须发 `scenario_end` ★★★★★
     //
@@ -1239,6 +1366,57 @@ export class Runner {
     //   断言数从 27 掉到 11，看起来像「测试自己少跑了」，
     //   而不像「产品少发了一个事件」。
     //   → 断言必须**无条件执行**，不能被 if 吞掉。
+
+    // ★★★ 降级交付判定（第二十六轮新增）★★★
+    //
+    // ★★★ 只有**预算类**错误可以降级 —— 这是本方法最重要的一条判据：
+    //
+    //   可以降级：BUDGET_TOKEN_EXCEEDED / BUDGET_STEPS_EXCEEDED /
+    //            BUDGET_TOOL_CALLS_EXCEEDED / BUDGET_REPEAT_CALL /
+    //            BUDGET_TOOL_CAP_EXCEEDED
+    //   ★ 理由：这些错误发生时，**已经完成的步骤产出物是干净的** ——
+    //     它们要么是确定性脚本的输出，要么是已通过全部校验的模型输出。
+    //     丢掉它们毫无道理。
+    //
+    //   ★ 绝不能降级：VALIDATION_FAILED / CONFIG_FAILED / PREFLIGHT_FAILED /
+    //              AUDIT_FAILED / STEP_FAILED / RUNNER_LOOP
+    //   ★ 理由：这些错误意味着「已完成的步骤里有不合格的东西」，
+    //     或者「流程结构本身有问题」——
+    //     交付出去的是**错误结果**，比不给更糟。
+    //     —— 这正是第七轮「重试耗尽 → 绝不返回『部分成功』的空壳」的延伸：
+    //     「部分成功」的前提是「部分确实是成功的」。
+    const degradable = isBudgetErrorCode(code)
+
+    if (degradable && degradeCtx) {
+      const d = this.buildDegraded(
+        scenario,
+        steps,
+        degradeCtx.stepValues,
+        degradeCtx.cursor,
+        code,
+        message,
+      )
+      if (d) {
+        emit?.({
+          type: 'scenario_end',
+          message: '已停止，但前面的结果仍然可用',
+          detail: d.message,
+        })
+        return {
+          scenarioId: scenario.manifest.id,
+          // ★ ok 仍然是 false —— 流程**没有**完整跑完。
+          //   绝不能因为「有部分产出」就把 ok 设成 true：
+          //   那是「用部分成功掩盖完整失败」，正是我们一直在防的那类假成功。
+          ok: false,
+          steps,
+          error: { code, message },
+          totalLatencyMs: Date.now() - t0,
+          usage: usage ?? this.budget.getUsage(),
+          degraded: d,
+        }
+      }
+    }
+
     emit?.({
       type: 'scenario_end',
       message: '场景执行失败',
@@ -1254,6 +1432,91 @@ export class Runner {
       usage: usage ?? this.budget.getUsage(),
     }
   }
+
+  /**
+   * ★★★ 组装降级交付信息（第二十六轮新增）
+   *
+   * ★★★ 为什么要有这个方法：
+   *   「已完成的部分仍然可用」这句话要落地，
+   *   必须回答三个问题：
+   *     ① 哪些步骤完成了？（→ completedSteps）
+   *     ② 哪些步骤被跳过了？（→ skippedSteps）
+   *     ③ 完成的那些产出物是什么？（→ partialOutputs）
+   *
+   * ★★ 为什么 partialOutputs 用「output 名」而不是「stepId」作键：
+   *   output 名是**场景对外的契约**（manifest 里声明的 `output: clauses`），
+   *   而 stepId 是内部实现细节。
+   *   → 用户/上层拿到的应该是契约里的名字。
+   *
+   * @returns null 表示**没有可交付的部分** → 应当走常规失败路径
+   */
+  private buildDegraded(
+    scenario: LoadedScenario,
+    steps: StepResult[],
+    stepValues: Record<string, unknown>,
+    cursor: number,
+    code: string,
+    message: string,
+  ): RunResult['degraded'] | null {
+    // 已完成且成功的步骤
+    const okSteps = steps.filter((s) => s.ok)
+    if (okSteps.length === 0) return null
+
+    // ★★ 只有「声明了 output 的步骤」才产出可交付的契约
+    const partialOutputs: Record<string, unknown> = {}
+    const completedSteps: string[] = []
+    for (const s of okSteps) {
+      const declared = scenario.steps.find((d) => d.id === s.stepId)
+      if (!declared) continue
+      completedSteps.push(s.stepId)
+      if (declared.output) {
+        const v = stepValues[s.stepId]
+        if (v !== undefined) partialOutputs[declared.output] = v
+      }
+    }
+
+    // ★★ 一个可用产出物都没有 → 没有降级的意义 → 走常规失败
+    if (Object.keys(partialOutputs).length === 0) return null
+
+    // 被跳过的步骤（cursor 之后的）
+    const skippedSteps = scenario.steps
+      .slice(cursor)
+      .map((s) => s.id)
+      .filter((id) => !completedSteps.includes(id))
+
+    const outNames = Object.keys(partialOutputs)
+    const userMessage =
+      `已完成的 ${completedSteps.length} 个步骤里，有 ${outNames.length} 项结果可以直接使用` +
+      `（${outNames.join('、')}）。\n` +
+      `  → 后续步骤因为超出运行预算被跳过（${code}）。\n` +
+      `  → 这些结果是已经通过检查的，可以直接使用；` +
+      `若需要完整结果，请换一个更短的文件或更大的模型档位。`
+
+    return {
+      ok: true,
+      message: userMessage,
+      completedSteps,
+      skippedSteps,
+      partialOutputs,
+    }
+  }
+}
+
+/**
+ * ★★ 预算类错误码判定
+ *
+ * ★ 为什么用**白名单**而不是「不是校验类就算预算类」：
+ *   白名单意味着「新增错误码时默认**不**降级」——
+ *   这是安全的默认：宁可少交付，不可错交付。
+ */
+function isBudgetErrorCode(code: string): boolean {
+  return (
+    code === 'BUDGET_TOKEN_EXCEEDED' ||
+    code === 'BUDGET_STEPS_EXCEEDED' ||
+    code === 'BUDGET_TOOL_CALLS_EXCEEDED' ||
+    code === 'BUDGET_REPEAT_CALL' ||
+    code === 'BUDGET_TOOL_CAP_EXCEEDED'
+  )
 }
 
 /**

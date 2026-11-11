@@ -4860,3 +4860,205 @@ Vite build  ✅  167.70 kB / gzip 56.68 kB
 | **预算命中率没有持久化统计** | ⚠️ 部分 | `usage` 已随 `RunResult` 返回，但**没有落盘** → 还无法算「budget-hit rate」趋势 |
 | **其余 10 个场景包** | ❌ 未实现 | 跑通 2/12 |
 | **Windows 真机** | ❌ 仍未做 | 只有 macOS（任务 #41） |
+
+---
+
+## §23 第二十六轮：让护栏适配设备 —— 档位化预算、最低档位检查、降级交付
+
+### 23.1 本轮的问题来源
+
+第二十二轮把「硬上限」引进了引擎，但留下三个**没人检查的缺口**：
+
+| 缺口 | 表现 | 为什么危险 |
+|---|---|---|
+| 预算只有一个值 | `totalTokenBudget = 120000`，**按 2B 标定** | 9B 机器上太松（一次失控烧 12 万 token = 几分钟卡死）；0.8B 机器上太紧 |
+| `minModelTier` 从未生效 | 两个场景包的 manifest 都写了，**全项目无一处消费** | R19：「从未生效的约束比没有约束更危险」 |
+| 撞预算 = 全部作废 | 用户等了几分钟，什么都拿不到 | 前面确定性脚本的产出物是干净的，丢掉毫无道理 |
+
+★ 这三个缺口**没有一个会被现有测试发现** —— 因为「预算没分档」「约束没接线」「什么都没拿到」都不产生错误结果。所以本轮必须专门写测试（新增 59 项断言）。
+
+### 23.2 缺口一：预算按档位分档
+
+#### 23.2.1 为什么预算必须跟着档位走
+
+第一性原理：预算衡量的是「一次运行能烧多少 token」，而 token 消耗的**决定因素**是模型档位。同一场景、同一输入：
+
+| 档位 | 模型 | 单次调用实测量级 | 需要的总预算 |
+|---|---|---|---|
+| tiny | 0.8B | 800~1500 tokens | 60k |
+| small | 2B | 2000~3000 tokens | 120k |
+| medium | 4B | 4000~6000 tokens | 240k |
+| large | 9B | 可能是 2B 的 5 倍 | 360k |
+
+标定依据：合同精查路径在 2B 上实测 4 次调用 ≈ 8k~12k tokens。`small` 档给 120k ≈ 10 次完整流程的量级；`tiny` 档输出更短但**重试更频繁**（小模型更容易触发校验失败），给 60k 同时把 `maxSteps` 压到 14 —— 否则「反复重试」会伪装成「正常运行」。
+
+#### 23.2.2 优先级链
+
+```
+调用方显式传入  >  场景 manifest 的 budget: 段  >  ★ 模型档位预设  >  引擎默认值
+```
+
+档位预设排在 manifest **之后**：场景作者比引擎更了解这个场景要烧多少 token。
+档位预设排在引擎默认**之前**：引擎默认是「按基准档（2B）标定」，档位预设是「按设备调整」—— 两者不是一回事。
+
+#### 23.2.3 ★★★ 写测试抓到的第一个真实缺陷：合并顺序错误
+
+初版实现：
+
+```typescript
+// ❌ 错误
+return { ...preset, ...DEFAULT_BUDGET, ...(scenarioBudget ?? {}), ...(options ?? {}) }
+```
+
+`DEFAULT_BUDGET` 在**后面**，把 preset 的每个字段都覆盖掉 → **档位分档完全没生效**（tiny 档拿到的仍是 120000）。
+
+修法：
+
+```typescript
+// ✅ 正确：层次是「引擎兜底 → 档位调整 → 场景声明 → 调用方显式」
+return { ...DEFAULT_BUDGET, ...preset, ...(scenarioBudget ?? {}), ...(options ?? {}) }
+```
+
+★★ 这正是 R19 的形态：**代码看起来做了分档，实际没有**。而且它**不会让任何测试变红** —— 因为「分档没生效」和「分档生效」跑出来的流程结果一样。
+
+### 23.3 缺口二：`minModelTier` 真正被接线
+
+#### 23.3.1 发现的形态
+
+```
+grep minModelTier → 只命中 manifest.yaml × 2 与 types.ts 的类型声明
+```
+
+场景作者写下 `minModelTier: small` 时，他以为「0.8B 机器上的用户会被拦住」—— 实际上没有任何拦截发生。用户用 0.8B 档点「合同审查」，流程照跑，直到模型输出被截断才失败，用户看到的是「输出被截断」，完全不知道「本来就不该让他跑这个」。
+
+#### 23.3.2 修法与一个刻意的取舍
+
+新增 `checkCapability()`（在 `preflight.ts`），在**流程开始前**检查：
+
+```typescript
+export function checkCapability(opts: CapabilityCheckOptions): CheckResult
+```
+
+★ **刻意的取舍：默认警告，不阻断。**
+
+| 情况 | 处理 | 理由 |
+|---|---|---|
+| 输入坏了（空文件/乱码） | **阻断** | 结果**必然**是垃圾 |
+| 档位不够 | **警告 + 继续** | 只是「**可能**做不好」，不是「必然做不对」 |
+
+这个区分很重要：本产品的用户是**电脑小白** —— 「你什么都做不了」的体验比「这次做得差」更糟。0.8B 跑合同精查确实很可能失败，但 0.8B 跑简历改写可能完全没问题。
+
+同时提供 `strict` 选项（`RunnerOptions.strictCapability`），让「这个场景确实必须有档位才行」的场景可以阻断。
+
+#### 23.3.3 档位定义的单一真相源
+
+接线时发现档位在三个文件里各自声明（`llm.ts` / `budget.ts` / `types.ts`）。各自声明会产生两类真实故障：
+
+1. **档位顺序不一致** → 「最低档位检查」把该放行的拦下来，或放行本该拦的
+2. **档位集合不一致** → 类型系统不报错，运行时才炸
+
+新增 `tier.ts` 作为唯一真相源，导出 `ModelTier` / `TIER_ORDER` / `TIER_DEFAULTS` / `tierRank` / `tierAtLeast` / `parseTier`。`llm.ts` 与 `budget.ts` 都从它取。
+
+### 23.4 缺口三：预算超限的降级交付
+
+#### 23.4.1 对齐 Agent Native 的做法
+
+> 「无论哪个先耗尽（预算/步数/验证器），都触发一个**带标签的退出**，而不是抛异常」
+
+具体到本项目：合同精查路径的前 3 步（读文件 / 规则扫描 / 收集待判定清单）都是**确定性脚本** —— 产出物完全可用。如果第 4 步（模型逐条判定）撞了预算，规则扫描结果（用户最关心的「哪些条款有风险」）**不该被一起丢掉**。
+
+#### 23.4.2 关键设计：`ok` 仍然是 `false`
+
+```typescript
+return {
+  ok: false,          // ★ 流程没有完整跑完
+  error: { code, message },
+  degraded: { ok: true, message, completedSteps, skippedSteps, partialOutputs },
+}
+```
+
+★ 绝不能因为「有部分产出」就把 `ok` 设成 `true` —— 那是「用部分成功掩盖完整失败」，正是我们一直在防的那类假成功。
+
+#### 23.4.3 ★★★ 关键设计：只有预算类错误可以降级
+
+用**白名单**判定（`isBudgetErrorCode`）：
+
+| 可以降级 | 绝不能降级 |
+|---|---|
+| `BUDGET_TOKEN_EXCEEDED` | `VALIDATION_FAILED`（模型输出不合格） |
+| `BUDGET_STEPS_EXCEEDED` | `CONFIG_FAILED` |
+| `BUDGET_TOOL_CALLS_EXCEEDED` | `PREFLIGHT_FAILED` |
+| `BUDGET_REPEAT_CALL` | `AUDIT_FAILED` |
+| `BUDGET_TOOL_CAP_EXCEEDED` | `STEP_FAILED` / `RUNNER_LOOP` |
+
+★ 白名单意味着「新增错误码时默认**不**降级」—— 安全的默认：宁可少交付，不可错交付。
+
+★★ 这是第七轮「重试耗尽 → 绝不返回『部分成功』的空壳」的延伸：「部分成功」的前提是「部分确实是成功的」。
+
+#### 23.4.4 ★★★ 写测试抓到的第二个真实缺陷：`budgetCode` 从未被读取
+
+`runScript` 在工具调用撞预算时把 `budgetCode` 挂到 Error 上抛出：
+
+```typescript
+;(err as Error & { budgetCode?: string }).budgetCode = toolViolation.code
+```
+
+但 `runStep` 的 catch **完全没读它** —— 所有异常都被压成 `STEP_EXCEPTION`。
+
+★★ 后果不是「不好看」，是**功能缺失**：工具级预算错误被伪装成普通异常 → `isBudgetErrorCode` 判定为 false → **永远不会降级**。而降级交付恰恰是这类错误最该做的事（重复调用说明前一步已成功，只是后续被拦）。
+
+修法：catch 里优先取 `budgetCode`。
+
+```typescript
+const budgetCode = (e as Error & { budgetCode?: string }).budgetCode
+error: { code: budgetCode ?? 'STEP_EXCEPTION', message: ... }
+```
+
+### 23.5 前端与用户可见性
+
+降级交付必须对用户可见，否则「部分成功」等于失败：
+
+- `scenario-bridge.ts` → 进度事件级别用 `warn`（不是 `error`），文案「没有完整做完，但前面的结果已经可以用」
+- `main.ts` → 结果框用 `.result-box.degraded`（警告色）+ 详细说明缩排一行
+- `showMessage` 新增 `'warn'` 级别 + `.message.warn` 样式
+
+★★ 这符合第十九轮「校验必须对用户可见，否则等于没有」。
+
+### 23.6 本轮验证结果
+
+```
+TS 全量（npm test）:
+  runner 59 + orchestrator 42 + collapse 10 + compat 9 + verify 28
+  + setup 83 + validation 114 + offline 59 + wiring 60
+  + contract 61 + branch 11 + failure-events 14 + truncation 13
+  + budget 76 + tier 59
+  = 698/698  ✅  退出码 0
+
+真机端到端（Qwen3.5-2B，本机 llama-server）:
+  resume-rewrite 正向  ✅ 22 项
+  resume-rewrite 反向  ✅ 9 项
+  contract-review 正向 ✅ 27 项
+  contract-review 反向 ✅ 21 项
+
+Vite build  ✅  171.26 kB / gzip 57.67 kB
+typecheck    ✅  23 个文件全过
+```
+
+### 23.7 本轮的方法论
+
+1. **★★★ 「分档」这种机制天生不会让测试变红** —— 分档没生效和分档生效，跑出来的流程结果一样。→ 必须专门写测试断言「档位 A 的预算 ≠ 档位 B 的预算」这种**结构性**性质。
+2. **★★★ 合并顺序是「看起来做了其实没做」的经典藏身处** —— `{...preset, ...DEFAULT}` 与 `{...DEFAULT, ...preset}` 只差一个词序，效果天差地别。→ 写测试时必须断言**具体数值**，不能只断言「有值」。
+3. **★★★ 「从未生效的约束」要靠 grep 找，不能靠读代码** —— `minModelTier` 在类型定义里、在 manifest 里、在注释里，唯独不在任何执行路径里。→ 判定一个约束是否生效，要问「grep 它会命中执行代码吗」。
+4. **★★★ 「部分成功」必须有明确的准入条件** —— 「哪些错误可以降级」要用白名单，而不是「不是严重错误就可以」。
+5. **★★ 「部分成功」不能伪装成「成功」** —— `ok` 必须仍是 `false`，降级信息放在独立字段里。
+6. **★★ 抛出去的错误码如果没人读，它就是死代码** —— `budgetCode` 设置了、抛出去了，但 catch 里没读。→ 凡是「挂了个属性上去」，就要检查有没有人读它。
+
+### 23.8 本轮的已知缺口
+
+| 缺口 | 状态 | 说明 |
+|---|---|---|
+| **model-tier ceiling** | ❌ 未实现 | 禁止未经批准升档到 frontier 模型。本轮只做了「档位不够要警告」，没做「档位太高要限制」 |
+| **预算命中率没有持久化统计** | ⚠️ 部分 | `usage` 已返回，但**没有落盘** → 还无法算「budget-hit rate」趋势 |
+| **档位预设的数值未经真机验证** | ⚠️ 待验 | 本轮只验证了「机制生效」，tiny/large 档的实测消耗量级还需要跑真机 |
+| **其余 10 个场景包** | ❌ 未实现 | 跑通 2/12 |
+| **Windows 真机** | ❌ 仍未做 | 只有 macOS（任务 #41） |

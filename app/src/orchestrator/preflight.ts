@@ -28,10 +28,100 @@
 
 import type { ValidationIssue } from './guard.ts'
 import { collectStrings, effectiveLength } from './sanity-internal.ts'
+import { tierAtLeast, type ModelTier } from './tier.ts'
 
 export interface CheckResult {
   ok: boolean
   issues: ValidationIssue[]
+}
+
+// ─────────────────────────────────────────────────────────────
+// ⓪ 设备能力预检（第二十六轮新增）
+// ─────────────────────────────────────────────────────────────
+
+/**
+ * ★★★ 设备能力预检 —— 让 `minModelTier` 真正成为**有效约束**
+ *
+ * 【发现的问题：从未生效的约束】
+ *
+ *   两个场景包的 manifest 里都写了 `minModelTier: small`，
+ *   但全项目**没有任何一处代码消费这个字段** ——
+ *   grep `minModelTier` 只命中 manifest.yaml 与 types.ts 的类型声明。
+ *
+ *   ★★★ 这是第九轮 R19「从未生效的约束比没有约束更危险」的典型形态：
+ *     约束写在声明里，看起来「有防护」，
+ *     实际上用户用 0.8B 档点「合同审查」，流程照跑，
+ *     直到模型输出被截断才失败 —— 用户白等几分钟，
+ *     而且看到的错误是「输出被截断」，完全不知道「本来就不该让他跑这个」。
+ *
+ *   ★★ 更糟的是「假安全感」：
+ *     场景作者写下 `minModelTier: small` 时，
+ *     他以为「0.8B 机器上的用户会被拦住」——
+ *     实际上没有任何拦截发生。
+ *
+ * 【为什么这个检查必须在流程开始前】
+ *
+ *   与输入预检同理：坏输入进流程 → 每一步输出单独看都合法 →
+ *   流程走完了，结果是垃圾。**必须在第一个 token 花出去之前拦**。
+ *
+ * 【为什么用「警告」而不是「阻断」】
+ *
+ *   ★★★ 这里与输入预检不同 —— 要谨慎：
+ *
+ *   输入坏了（空文件/乱码）→ 结果**必然**是垃圾 → 应该**阻断**。
+ *
+ *   但档位不够只是「**可能**做不好」：
+ *     - 0.8B 跑合同精查确实很可能失败（maxTokens=768 装不下）
+ *     - 但 0.8B 跑简历改写可能完全没问题
+ *   → 阻断会让「本可以做的小场景也做不了」，
+ *     而这个产品的用户是**电脑小白** ——
+ *     「你什么都做不了」的体验比「这次做得差」更糟。
+ *
+ *   → 默认：**警告 + 继续**，把选择权留给用户。
+ *   → 但提供 `strict` 选项，让「这个场景确实必须有档位才行」的场景可以阻断。
+ */
+export interface CapabilityCheckOptions {
+  /** 当前设备实际使用的模型档位 */
+  currentTier: ModelTier
+  /** 场景声明的最低档位（缺省 = 不限制） */
+  minModelTier?: ModelTier
+  /**
+   * ★ 是否严格阻断（默认 false = 警告并继续）
+   *
+   * 场景作者认为「低于这个档位就完全没意义」时置 true。
+   */
+  strict?: boolean
+}
+
+/**
+ * ★ 档位能力检查
+ *
+ * @returns ok=false 表示应当阻断（仅 strict 模式）
+ */
+export function checkCapability(opts: CapabilityCheckOptions): CheckResult {
+  const required = opts.minModelTier
+  // 没声明最低档位 → 不限制
+  if (!required) return { ok: true, issues: [] }
+
+  // 够档 → 放行
+  if (tierAtLeast(opts.currentTier, required)) return { ok: true, issues: [] }
+
+  const message =
+    `当前使用的模型档位是「${opts.currentTier}」，` +
+    `而这个场景需要「${required}」或更高档位。\n` +
+    `  → 继续运行可能因模型输出能力不足而失败，或输出质量明显下降。\n` +
+    `  → 建议：在「设置」里换一个更大的模型，或先换一个更短的文件试试。`
+
+  return {
+    ok: opts.strict !== true,
+    issues: [
+      {
+        path: '$',
+        message,
+        level: 'error',
+      },
+    ],
+  }
 }
 
 // ─────────────────────────────────────────────────────────────

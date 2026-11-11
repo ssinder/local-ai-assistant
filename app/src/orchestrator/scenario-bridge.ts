@@ -310,6 +310,14 @@ export async function runScenario(req: RunScenarioRequest): Promise<RunResult> {
     grantedPaths: req.grantedPaths,
     confirm: req.confirm,
     maxRetries: 2,
+    // ★★ 档位必须透传给 Runner（第二十六轮新增）
+    //   Runner 要用它做两件事：
+    //     ① 选运行预算预设（不同档位的 token 消耗量级差 5 倍）
+    //     ② 判断「场景要求的最低档位是否被满足」
+    //   → 之前只有 LLMClient 拿到了档位，
+    //     于是 Runner 这两项都做不了 —— 预算只能按 2B 标定、
+    //     minModelTier 声明了也没人检查。
+    modelTier: req.modelTier ?? 'medium',
   })
 
   // ★ 把 RunnerEvent 翻译成用户能懂的事件
@@ -318,12 +326,32 @@ export async function runScenario(req: RunScenarioRequest): Promise<RunResult> {
   })
 
   if (!res.ok) {
-    report({
-      phase: 'failed',
-      message: '没能完成',
-      detail: res.error?.message,
-      level: 'error',
-    })
+    // ★★★ 降级交付必须对用户可见（第二十六轮新增）
+    //
+    // ★★★ 为什么不能只报「没能完成」：
+    //   降级交付的场景是「前面的步骤成功了，后面的被预算拦下」。
+    //   用户手上其实**有可用的结果** ——
+    //   但如果只显示「没能完成」，用户会以为白等了。
+    //   → 必须明确告诉用户「拿到了什么、缺了什么」。
+    //
+    // ★★ 这符合第十九轮「校验必须对用户可见，否则等于没有」：
+    //   降级交付是一种「部分成功」，
+    //   而部分成功如果不可见，就等于失败。
+    if (res.degraded?.ok) {
+      report({
+        phase: 'failed',
+        message: '没有完整做完，但前面的结果已经可以用',
+        detail: res.degraded.message,
+        level: 'warn',
+      })
+    } else {
+      report({
+        phase: 'failed',
+        message: '没能完成',
+        detail: res.error?.message,
+        level: 'error',
+      })
+    }
   }
 
   return res

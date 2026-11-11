@@ -173,6 +173,10 @@
     .message.info { background: var(--accent-soft); color: #0c447c; }
     .message.ok { background: var(--ok-soft); color: var(--ok); }
     .message.error { background: var(--err-soft); color: var(--err); }
+    /* ★ warn —— 「部分成功」专用（第二十六轮新增）
+       降级交付时既不是成功也不是失败，用独立的颜色区分，
+       免得用户把「拿到了部分结果」误读成「完全失败」。 */
+    .message.warn { background: var(--warn-soft, #fff4e0); color: var(--warn, #8a5a00); }
 
     .hint { font-size: 13px; color: var(--text-2); margin-top: 10px; }
     .tip {
@@ -250,6 +254,14 @@
       word-break: break-all;
     }
     .result-box a { color: var(--ok); font-weight: 500; }
+    /* ★★ 降级交付的结果框（第二十六轮新增）
+       「部分成功」既不是全成功也不是全失败 → 用警告色，
+       并把详细说明缩排一行，避免和主结论抢注意力。 */
+    .result-box.degraded { background: var(--warn-soft, #fff4e0); color: var(--warn, #8a5a00); }
+    .result-detail {
+      margin-top: 8px; font-size: 12.5px; line-height: 1.6;
+      opacity: 0.9; word-break: break-word;
+    }
   </style>
 </head>
 <body>
