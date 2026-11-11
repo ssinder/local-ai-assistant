@@ -57,18 +57,26 @@ import { isBudgetErrorCode as sharedIsBudgetErrorCode } from './error-codes.ts'
 import type { FileIO } from './host.ts'
 import type {
   BranchStep,
+  ForEachStep,
   LLMStep,
   RunResult,
   ScriptStep,
   StepResult,
 } from './types'
 import type {
+  LoadedForEachStep,
   LoadedLLMStep,
   LoadedScenario,
   LoadedStep,
   TemplateVars,
 } from './manifest-loader.ts'
 import { renderTemplate } from './manifest-loader.ts'
+import {
+  listStepRefNames,
+  pickRefField,
+  resolveStepRef,
+  resolveStepRefBase,
+} from './step-ref.ts'
 
 // ─────────────────────────────────────────────────────────────
 // 常量
@@ -300,6 +308,20 @@ export interface RunnerEvent {
   stepId?: string
   message?: string
   detail?: string
+}
+
+/**
+ * ★★ 循环上下文（第二十八轮新增）
+ *
+ * ★ 只在 foreach 的 body 里存在 —— 普通步骤没有它。
+ */
+export interface LoopContext {
+  /** 循环变量在模板里的名字 */
+  itemVar: string
+  /** 当前元素 */
+  item: unknown
+  /** 当前元素的下标（从 0 开始） */
+  itemIndex: number
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -751,11 +773,30 @@ export class Runner {
     stepValues: Record<string, unknown>,
     stepOutputs: Record<string, string>,
     emit: (e: RunnerEvent) => void,
+    /**
+     * ★★ 循环上下文（第二十八轮新增）
+     *
+     * ★ 只有在 foreach 的 body 里才有值 —— 普通步骤传 undefined。
+     * ★ 存在这里而不是别的机制，是为了**只有一处**能决定
+     *   「模板变量表长什么样」—— 否则「循环变量怎么注入」会在
+     *   多处各写一遍，迟早漂移。
+     */
+    loopCtx?: LoopContext,
+    /**
+     * ★★ 重试次数覆盖（第二十八轮新增）—— 由 foreach 传给 body 里的 llm 步骤
+     */
+    maxRetriesOverride?: number,
   ): Promise<StepResult> {
     const t0 = Date.now()
     try {
       if (step.type === 'script') {
-        const v = await this.runScript(step as ScriptStep, scenario, stepValues, stepOutputs)
+        const v = await this.runScript(
+          step as ScriptStep,
+          scenario,
+          stepValues,
+          stepOutputs,
+          loopCtx,
+        )
         return {
           stepId: step.id,
           ok: true,
@@ -768,8 +809,19 @@ export class Runner {
 
       if (step.type === 'branch') {
         // branch 的判断依据来自 basedOn 指向的那一步的输出
+        //
+        // ★★★ 第二十八轮修正：改用**共享解析器** `resolveStepRefBase`。
+        //   原来只认步骤 id（`stepValues[basedOn.split('.')[0]]`），
+        //   场景里写输出名（如 `scan_rules.highCount`，
+        //   而步骤 id 是 `scan_rules`、输出名是 `rule_scan`）就查不到 →
+        //   分支判断**静默走 default 路径**（不报错，只是走错路）。
+        //
+        // ★★★ 后果的严重性（比 foreach 那个还隐蔽）：
+        //   foreach 查不到会**报错**（用户看得见）；
+        //   branch 查不到会**走默认分支**（用户看不见，只看到结果不对）。
+        //   → 「看起来对但其实错了」的老问题。
         const basedOn = (step as BranchStep).basedOn
-        const src = stepValues[basedOn.split('.')[0]!]
+        const src = resolveStepRefBase(basedOn, { stepValues, stepOutputs })
         return {
           stepId: step.id,
           ok: true,
@@ -780,7 +832,26 @@ export class Runner {
         }
       }
 
-      return await this.runLLM(step as LoadedLLMStep, scenario, stepValues, stepOutputs, emit)
+      // ★★★★ foreach —— 对一组元素重复执行 body（第二十八轮新增）
+      if (step.type === 'foreach') {
+        return await this.runForEach(
+          step as LoadedForEachStep,
+          scenario,
+          stepValues,
+          stepOutputs,
+          emit,
+        )
+      }
+
+      return await this.runLLM(
+        step as LoadedLLMStep,
+        scenario,
+        stepValues,
+        stepOutputs,
+        emit,
+        loopCtx,
+        maxRetriesOverride,
+      )
     } catch (e) {
       // ★★★ 第二十六轮修正：预算类错误必须保留自己的错误码 ★★★
       //
@@ -812,6 +883,338 @@ export class Runner {
     }
   }
 
+  // ── foreach 步骤 ───────────────────────────────────────────
+
+  /**
+   * ★★★★ 执行一个 foreach 步骤（第二十八轮新增）
+   *
+   * 【它为什么必须存在】
+   *
+   *   论文润色的核心约束是「模型只在**一个段落**的尺度上工作」：
+   *     - 2B 模型改不动长文本（5000 字会「看起来通顺但内容丢了」）
+   *     - 用户要的是润色不是重写（论点/数据/引文一个字都不能变）
+   *     - 学术写作要求「每一处改动都要能解释」
+   *
+   *   → 必须是「分块（确定性） → 逐块润色（模型） → 聚合（确定性）」。
+   *
+   * 【三条设计决策】
+   *
+   *   ① **循环变量在独立命名空间里**
+   *     `itemVar`（默认 `item`）注入到模板变量表的**顶层**，
+   *     而不是塞进 `stepValues` ——
+   *     因为 `stepValues` 是「步骤 id → 输出」的登记表，
+   *     往里塞 `item` 会让它看起来像一个步骤输出，
+   *     而 `{{item.body}}` 这种写法在别处不成立 → 认知污染。
+   *
+   *   ② **body 在局部作用域里跑**
+   *     body 的步骤不写进外层 `stepValues` ——
+   *     否则第 N 轮的输出会覆盖第 N-1 轮的，
+   *     而下游 `{{steps.xxx.value}}` 拿到的会是**最后一轮**的值，
+   *     语义完全不对（论文润色要的是**每一段**的润色结果）。
+   *     → 每轮的结果收集到 `results` 数组里，按顺序对应。
+   *
+   *   ③ **body 的每一步都要计入全局预算**
+   *     `recordStep` / `checkBeforeLLMCall` 都走全局 budget ——
+   *     否则「1 个 foreach × 30 段」会绕过 maxSteps 与 token 预算，
+   *     那正是第二十二轮预算机制要防的「失控运行」。
+   */
+  private async runForEach(
+    step: LoadedForEachStep,
+    scenario: LoadedScenario,
+    stepValues: Record<string, unknown>,
+    stepOutputs: Record<string, string>,
+    emit: (e: RunnerEvent) => void,
+  ): Promise<StepResult> {
+    const t0 = Date.now()
+
+    // ── 取 items ───────────────────────────────────────────
+    const items = this.resolveForEachItems(step, stepValues, stepOutputs)
+    if (!Array.isArray(items)) {
+      // ★★★ 报错要把**能用的名字**列出来 —— 第二十八轮修正
+      //
+      //   原来只说「检查上游步骤的 output 名」——
+      //   对小白用户等于没说（他不知道 output 名是什么，
+      //   也不知道该填步骤 id 还是产物名）。
+      //   → 直接列出上游所有可引用的名字，一眼就能看出自己填错了什么。
+      const available = listStepRefNames({ stepValues, stepOutputs })
+      return {
+        stepId: step.id,
+        ok: false,
+        error: {
+          code: 'FOREACH_ITEMS_INVALID',
+          message:
+            `步骤「${step.id}」的数据来源「${step.items}」不是一个数组。\n` +
+            `  → 可以引用的上游步骤：${available.length > 0 ? available.join('、') : '（没有上游步骤）'}\n` +
+            `  → 写法示例：<步骤名>.<字段名>，字段名要用工具实际返回的字段（不是猜的）。`,
+        },
+        attempts: 1,
+        latencyMs: Date.now() - t0,
+        degraded: false,
+      }
+    }
+
+    if (items.length === 0) {
+      // ★ 空数组不是错误 —— 它就是「没有要处理的东西」。
+      //   但必须**明确**返回空数组，而不是 undefined，
+      //   否则下游会拿到 undefined 然后在别处炸掉。
+      return {
+        stepId: step.id,
+        ok: true,
+        value: [],
+        attempts: 1,
+        latencyMs: Date.now() - t0,
+        degraded: false,
+      }
+    }
+
+    const itemVar = step.itemVar ?? 'item'
+    const results: unknown[] = []
+    const keepGoing = step.onError === 'keepGoing'
+
+    emit({
+      type: 'step_start',
+      stepId: step.id,
+      message: `开始处理 ${items.length} 项`,
+    })
+
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i]
+
+      // ★★★ 预算检查点 —— 在**每一轮**之前（不是只在 foreach 之前）
+      //
+      //   ★★ 为什么必须每一轮都查：
+      //     30 段的论文，每段一次模型调用 ≈ 30 × 2500 = 75000 tokens。
+      //     2B 档的预算是 120000 —— 够跑。
+      //     但 100 段的论文就是 250000 tokens → **必然超预算**。
+      //     → 只在 foreach 开头查一次的话，超预算会等到全部跑完才发现，
+      //       而那时用户的机器已经卡了十几分钟。
+      //     → 必须在每一轮之前拦。
+      const budgetViolation = this.budget.checkBeforeStep(`${step.id}[${i}]`)
+      if (budgetViolation) {
+        return {
+          stepId: step.id,
+          ok: false,
+          error: {
+            code: budgetViolation.code,
+            message:
+              budgetViolation.message +
+              `\n  → 已完成 ${i} / ${items.length} 项。` +
+              `\n  → 论文太长时，可以先拆成几份分别处理。`,
+          },
+          attempts: 1,
+          latencyMs: Date.now() - t0,
+          degraded: false,
+        }
+      }
+
+      // ── 本轮的局部作用域 ────────────────────────────────
+      //
+      // ★★★ 只把**上游**步骤的输出传进来，不把上一轮的传进来 ——
+      //   上一轮的结果没有理由影响这一轮（段落之间是独立的）。
+      const localValues: Record<string, unknown> = { ...stepValues }
+      const localOutputs: Record<string, string> = { ...stepOutputs }
+
+      let itemOk = true
+      let lastErr = ''
+      let lastValue: unknown = undefined
+
+      for (const bodyStep of step.body) {
+        // ★ body 里的每个步骤都要计入全局步骤数
+        this.budget.recordStep()
+
+        const res = await this.runStep(
+          bodyStep,
+          scenario,
+          localValues,
+          localOutputs,
+          emit,
+          { itemVar, item, itemIndex: i },
+          step.maxItemRetries,
+        )
+
+        if (!res.ok) {
+          itemOk = false
+          lastErr = res.error?.message ?? `第 ${i + 1} 项的步骤「${bodyStep.id}」失败`
+          lastErr =
+            `处理第 ${i + 1} / ${items.length} 项时失败：${lastErr}`
+          break
+        }
+
+        localValues[bodyStep.id] = res.value
+        if (bodyStep.output) localOutputs[bodyStep.id] = bodyStep.output
+      }
+
+      if (!itemOk) {
+        if (!keepGoing) {
+          // ★★ 默认中止 —— 漏掉一段 = 用户的论文里有一段没被润色，
+          //   而用户**不知道**（产出物看起来是完整的）。
+          //   → 这正是我们一路在消灭的「看起来对但其实错了」。
+          return {
+            stepId: step.id,
+            ok: false,
+            error: {
+              code: 'FOREACH_ITEM_FAILED',
+              message:
+                lastErr +
+                `\n  → 已完成 ${i} / ${items.length} 项，其余项未处理。\n` +
+                `  → 为了不给你一份「看起来完整、实际漏了内容」的结果，` +
+                `这里选择中止。`,
+            },
+            attempts: 1,
+            latencyMs: Date.now() - t0,
+            degraded: false,
+          }
+        }
+        // keepGoing：失败项用 null 占位（★ 显式标注，不静默吞掉）
+        results.push(null)
+        emit({
+          type: 'check_warn',
+          stepId: step.id,
+          message: `第 ${i + 1} 项没通过检查，已跳过`,
+          detail: lastErr,
+        })
+        continue
+      }
+
+      // ★ 本项的产出 = body 里**最后一个**步骤的输出
+      //   （约定：body 的最后一步是「这一项的最终结果」）
+      const lastBodyStep = step.body[step.body.length - 1]
+      lastValue = lastBodyStep ? localValues[lastBodyStep.id] : item
+
+      // ★★★ 字数守恒护栏（第二十八轮新增）★★★
+      //
+      //   ★★★ 为什么放在**引擎**里而不是场景的业务规则里：
+      //     业务规则写在 manifest 的 YAML 里，只能校验「模型输出是否符合 schema」，
+      //     而「润色结果的长度是否偏离原文」需要拿到**原文**做对照 ——
+      //     原文在循环变量 `item` 里，业务规则的 ctx.upstream 拿不到它。
+      //
+      //   ★★★ 为什么用「长度」而不是「语义相似度」：
+      //     语义相似度要调模型 → 又是「用模型判断模型」→ 小模型不可靠，
+      //     而且它本身会失败（失败了就等于没有护栏）。
+      //     → 长度是**免费、确定、永远可用**的信号。
+      //
+      //   ★★ 阈值 40% 的依据：
+      //     正常润色（同义改写、调整语序）长度波动在 ±15% 以内；
+      //     而「悄悄重写论点」必然伴随 >40% 的长度变化。
+      //     → 40% 在「允许正常润色」与「拦住悄悄重写」之间留足余量。
+      const guard = this.checkItemPreserved(item, lastValue)
+      if (guard) {
+        if (!keepGoing) {
+          return {
+            stepId: step.id,
+            ok: false,
+            error: {
+              code: 'FOREACH_ITEM_GUARD_FAILED',
+              message:
+                `处理第 ${i + 1} / ${items.length} 项时，内容守恒检查未通过：\n` +
+                `  ${guard}\n` +
+                `  → 这说明模型不是在做「润色」，而是在悄悄重写内容。\n` +
+                `  → 已中止，不会把这份结果交给你。`,
+            },
+            attempts: 1,
+            latencyMs: Date.now() - t0,
+            degraded: false,
+          }
+        }
+        results.push(null)
+        emit({
+          type: 'check_warn',
+          stepId: step.id,
+          message: `第 ${i + 1} 项的内容变化过大，已跳过`,
+          detail: guard,
+        })
+        continue
+      }
+
+      results.push(lastValue)
+    }
+
+    emit({
+      type: 'step_ok',
+      stepId: step.id,
+      message: `处理完成 ${results.length} 项`,
+      detail: `${Date.now() - t0}ms`,
+    })
+
+    return {
+      stepId: step.id,
+      ok: true,
+      value: results,
+      attempts: 1,
+      latencyMs: Date.now() - t0,
+      degraded: false,
+    }
+  }
+
+  /**
+   * ★★ 取 foreach 的数据源 —— 按 `步骤引用.字段路径` 取值
+   *
+   * ★★★ 第二十八轮修正：改用**共享解析器** `resolveStepRef`，
+   *   而不是自己实现一套（第二十八轮之前它只认步骤 id，
+   *   导致场景里写输出名 `paper_split.bodyParagraphs` 时查不到 —— 真机实测踩到）。
+   *
+   * ★ 现在支持三套写法，语义与模板完全一致：
+   *   ① `split_paper.bodyParagraphs`      （步骤 id）
+   *   ② `paper_split.bodyParagraphs`       （输出名）
+   *   ③ `steps.split_paper.value.bodyParagraphs`（显式命名空间）
+   */
+  private resolveForEachItems(
+    step: ForEachStep,
+    stepValues: Record<string, unknown>,
+    stepOutputs: Record<string, string>,
+  ): unknown {
+    return resolveStepRef(step.items, { stepValues, stepOutputs })
+  }
+
+  /**
+   * ★★★ 内容守恒检查 —— 逐项的字数守恒
+   *
+   * ★★★ 这是 foreach 的**核心护栏**（第二十八轮新增）
+   *
+   * ★ 判据：
+   *   若循环变量是一个「有 body 字段的对象」，且本项产出是字符串，
+   *   则要求 `|产出长度 - 原文长度| / 原文长度 <= 40%`。
+   *
+   * ★★★ 为什么「有 body 字段」这个条件是必要的：
+   *   foreach 是通用能力，循环变量可能是任意结构
+   *   （数字、字符串、任意对象）。
+   *   → 只有当它**明确带着原文**（字段名 body / text / content / original）
+   *     时，才谈得上「守恒」。
+   *   → 否则跳过检查，而不是拿「undefined 长度」去算比例。
+   */
+  private checkItemPreserved(item: unknown, produced: unknown): string | null {
+    if (typeof produced !== 'string') return null
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return null
+
+    const obj = item as Record<string, unknown>
+    let original: string | undefined
+    for (const key of ['body', 'text', 'content', 'original']) {
+      const v = obj[key]
+      if (typeof v === 'string' && v.trim().length > 0) {
+        original = v
+        break
+      }
+    }
+    if (!original) return null
+
+    const oLen = original.trim().length
+    const pLen = produced.trim().length
+    if (oLen === 0) return null
+
+    // ★ 产出为空 —— 原文内容丢失（这是最严重的一种）
+    if (pLen === 0) return '润色结果为空 —— 原文内容丢失'
+
+    const ratio = Math.abs(pLen - oLen) / oLen
+    if (ratio > 0.4) {
+      return (
+        `润色后长度偏离原文 ${(ratio * 100).toFixed(0)}%` +
+        `（原文 ${oLen} 字 → 润色后 ${pLen} 字），超过允许的 40%` +
+        ` —— 这不是润色，是重写了内容`
+      )
+    }
+    return null
+  }
+
   // ── 脚本步骤 ───────────────────────────────────────────────
 
   private async runScript(
@@ -819,6 +1222,7 @@ export class Runner {
     scenario: LoadedScenario,
     stepValues: Record<string, unknown>,
     stepOutputs: Record<string, string>,
+    loopCtx?: LoopContext,
   ): Promise<unknown> {
     const tool = this.opts.tools[step.tool]
     if (!tool) {
@@ -839,7 +1243,7 @@ export class Runner {
     }
 
     // 模板渲染
-    const vars = this.buildVars(scenario, stepValues, stepOutputs)
+    const vars = this.buildVars(scenario, stepValues, stepOutputs, loopCtx)
     const rendered: Record<string, unknown> = {}
     const missing: string[] = []
     for (const [k, v] of Object.entries(step.args ?? {})) {
@@ -909,11 +1313,20 @@ export class Runner {
     stepValues: Record<string, unknown>,
     stepOutputs: Record<string, string>,
     emit: (e: RunnerEvent) => void,
+    loopCtx?: LoopContext,
+    /**
+     * ★★ 重试次数覆盖（第二十八轮新增）
+     *
+     * ★ 用途：foreach 的 body 里某一步可以单独设重试次数
+     *   （场景作者可能希望「逐段润色多试几次」）。
+     *   缺省 = 用 Runner 的全局 maxRetries。
+     */
+    maxRetriesOverride?: number,
   ): Promise<StepResult> {
     const t0 = Date.now()
 
     // 1) 渲染 prompt
-    const vars = this.buildVars(scenario, stepValues, stepOutputs)
+    const vars = this.buildVars(scenario, stepValues, stepOutputs, loopCtx)
     const rendered = renderTemplate(step.resolvedPrompt || step.user || '', vars)
     if (rendered.missing.length) {
       throw new Error(
@@ -929,6 +1342,17 @@ export class Runner {
     }
     // 原始输入也放进 upstream —— 业务规则常要拿它做交叉检测
     Object.assign(upstream, this.opts.input)
+    // ★★ 循环变量也放进 upstream（第二十八轮新增）
+    //
+    //   ★ 为什么业务规则需要它：
+    //     foreach 里的业务规则最常见的形态就是
+    //     「拿**本项的原文**对照本项的产出」——
+    //     而原文在循环变量里，上游步骤表里没有。
+    //     → 不注入的话，场景作者只能把守恒检查写进引擎（checkItemPreserved），
+    //       自己想写更细的规则就没数据了。
+    if (loopCtx) {
+      upstream[loopCtx.itemVar] = loopCtx.item
+    }
     const ctx = { upstream }
 
     // 3) 调用 + 守卫 + 重试
@@ -939,7 +1363,10 @@ export class Runner {
     //   详见下方「截断重试」注释。undefined = 未触发过截断。
     let maxTokens = step.maxTokens
 
-    for (let attempt = 0; attempt <= this.opts.maxRetries; attempt++) {
+    // ★★ 生效的重试次数 —— 覆盖优先于全局设置（第二十八轮新增）
+    const maxRetries = maxRetriesOverride ?? this.opts.maxRetries
+
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
       attempts = attempt + 1
       const user =
         attempt === 0
@@ -1181,7 +1608,7 @@ export class Runner {
     //   → 两种情况给用户的建议完全不同，不能混成一句话。
     const failedProfile = this.failurePolicy.classify({
       err: lastErr,
-      attempt: this.opts.maxRetries,
+      attempt: maxRetries,
     })
     const isConfigFailure = failedProfile.profile === 'config'
 
@@ -1195,7 +1622,7 @@ export class Runner {
             `最后一次的问题：\n` +
             lastIssues.map((i) => `  - ${i.path}: ${i.message}`).join('\n') +
             `\n  → 这类问题重试也没用，请检查本地模型服务是否已启动、模型档位是否匹配。`
-          : `步骤「${step.id}」重试 ${this.opts.maxRetries} 次仍未通过校验。\n` +
+          : `步骤「${step.id}」重试 ${maxRetries} 次仍未通过校验。\n` +
             `最后一次的问题：\n` +
             lastIssues.map((i) => `  - ${i.path}: ${i.message}`).join('\n') +
             (lastErr ? `\n模型返回：${lastErr.slice(0, 300)}` : ''),
@@ -1348,9 +1775,28 @@ export class Runner {
     scenario: LoadedScenario,
     stepValues: Record<string, unknown>,
     stepOutputs: Record<string, string>,
+    loopCtx?: LoopContext,
   ): TemplateVars {
+    // ★★★ 循环变量注入到模板变量表的**顶层**（第二十八轮新增）
+    //
+    //   ★ 为什么放顶层而不是塞进 stepValues：
+    //     `stepValues` 是「步骤 id → 输出」的登记表。
+    //     往里塞 `item` 会让它看起来像一个步骤输出，
+    //     而 `{{item.body}}` 这种写法在别处不成立 → 认知污染。
+    //
+    //   ★ 为什么放顶层能取到字段：
+    //     `lookup()` 的「扁平兜底」会先查 `vars.input`，
+    //     再查步骤的 output 名，最后查 `vars.output`。
+    //     → 把循环变量放进 `input` 就能被 `{{item.body}}` 取到。
+    const input: Record<string, unknown> = { ...(this.opts.input ?? {}) }
+    if (loopCtx) {
+      input[loopCtx.itemVar] = loopCtx.item
+      // ★★ 同时提供下标 —— 场景里常需要「第几段」
+      input[`${loopCtx.itemVar}_index`] = loopCtx.itemIndex
+    }
+
     return {
-      input: this.opts.input,
+      input,
       stepOutputs,
       stepValues,
       output: this.opts.output,
@@ -1590,13 +2036,11 @@ function truthyKey(v: unknown): string {
  *
  *   basedOn: judge        → 整个输出（对象本身）
  *   basedOn: judge.匹配   → 输出里的「匹配」字段
+ *
+ * ★★★ 第二十八轮修正：改用共享的 `pickRefField`（支持多层路径 + 剥离 `value` 段）。
+ *   原来只取**一层**字段（`(value)[field]`），
+ *   → `basedOn: a.b.c` 会被当成「找 a 里的 b.c 这个键」→ 找不到 → 分支静默走 default。
  */
 function pickBranchValue(step: BranchStep, value: unknown): unknown {
-  const dot = step.basedOn.indexOf('.')
-  if (dot < 0) return value
-  const field = step.basedOn.slice(dot + 1)
-  if (value && typeof value === 'object') {
-    return (value as Record<string, unknown>)[field]
-  }
-  return undefined
+  return pickRefField(step.basedOn, value)
 }

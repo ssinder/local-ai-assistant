@@ -38,6 +38,7 @@ import { parse as parseYaml } from 'yaml'
 
 import type {
   BusinessRule,
+  ForEachStep,
   JSONSchema,
   LLMStep,
   ScenarioManifest,
@@ -46,6 +47,7 @@ import type {
 import type { PreflightOptions } from './preflight.ts'
 import type { BudgetOptions } from './budget.ts'
 import { assertScenarioOffline } from './offline.ts'
+import { getPath as stepRefGetPath, resolveStepRef } from './step-ref.ts'
 import type { ScenarioSource } from './host.ts'
 import { basename, isAbsolute, resolve } from './paths.ts'
 
@@ -70,7 +72,20 @@ export interface CompiledRule extends Omit<BusinessRule, 'check'> {
   source: string
 }
 
-export type LoadedStep = LoadedLLMStep | Step
+/**
+ * 已加载的步骤
+ *
+ * ★ 第二十八轮：`foreach` 的 body 里也要能放 llm 步骤 ——
+ *   所以 LoadedStep 的定义要容纳「嵌套了已解析步骤的 foreach」。
+ */
+export type LoadedStep = LoadedLLMStep | Step | LoadedForEachStep
+
+/**
+ * 已加载的 foreach 步骤 —— body 里的步骤都已解析完毕
+ */
+export interface LoadedForEachStep extends Omit<ForEachStep, 'body'> {
+  body: LoadedStep[]
+}
 
 export interface LoadedScenario {
   /** 场景目录绝对路径 */
@@ -192,23 +207,13 @@ export interface TemplateResolution {
  *   模板渲染会把它记进 `missing`，由调用方决定是报错还是容忍。
  *
  * ★ 数组下标也支持：`hits.0.ruleName` → 数组第 0 项的 ruleName。
+ *
+ * ★★★ 第二十八轮修正：这个函数搬到 `step-ref.ts` 了。
+ *   原因：它和「步骤引用解析」是同一件事（按点分路径取值），
+ *   两处各写一份 → 迟早漂移（比如一边支持数组下标、另一边不支持）。
+ *   → 统一从 `step-ref.ts` 引入，这里只保留别名以免改动既有调用点。
  */
-function getPath(root: unknown, path: string[] | string): unknown {
-  const segs = Array.isArray(path) ? path : path.split('.').filter((x) => x.length > 0)
-  let cur: unknown = root
-  for (const seg of segs) {
-    if (cur === null || cur === undefined) return undefined
-    if (Array.isArray(cur)) {
-      const i = Number(seg)
-      if (!Number.isInteger(i) || i < 0 || i >= cur.length) return undefined
-      cur = cur[i]
-      continue
-    }
-    if (typeof cur !== 'object') return undefined
-    cur = (cur as Record<string, unknown>)[seg]
-  }
-  return cur
-}
+const getPath = stepRefGetPath
 
 /**
  * 渲染模板。
@@ -255,40 +260,74 @@ function lookup(key: string, vars: TemplateVars): unknown {
   // 显式命名空间
   if (key.startsWith('input.')) return getPath(vars.input, key.slice('input.'.length))
   if (key.startsWith('output.')) return getPath(vars.output, key.slice('output.'.length))
-  if (key.startsWith('steps.')) {
-    const rest = key.slice('steps.'.length)
-    // ★★★ 按**第一个**点切分步骤 id 与字段路径（第二十一轮修正）
-    //
-    //   ★ 为什么不能用 lastIndexOf：
-    //     `steps.scan_rules.value.hits` 用 lastIndexOf 会切成
-    //     stepId=`scan_rules.value` / field=`hits` → 永远找不到。
-    //   ★ 步骤 id 是标识符，不含点 → 第一个点就是 id 与路径的分界。
-    const dot = rest.indexOf('.')
-    if (dot < 0) return undefined
-    const stepId = rest.slice(0, dot)
-    const remainder = rest.slice(dot + 1)
-    if (!(stepId in vars.stepValues)) return undefined
 
-    // ★★★ 支持嵌套路径（steps.<id>.value.<字段>）
-    //
-    //   为什么需要：
-    //     上游步骤的输出常常是**结构化对象**（如规则扫描结果
-    //     `{hits, hitCount, highCount}`），
-    //     场景作者需要引用它的**某一个字段**，
-    //     而不是整个对象 stringify 成一坨 JSON 塞进 prompt。
-    //
-    //   ★ 没有它的话，「script 产出结构化数据 → LLM 步骤消费其中一部分」
-    //     这条用法就没法写 —— 而这正是 contract-review 的核心链路。
-    if (!remainder.startsWith('value')) return undefined
-    const path = remainder.slice('value'.length).split('.').filter((x) => x.length > 0)
-    if (path.length === 0) return vars.stepValues[stepId]
-    return getPath(vars.stepValues[stepId], path)
+  // ★★★ `steps.` 命名空间 —— 交给共享解析器（第二十八轮修正）
+  //
+  // ★★★ 为什么改用共享解析器（`resolveStepRef`）：
+  //   原来的实现**只认步骤 id**：
+  //     `if (!(stepId in vars.stepValues)) return undefined`
+  //   → 场景里写 `steps.rule_scan.value.hits`（**输出名**）就找不到。
+  //
+  //   ★★★ 后果（比"看起来不一致"严重）：
+  //     模板变量解析失败 → 渲染时记入 `missing` → 步骤直接报错。
+  //     而 `items:` / `basedOn:` 走的是另一套解析器 → 两套语义。
+  //     → 场景作者要在三个地方记三套规则。
+  //
+  //   ★★ 修法：**一处定义，三处复用**（`step-ref.ts`）。
+  //     现在 `steps.<步骤id>.*` 与 `steps.<输出名>.*` 都能解析，
+  //     且与 `items:` / `basedOn:` 的语义完全一致。
+  if (key.startsWith('steps.')) {
+    return resolveStepRef(key, {
+      stepValues: vars.stepValues,
+      stepOutputs: vars.stepOutputs,
+    })
   }
 
   // 扁平兜底：input 优先，其次步骤的 output 名
+  //
+  // ★★★ 第二十八轮修正：整键匹配失败后，要**按路径再试一次**
+  //
+  //   ★★★ 为什么必须这样（一个真实的引擎缺陷）：
+  //     循环变量 `paragraph` 是一个**对象**（含 body / index / chars 等字段）。
+  //     场景里写 `{{paragraph.body}}` 想取它的 body 字段 ——
+  //     但扁平兜底只做 `key in vars.input`（整键匹配），
+  //     而 `paragraph.body` **不是** input 的键 → 找不到 → 报「变量未解析」。
+  //
+  //   ★★ 后果（很隐蔽）：
+  //     这个缺陷在**前两个场景里永远不会暴露** ——
+  //     resume-rewrite 的 input 是 `{file, target_role}`（都是字符串），
+  //     contract-review 的 input 同样。
+  //     → 只有「循环变量是对象」这种新用法才会撞上。
+  //     ★ 这正是「一个场景跑通 ≠ 引擎通用」的又一次实例。
+  //
+  //   ★★ 修法：**先整键，再按路径**。
+  //     整键优先是为了不破坏既有语义
+  //     （`{{target_role}}` 这种直接引用必须还是拿到字符串本身，
+  //      而不是被当成路径去解析）。
   if (key in vars.input) return vars.input[key]
+  // ★ 路径解析兜底 —— 支持 `循环变量.字段.子字段`
+  if (key.includes('.')) {
+    const v = getPath(vars.input, key)
+    if (v !== undefined) return v
+  }
   for (const [stepId, outName] of Object.entries(vars.stepOutputs)) {
     if (outName === key) return vars.stepValues[stepId]
+  }
+  // ★★★ 第二十八轮修正：输出名 + 字段路径（`{{paper_split.paragraphs}}`）
+  //
+  //   ★ 为什么要加这一条：
+  //     上面那条只能匹配**整键**（输出名完全相等）。
+  //     而「输出名 + 字段路径」是**最自然**的写法 ——
+  //     场景作者看到上游产出叫 `paper_split`，
+  //     自然会写 `paper_split.bodyParagraphs` 而不是
+  //     `steps.split_paper.value.bodyParagraphs`。
+  //     → 之前必须写最长的那种，理由还不明显。
+  if (key.includes('.')) {
+    const v = resolveStepRef(key, {
+      stepValues: vars.stepValues,
+      stepOutputs: vars.stepOutputs,
+    })
+    if (v !== undefined) return v
   }
   if (key in vars.output) return vars.output[key]
   return undefined
@@ -545,6 +584,27 @@ async function loadStep(
   source: ScenarioSource,
   scenarioKey: string,
 ): Promise<LoadedStep> {
+  if (step.type === 'foreach') {
+    // ★★★★ 第二十八轮新增：foreach 的 body 也要走同一套解析
+    //
+    //   ★★★ 为什么不能「只解析顶层」：
+    //     body 里通常有 llm 步骤，而 llm 步骤的 schema_ref / prompt_ref
+    //     是**相对路径**，必须在同一个场景目录里找。
+    //     → 不解析的话，body 里的 llm 步骤会拿到
+    //       `{schema: undefined, resolvedPrompt: ''}`，
+    //       然后在运行时以「prompt 为空」的方式静默失败。
+    //
+    //   ★★★ 这正是 R41「定义了但没接线」的典型形态：
+    //     类型里加了 foreach，加载器不认它 → 加载成功、运行失败，
+    //     而且报错信息与真实原因完全无关。
+    const fe = step as ForEachStep
+    const body: LoadedStep[] = []
+    for (const s of fe.body ?? []) {
+      body.push(await loadStep(s, source, scenarioKey))
+    }
+    return { ...fe, body } as LoadedStep
+  }
+
   if (step.type === 'llm') {
     // ★ manifest 里是 snake_case（面向非程序员的声明式场景），
     //   TS 侧是 camelCase。转换只在这一处发生。

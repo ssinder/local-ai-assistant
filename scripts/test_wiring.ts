@@ -131,6 +131,85 @@ check(
   'grantedPaths 必须来自 Rust 侧的授权状态',
 )
 
+// ══════════════════════════════════════════════════════════════
+// §1a 第二十八轮新增：多场景接线契约
+// ══════════════════════════════════════════════════════════════
+//
+// ★★★ 为什么这一节必须存在：
+//   前端此前只有「简历改写」一个场景，
+//   它的输入项、按钮文案、输出文件名**全部写死在代码里**。
+//   → 加第二个场景时，最省事的做法是照抄一遍。
+//   → 而「照抄一遍」的必然后果是：两份代码里只改了一处，
+//     用户在某个场景下会得到**另一个场景的行为** ——
+//     而界面看起来完全正常（这正是本项目最讨厌的失败形态）。
+//
+// ★★ 所以这里把「多场景接线的正确形态」写成契约：
+//   ① 场景清单集中在一张表里
+//   ② 执行器是**通用**的（按 scenarioId 分发，不是写死一个）
+//   ③ 每个场景有独立的输入面板与必填项判断
+//   ④ 切换场景时清掉上一次的结果（否则会以为新场景也跑过了）
+
+section('§1a 多场景接线契约（第二十八轮新增）')
+
+{
+  const htmlSrc = readFileSync(join(APP_SRC, 'index.html'), 'utf8')
+
+  check(
+    '★★ 场景清单集中在一张表里（不是散落在 if/else）',
+    mainSrc.includes('const SCENARIOS: ScenarioUiConfig[]'),
+    'main.ts 里找不到场景清单表',
+  )
+  check(
+    '★★ 场景表里登记了 paper-polish',
+    mainSrc.includes("id: 'paper-polish'"),
+    '场景表里没有论文润色',
+  )
+  check(
+    '★★ 执行器按场景 id 分发（不是写死 resume-rewrite）',
+    mainSrc.includes('scenarioId: cfg.id'),
+    '执行器里写死了场景 id',
+  )
+  check(
+    '★★ 前端不再有「只服务简历」的执行函数',
+    !mainSrc.includes('async function runResumeRewrite'),
+    'runResumeRewrite 还在 —— 说明两个场景各跑各的',
+  )
+  check(
+    '★★ 必填项判断按场景走',
+    mainSrc.includes('function scenarioReady()') &&
+      mainSrc.includes("currentScenarioId() === 'paper-polish'"),
+    '按钮可用性没有按场景区分',
+  )
+  check(
+    '★★ 切换场景时清掉上一次的结果与进度',
+    mainSrc.includes('function switchScenario') &&
+      mainSrc.includes('state.scenario.progress = []'),
+    '切换场景后还留着上一次的进度 —— 用户会以为新场景也跑过了',
+  )
+  check(
+    '★★ 界面上有场景切换器',
+    htmlSrc.includes('scenario-tabs') && htmlSrc.includes('data-scenario="paper-polish"'),
+    'index.html 里没有场景切换按钮',
+  )
+  check(
+    '★★ 论文润色有独立的输入面板',
+    htmlSrc.includes('id="panel-paper-polish"') &&
+      htmlSrc.includes('id="in-paper-path"'),
+    '论文润色没有自己的文件选择',
+  )
+  check(
+    '★★★ 论文润色面板说清了「不会改什么」（护栏对用户可见）',
+    htmlSrc.includes('不会做什么') && htmlSrc.includes('不改你的论点'),
+    '界面没告诉用户哪些内容不会被改 —— 用户不敢用',
+  )
+  check(
+    '★★ 论文场景的步骤有中文名（不是英文 step id）',
+    bridgeSrc.includes("polish_paragraphs: '逐段润色'") &&
+      bridgeSrc.includes("split_paper: '拆分论文段落'"),
+    '论文场景的步骤没登记中文名 —— 用户会看到英文 id',
+  )
+}
+
 // ★★★ 关键的反向断言：orchestrator 里不能有顶层 node: import
 section('§1b 反向契约：orchestrator 不能依赖 node 内置模块')
 

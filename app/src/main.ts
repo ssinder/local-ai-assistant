@@ -259,6 +259,63 @@ function esc(s: string): string {
 
 // ── 状态 ──────────────────────────────────────────────────
 
+/**
+ * ★★★ 场景定义表（第二十八轮新增）
+ *
+ * ★★★ 为什么要有这张表（而不是在代码里到处 if/else）：
+ *   前端此前只有「简历改写」一个场景，
+ *   它的输入项、按钮文案、输出文件名全都**写死在代码里**。
+ *   → 加第二个场景时，如果照抄一遍，就是两份几乎一样的代码，
+ *     而「两份里只有一处改了」正是本项目反复消灭的形态。
+ *   → 正确做法：**一张表描述所有场景**，UI 按表渲染、运行按表分发。
+ *
+ * ★★ 这也是「基础 agent 模块要可复用」这个架构主张的**前端兑现**：
+ *   引擎的 foreach / 分支 / 护栏是通用的，
+ *   前端也不该为每个场景重写一遍。
+ */
+interface ScenarioUiConfig {
+  /** 场景 id（对应场景包目录名） */
+  id: string
+  /** 按钮上的名字（面向小白） */
+  name: string
+  /** 卡片标题 */
+  title: string
+  /** 运行按钮文案 */
+  runLabel: string
+  /** 产出文件名（放在源文件同目录的「输出」子目录里） */
+  outputFile: string
+  /** 结果区里显示的文件名标签 */
+  outputLabel: string
+}
+
+const SCENARIOS: ScenarioUiConfig[] = [
+  {
+    id: 'resume-rewrite',
+    name: '改简历',
+    title: '开始改写',
+    runLabel: '开始改写',
+    outputFile: '简历改写结果.json',
+    outputLabel: '改写完成，结果已保存到：',
+  },
+  {
+    id: 'paper-polish',
+    name: '润色论文',
+    title: '开始润色',
+    runLabel: '开始润色',
+    outputFile: '论文润色结果.txt',
+    outputLabel: '润色完成，结果已保存到：',
+  },
+]
+
+/** ★ 当前选中的场景 id */
+function currentScenarioId(): string {
+  return state.scenario.activeId
+}
+
+function currentScenario(): ScenarioUiConfig {
+  return SCENARIOS.find((s) => s.id === currentScenarioId()) ?? SCENARIOS[0]!
+}
+
 const state = {
   hardware: null as HardwareProfile | null,
   models: [] as ModelFile[],
@@ -272,12 +329,18 @@ const state = {
   manualOverride: false,
   /** ★★★ 场景执行状态（第十九轮新增） */
   scenario: {
+    /** ★ 当前选中的场景 id（第二十八轮新增） */
+    activeId: 'resume-rewrite' as string,
     /** 用户选的简历文件绝对路径 */
     resumePath: '' as string,
     /** 该文件所在目录（需要授权） */
     resumeDir: '' as string,
     /** 目标岗位 */
     targetRole: '' as string,
+    /** ★★★ 用户选的论文文件绝对路径（第二十八轮新增） */
+    paperPath: '' as string,
+    /** ★★★ 论文文件所在目录（第二十八轮新增） */
+    paperDir: '' as string,
     /** 是否正在执行 */
     running: false,
     /** 已完成的进度项（用于渲染进度列表） */
@@ -837,25 +900,75 @@ async function refreshUsageSummary(): Promise<void> {
 }
 
 /**
- * ★ 更新「开始改写」按钮的可用状态
+ * ★ 更新「开始」按钮的可用状态
  *
- * ★ 前置条件：引擎已启动 + 选了文件 + 填了目标岗位。
+ * ★ 前置条件：引擎已启动 + 当前场景的必填项都填好了。
  *   缺任何一个都不该让用户点 —— 点了只会得到一个看不懂的报错。
+ *
+ * ★★★ 第二十八轮修正：这个判断现在是**按场景**的。
+ *   原来只有一个场景，所以直接查 `resumePath` 和 `targetRole`。
+ *   → 加了第二个场景后，如果还这么写，
+ *     用户切到「润色论文」但没选文件时，按钮仍然可点（因为简历那两项还留着）。
+ *   → 这是「看起来能用但其实不对」的老问题。
  */
 function updateScenarioButton(): void {
   const btn = $<HTMLButtonElement>('#btn-run-scenario')
   const s = state.scenario
-  const ready =
-    state.engineRunning &&
-    s.resumePath.length > 0 &&
-    s.targetRole.trim().length > 0 &&
-    !s.running
+  const ready = state.engineRunning && scenarioReady() && !s.running
   btn.disabled = !ready
-  btn.textContent = s.running ? '正在处理…' : '开始改写'
+  btn.textContent = s.running ? '正在处理…' : currentScenario().runLabel
 }
 
 /**
- * ★★★ 选择简历文件
+ * ★★★ 当前场景的必填项是否齐了
+ *
+ * ★ 每个场景的必填项不一样：
+ *   - 简历改写：要文件 + 目标岗位
+ *   - 论文润色：只要文件（论文本身已经说明了要润色成什么样）
+ */
+function scenarioReady(): boolean {
+  const s = state.scenario
+  if (currentScenarioId() === 'paper-polish') {
+    return s.paperPath.length > 0
+  }
+  return s.resumePath.length > 0 && s.targetRole.trim().length > 0
+}
+
+/**
+ * ★★★ 切换场景（第二十八轮新增）
+ *
+ * ★★★ 切换时必须做三件事，缺一不可：
+ *   ① 显示对应的输入面板、隐藏其它面板
+ *   ② **清掉上一次的结果与进度** ——
+ *      否则用户切了场景，还看到上一个场景的「已完成」，
+ *      会以为新场景也跑过了。★ 这是「看起来对但其实错了」的老问题。
+ *   ③ 重新计算按钮状态（必填项不同）
+ */
+function switchScenario(id: string): void {
+  if (state.scenario.activeId === id) return
+  state.scenario.activeId = id
+
+  // ① 面板显隐
+  for (const cfg of SCENARIOS) {
+    const panel = document.querySelector<HTMLElement>(`#panel-${cfg.id}`)
+    if (panel) panel.style.display = cfg.id === id ? 'block' : 'none'
+  }
+  for (const tab of document.querySelectorAll<HTMLElement>('.scenario-tab')) {
+    tab.classList.toggle('active', tab.dataset['scenario'] === id)
+  }
+
+  // ② 清掉上一次的结果与进度
+  state.scenario.progress = []
+  renderScenarioProgress()
+  const result = document.querySelector<HTMLElement>('#scenario-result')
+  if (result) result.innerHTML = ''
+
+  // ③ 刷新按钮
+  updateScenarioButton()
+}
+
+/**
+ * ★★★ 选择文件 + 自动授权所在目录（通用版）
  *
  * ★★★ 关键：**选完文件要自动授权它所在的目录**。
  *   否则用户会看到「路径不在已授权的目录内」这种
@@ -864,9 +977,17 @@ function updateScenarioButton(): void {
  * ★ 为什么授权的是**所在目录**而不是文件本身：
  *   授权模型是「目录树」（Rust 的 Permissions 就是这么设计的），
  *   而产出物也要写到同一个目录（用户想看到结果在哪儿）。
- *   → 授权目录 = 读简历 + 存结果，一步到位。
+ *   → 授权目录 = 读文件 + 存结果，一步到位。
+ *
+ * ★★★ 第二十八轮修正：抽成通用函数。
+ *   原来这段逻辑只服务「简历改写」，
+ *   加「论文润色」时如果照抄一遍，就是两份授权代码 ——
+ *   而「授权漏了某一处」的后果是「用户点了没反应」。
  */
-async function pickResumeFile(): Promise<void> {
+async function pickFileAndGrant(
+  onPicked: (file: string, dir: string) => void,
+  label: string,
+): Promise<void> {
   try {
     const file = await invoke<string | null>('pick_file')
     if (!file) return
@@ -879,31 +1000,99 @@ async function pickResumeFile(): Promise<void> {
       void granted
     }
 
+    onPicked(file, dir)
+  } catch (e) {
+    showMessage(`选择${label}失败：${String(e)}`, 'error')
+  }
+}
+
+/** ★★★ 选择简历文件 */
+async function pickResumeFile(): Promise<void> {
+  await pickFileAndGrant((file, dir) => {
     state.scenario.resumePath = file
     state.scenario.resumeDir = dir
     $<HTMLInputElement>('#in-resume-path').value = file
     updateScenarioButton()
-  } catch (e) {
-    showMessage(`选择文件失败：${String(e)}`, 'error')
-  }
+  }, '文件')
 }
 
 /**
- * ★★★ 执行场景
+ * ★★★ 选择论文文件（第二十八轮新增）
+ *
+ * ★ 与选简历的差别：**没有额外输入项** ——
+ *   论文润色不需要「目标岗位」这类参数，
+ *   论文本身已经说明了要润色成什么样。
+ */
+async function pickPaperFile(): Promise<void> {
+  await pickFileAndGrant((file, dir) => {
+    state.scenario.paperPath = file
+    state.scenario.paperDir = dir
+    $<HTMLInputElement>('#in-paper-path').value = file
+    updateScenarioButton()
+  }, '论文文件')
+}
+
+/**
+ * ★★★ 执行场景（通用版）
  *
  * ★ 流程：
  *   1. 确认引擎已启动（拿 sidecar_endpoint）
- *   2. 组装输出路径（写进简历同目录的「输出」子目录）
+ *   2. 组装输出路径（写进源文件同目录的「输出」子目录）
  *   3. 调 runScenario() —— ★ 不自己拼 Runner
  *   4. 展示结果
  *
  * ★★★ 第 3 点是本轮的核心约束：
  *   前端**不允许**自己 new Runner 或绕过校验 ——
  *   那样就会重演「测试测 A、产品跑 B」的老问题。
+ *
+ * ★★★ 第二十八轮修正：拆成「通用执行器 + 每场景的输入组装」。
+ *   原来 `runResumeRewrite` 一个函数里塞了「输入组装 + 执行 + 展示」三件事，
+ *   加第二个场景时就得整个复制一遍 ——
+ *   而复制的部分里最容易出现「改了 A 忘了改 B」。
+ *   → 现在执行与展示是**同一份代码**，只有输入组装是每场景不同的。
  */
-async function runResumeRewrite(): Promise<void> {
+
+/** ★ 每个场景要交给引擎的输入 */
+interface ScenarioInputs {
+  /** {{input.xxx}} 的取值 */
+  input: Record<string, unknown>
+  /** 源文件所在目录（产出物写在这里的「输出」子目录） */
+  sourceDir: string
+}
+
+/**
+ * ★★★ 各场景的输入组装
+ *
+ * ★ 为什么单独列一张表（而不是在执行器里 if/else）：
+ *   场景会越来越多，而「输入长什么样」是**每个场景特有的**。
+ *   → 把「特有」的部分集中在这一处，
+ *     执行器保持通用 —— 加新场景时**只改这一个函数**。
+ */
+function buildScenarioInputs(cfg: ScenarioUiConfig): ScenarioInputs | null {
   const s = state.scenario
-  if (!s.resumePath || !s.targetRole.trim()) return
+  if (cfg.id === 'paper-polish') {
+    if (!s.paperPath) return null
+    return {
+      input: { file: s.paperPath },
+      sourceDir: s.paperDir,
+    }
+  }
+  // ── 默认：简历改写 ──
+  if (!s.resumePath || !s.targetRole.trim()) return null
+  return {
+    input: {
+      file: s.resumePath,
+      target_role: s.targetRole.trim(),
+    },
+    sourceDir: s.resumeDir,
+  }
+}
+
+async function runCurrentScenario(): Promise<void> {
+  const s = state.scenario
+  const cfg = currentScenario()
+  const inputs = buildScenarioInputs(cfg)
+  if (!inputs) return
 
   s.running = true
   s.progress = []
@@ -922,20 +1111,17 @@ async function runResumeRewrite(): Promise<void> {
     // ★ 已授权目录 —— 来自 Rust 侧，不由前端指定
     const granted = await invoke<string[]>('granted_directories')
 
-    // ★ 输出路径 —— 简历同目录下的「输出」子目录
-    const outDir = `${s.resumeDir}/输出`
-    const outPath = `${outDir}/简历改写结果.json`
+    // ★ 输出路径 —— 源文件同目录下的「输出」子目录
+    const outDir = `${inputs.sourceDir}/输出`
+    const outPath = `${outDir}/${cfg.outputFile}`
 
     const res = await runScenario({
-      scenarioId: 'resume-rewrite',
+      scenarioId: cfg.id,
       // ★ 场景包来源 —— 构建时打进 bundle（不走磁盘，路径跨平台才稳）
       source: createTauriScenarioSource(bundledScenarios),
       // ★ invoke 传入 —— 桥接层保持零平台依赖
       invoke,
-      input: {
-        file: s.resumePath,
-        target_role: s.targetRole.trim(),
-      },
+      input: inputs.input,
       output: { path: outPath },
       grantedPaths: granted,
       endpoint: ep,
@@ -959,9 +1145,9 @@ async function runResumeRewrite(): Promise<void> {
     if (res.ok) {
       $('#scenario-result').innerHTML = `
         <div class="result-box">
-          改写完成，结果已保存到：<br />${esc(outPath)}
+          ${esc(cfg.outputLabel)}<br />${esc(outPath)}
         </div>`
-      showMessage('改写完成。', 'ok')
+      showMessage(`${cfg.name}完成。`, 'ok')
     } else if (res.degraded?.ok) {
       // ★★★ 降级交付（第二十六轮新增）—— 部分成功必须说清楚 ★★★
       //
@@ -1050,11 +1236,21 @@ async function main(): Promise<void> {
 
   // ★★★ 场景执行（第十九轮新增）
   $('#btn-pick-resume').addEventListener('click', () => void pickResumeFile())
-  $('#btn-run-scenario').addEventListener('click', () => void runResumeRewrite())
+  // ★ 论文润色（第二十八轮新增）
+  $('#btn-pick-paper').addEventListener('click', () => void pickPaperFile())
+  $('#btn-run-scenario').addEventListener('click', () => void runCurrentScenario())
   $<HTMLInputElement>('#in-target-role').addEventListener('input', () => {
     state.scenario.targetRole = $<HTMLInputElement>('#in-target-role').value
     updateScenarioButton()
   })
+
+  // ★★★ 场景切换（第二十八轮新增）
+  for (const tab of document.querySelectorAll<HTMLElement>('.scenario-tab')) {
+    tab.addEventListener('click', () => {
+      const id = tab.dataset['scenario']
+      if (id) switchScenario(id)
+    })
+  }
 
   // 手动覆盖入口：默认收起
   $('#toggle-manual').addEventListener('click', () => {

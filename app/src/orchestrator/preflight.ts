@@ -462,6 +462,26 @@ export function garbageRatio(text: string): number {
 // ② 跨步骤全局一致性审计
 // ─────────────────────────────────────────────────────────────
 
+/**
+ * ★★ 判断一个值是不是「空容器」（第二十八轮新增）
+ *
+ * ★★★ 语义：
+ *   空数组 / 空对象 = **结构完整但内容为空** → 不算「空洞产出」。
+ *
+ * ★★★ 为什么需要它：
+ *   `foreach` 处理 0 个元素时产出 `[]`，
+ *   而 `effectiveLength([])` 是 0 → 不加这个判断就会误判为空洞。
+ *
+ * ★★ 与「空洞产出」的区别：
+ *   空洞产出 = `{名字: '', 技能: []}` —— **有结构但每项都没内容**。
+ *   空容器   = `[]` 或 `{}` —— 结构本身就是「这里有个列表」。
+ */
+function isEmptyContainer(v: unknown): boolean {
+  if (Array.isArray(v)) return v.length === 0
+  if (v && typeof v === 'object') return Object.keys(v as object).length === 0
+  return false
+}
+
 export interface AuditStep {
   stepId: string
   value: unknown
@@ -525,8 +545,25 @@ export function auditConsistency(steps: AuditStep[], opts: AuditOptions = {}): C
   }
 
   // ── 检查 2：最终产出不能是空洞的 ────────────────────
+  //
+  // ★★★ 第二十八轮修正：空**数组**不是「空洞产出」
+  //
+  //   ★★★ 为什么这是一个真实缺陷：
+  //     `foreach` 处理 0 个元素时，产出合法地是 `[]`。
+  //     而 `effectiveLength([])` 返回 0 → 被判成「没有任何有效内容」→
+  //     **整个流程失败**。
+  //
+  //   ★★ 后果：
+  //     「没有需要处理的东西」是**正常情况**，
+  //     不是错误。而且这种误判很难自查 ——
+  //     它只在一篇「恰好没有正文段落」的论文上出现。
+  //
+  //   ★ 判断依据：
+  //     空数组 ≠ 空洞。空洞的标志是「**有结构但没内容**」。
+  //     数组本身就是「内容是列表」这个结构 ——
+  //     空列表意味着「列表里没有项」，语义完整。
   const last = llmSteps[llmSteps.length - 1]!
-  if (effectiveLength(last.value) === 0) {
+  if (effectiveLength(last.value) === 0 && !isEmptyContainer(last.value)) {
     issues.push({
       path: '$',
       message: `${scen}的最终产出「${last.stepId}」没有任何有效内容`,

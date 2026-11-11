@@ -50,6 +50,19 @@ import {
 import type { ScriptTool, ScriptToolContext } from './runner.ts'
 import { isAbsolute, isWithin, resolve } from './paths.ts'
 import { splitContract, scanContractRules } from './contract-tools.ts'
+// ★ 论文润色（第二十八轮新增）
+//
+// ★★★ 宿主封装在**本文件**里（不是独立的 adapters 文件）——
+//   因为它要复用同文件的 readFileTool，
+//   放独立文件必然形成循环依赖（tools.ts ↔ adapters.ts）。
+//   → 领域纯函数在 paper-tools.ts，宿主封装在这里，与合同工具同构。
+import {
+  assemblePaper,
+  computePaperStats,
+  splitPaper,
+  type PaperParagraph,
+} from './paper-tools.ts'
+import { describePaperStats } from './paper-tool-adapters.ts'
 
 /**
  * 路径是否在授权目录内。
@@ -413,6 +426,144 @@ export const collectFlaggedClausesTool: ScriptTool = async (args) => {
 }
 
 /**
+ * ★★★★ 论文分块 —— 读文件 + 切段 + 统计（第二十八轮新增）
+ *
+ * ★★★ 为什么这一步必须是脚本而不是模型：
+ *   段落边界是**确定性的位置问题** —— 同样的论文切两次必须完全一样。
+ *   模型切会飘移，而后面每一步（逐段润色、聚合）都依赖这个边界。
+ *   → 一旦边界飘了，润色结果就会张冠李戴。
+ *
+ * ★★★ 为什么它自己读文件而不是让场景写两步：
+ *   场景 manifest 的 script 步骤只能调一个工具，
+ *   而这里需要「读文件 → 切段 → 统计」三个动作合成一个输出。
+ *   → 在工具内部调 readFileTool（**复用**，不是复制），
+ *     这样输入预检（空文件/乱码/截断）这条防线自动生效。
+ *
+ * ★★★ 关键设计：**只把正文段落交给模型**
+ *   返回的 `bodyIndexes` 只含正文段落的序号 ——
+ *   标题、参考文献、图表标题**根本不会进入模型视野**。
+ *   → 这是结构性保证，不靠 prompt 叮嘱「不要改标题」。
+ */
+export const splitPaperTool: ScriptTool = async (args, ctx) => {
+  const path = String(args['path'] ?? '')
+  const maxChars = Number(args['maxChars'] ?? 60000)
+
+  // ★ 复用 readFileTool —— 输入预检（空/乱码/截断）全部继承
+  const text = await readFileTool({ path, maxChars }, ctx)
+  if (typeof text !== 'string') {
+    throw new Error(`读取论文文件失败：${path}`)
+  }
+
+  const paragraphs = splitPaper(text)
+  if (paragraphs.length === 0) {
+    throw new Error(
+      `论文文件里没有可识别的段落: ${path}\n` +
+      `  → 请确认文件是纯文本论文（.txt / .md），` +
+      `     而不是扫描件图片或 PDF。`,
+    )
+  }
+
+  const bodyParas = paragraphs.filter((p) => p.kind === 'body')
+  if (bodyParas.length === 0) {
+    throw new Error(
+      `论文里没有识别到正文段落: ${path}\n` +
+      `  → 论文需要至少一段正文（连续的中文/英文段落）才能润色。\n` +
+      `  → 如果文件里只有标题，请检查是不是选错了文件。`,
+    )
+  }
+
+  const stats = computePaperStats(paragraphs)
+
+  ctx.onProgress?.(
+    `已切分出 ${paragraphs.length} 段（其中正文 ${bodyParas.length} 段，共 ${stats.totalChars} 字）`,
+  )
+
+  return {
+    paragraphs,
+    stats,
+    // ★★ 只把**正文段落**交给模型 ——
+    //   标题、参考文献、图表标题都不该被润色。
+    //   → 提前筛掉，模型就碰不到它们（结构性保证，不靠 prompt 叮嘱）。
+    //
+    // ★★★ 这里给的是**段落对象数组**，不是序号数组 ——
+    //   因为 foreach 的 body 要访问 `{{paragraph.body}}`（原文），
+    //   光有序号是没法渲染 prompt 的。
+    //   → 序号数组另存一份，给「只关心序号」的场景用。
+    bodyParagraphs: bodyParas,
+    bodyIndexes: bodyParas.map((p) => p.index),
+    notes: describePaperStats(stats),
+  }
+}
+
+/**
+ * ★★★★ 论文聚合 —— 把逐段润色结果拼回完整论文（第二十八轮新增）
+ *
+ * ★★★ 这个工具是整个场景可信度的来源：
+ *   它保证「标题没被改」「段落顺序没变」「参考文献没被丢」
+ *   —— 这三条是**结构性保证**，不是「指望模型听话」。
+ *
+ * ★★ 如果让模型输出整篇论文，上面三条全都变成「祈祷」。
+ *
+ * ★★★ 输入是「段落数组」+「润色结果数组」（foreach 的产出）：
+ *   foreach 的产出是一个数组，第 i 项对应第 i 段的润色结果。
+ *   → 这里必须**按位置**对上，而不是靠模型给的序号 ——
+ *     序号是模型给的，可能错；位置是引擎给的，一定对。
+ */
+export const assemblePaperTool: ScriptTool = async (args) => {
+  const paragraphs = args['paragraphs']
+  const polished = args['polished']
+
+  if (!Array.isArray(paragraphs)) {
+    throw new Error(
+      `assemble_paper 需要 paragraphs 参数（分块结果），但收到的是 ${typeof paragraphs}`,
+    )
+  }
+  if (!Array.isArray(polished)) {
+    throw new Error(
+      `assemble_paper 需要 polished 参数（逐段润色结果数组），但收到的是 ${typeof polished}`,
+    )
+  }
+
+  const paras = paragraphs as PaperParagraph[]
+
+  // ★★★ 按**位置**对应，而不是靠模型给的序号 ——
+  //
+  //   foreach 的产出数组第 i 项就是第 i 个正文段落的润色结果。
+  //   而 paras 里混着标题/参考文献/正文 ——
+  //   → 先筛出正文段落，再按位置一一对应。
+  const bodyParas = paras.filter((p) => p.kind === 'body')
+  const map: Record<number, string> = {}
+  for (let i = 0; i < bodyParas.length; i++) {
+    const v = polished[i]
+    if (typeof v !== 'string') continue
+    const text = v.trim()
+    if (!text) continue
+    map[bodyParas[i]!.index] = text
+  }
+
+  const full = assemblePaper(paras, map)
+
+  // ★★★ 落盘前做一次**结构对照** ——
+  //   聚合后的文本必须至少包含原文的所有非正文段落。
+  //   → 如果某个标题被「吃」了，这里能发现。
+  const missing: string[] = []
+  for (const p of paras) {
+    if (p.kind === 'body') continue
+    const head = p.body.slice(0, 12)
+    if (head && !full.includes(head)) missing.push(head)
+  }
+  if (missing.length > 0) {
+    throw new Error(
+      `聚合后丢失了 ${missing.length} 个非正文段落（可能是标题或参考文献）：\n` +
+      missing.slice(0, 5).map((m) => `  - ${m}`).join('\n') +
+      `\n  → 这通常意味着润色结果与原文段落对不上，请重试。`,
+    )
+  }
+
+  return full
+}
+
+/**
  * ★★★ 标准工具注册表 —— manifest 里的 tool 名对应这里的键
  *
  * ★ 第十九轮的关键变化：**工具本身不再绑定任何 IO 实现**。
@@ -438,4 +589,12 @@ export const BUILTIN_TOOLS: Record<string, ScriptTool> = {
   split_contract: splitContractTool,
   scan_contract_rules: scanContractRulesTool,
   collect_flagged_clauses: collectFlaggedClausesTool,
+
+  // ★★ 论文润色专用（第二十八轮新增）
+  //
+  // ★ 与合同工具同构：领域逻辑在 paper-tools.ts（纯函数），
+  //   宿主封装在 paper-tool-adapters.ts。
+  //   → 这里只做注册，保持 tools.ts 是「通用工具注册表」。
+  split_paper: splitPaperTool,
+  assemble_paper: assemblePaperTool,
 }

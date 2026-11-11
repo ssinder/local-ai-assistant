@@ -1,0 +1,222 @@
+id: paper-polish
+name: 论文润色
+version: 1.0.0
+description: 读取论文文件，脚本分块统计问题，模型逐段润色，脚本聚合导出，全程本地处理
+icon: paper
+privacy: local-only
+
+triggers:
+  - 论文
+  - 润色论文
+  - 论文润色
+  - 改论文
+  - 论文修改
+  - paper
+
+# ★ 与 resume-rewrite / contract-review 同档 —— 2B 模型够用
+#   ★★ 但这里有个**特别之处**：本场景是**逐段**调模型的，
+#     每次调用只处理一个段落 —— 这正是 2B 模型能可靠工作的尺度。
+#     （全文重写是 2B 模型做不到的事，也是本场景最不该做的事。）
+minRamGB: 6
+minModelTier: small
+backends: [cuda, vulkan, metal, cpu]
+
+# ★★ 输入预检 —— 论文比简历更怕「输入不完整」
+#   论文被截断 = 后半段没被润色 = 用户以为全文都处理过了
+preflight:
+  minChars: 200
+  expectExtensions: [".txt", ".md", ".text"]
+  # ★ 关键词只做「全部找不到才警告」—— 论文题材千变万化，
+  #   不能像合同那样要求「甲方乙方」这种固定词。
+  expectKeywords: ["研究", "方法", "结果", "结论", "分析", "本文"]
+
+# ★★ 运行预算（第二十二轮机制）
+#   ★★★ 为什么这个场景要**单独配**预算，而不用档位预设：
+#   逐段处理 = 模型调用次数与段落数**成正比**。
+#   一篇 30 段的论文 ≈ 30 次调用 × ~2500 tokens ≈ 75000 tokens。
+#   → 2B 档的预设 120000 勉强够，但 60 段的论文就会超。
+#   → 显式给足额度，同时用 maxSteps 卡住「段落数失控」。
+#
+#   ★ maxSteps 的算法：
+#   3 个固定步骤（分块/润色循环/聚合/导出 ≈ 4 步）
+#   + 每个正文段落 1 步（记录 + 逐段润色）
+#   → 60 段 ≈ 64 步。这里给 200，留足重试余量。
+budget:
+  totalTokenBudget: 300000
+  maxSteps: 200
+  maxToolCalls: 60
+  maxRepeatCalls: 3
+  perToolCallCap: 20
+
+steps:
+  # ── 1. 读论文 + 分块 + 统计（脚本，100% 确定性）────────────
+  #   ★★★ 这一步是整个场景的架构基石：
+  #     「确定性问题 0 模型参与」——
+  #     段落边界、字数、长句数、被动句数全都是**可计算**的，
+  #     交给 2B 小模型判断的结果是**不可复现**的。
+  #   ★ 而且它决定了「哪些段落能碰到模型」：
+  #     只有正文段落进 bodyIndexes —— 标题/参考文献/图表标题**模型碰不到**。
+  - id: split_paper
+    type: script
+    tool: split_paper
+    args:
+      path: "{{input.file}}"
+      maxChars: 80000
+    permission: read
+    output: paper_split
+
+  # ── 2. 逐段润色（foreach —— 逐个元素重复执行）─────────────
+  #   ★★★★ 这是本场景**最核心**的一步，也是为什么引擎需要 foreach。
+  #
+  #   ★★★ 为什么必须逐段，而不是一次性润色全文：
+  #     ① **2B 模型改不动长文本** ——
+  #        一篇论文 5000 字，模型的注意力会散，
+  #        重写出来的版本会「看起来通顺但内容丢了」。
+  #     ② **用户要的是「润色」不是「重写」** ——
+  #        论文的核心论点、数据、引文**一个字都不能变**。
+  #     ③ **无法溯源** ——
+  #        全文重写后用户看不出模型改了什么，
+  #        而学术写作里「每一处改动都要能解释」是硬要求。
+  #
+  #   ★★★ 为什么「模型只处理一个段落」是关键：
+  #     一个段落的尺度（150~400 字）是 2B 模型能可靠工作的尺度。
+  #     → 这不是优化，是**正确性要求**。
+  #
+  #   ★★★ 引擎在这里提供三道结构性保证：
+  #     ① **标题/参考文献不会被润色** —— 它们不在 bodyIndexes 里
+  #     ② **段落顺序不会变** —— 聚合按位置对应，不靠模型给的序号
+  #     ③ **内容守恒** —— 长度偏离原文 >40% 判失败重试
+  #
+  #   ★★ onError: abort —— 某段失败就整体中止。
+  #     为什么不「跳过继续」：
+  #     漏掉一段 = 用户的论文里有一段没被润色，
+  #     而用户**不知道**（产出物看起来是完整的）。
+  #     → 这正是我们一路在消灭的「看起来对但其实错了」。
+  - id: polish_paragraphs
+    type: foreach
+    items: paper_split.bodyParagraphs
+    itemVar: paragraph
+    onError: abort
+    # ★ 逐段处理时单段失败是常见的（小模型偶尔不合规），
+    #   给 2 次重试（与全局一致），但由引擎统一控制。
+    maxItemRetries: 2
+    output: polished_paragraphs
+    body:
+      - id: polish_one
+        type: llm
+        system: 你是学术论文的语言润色助手，只调整表达，不改变内容。
+        prompt_ref: prompts/polish.tmpl
+        schema_ref: schemas/polished.json
+        schema_name: polished_paragraph
+        temperature: 0.2
+        maxTokens: 1600
+        output: polished
+        businessRules:
+          # ★★★ 核心护栏：润色后的正文必须与原文**逐字对得上核心内容**
+          #
+          # ★★★ 为什么用「长度守恒」而不是「语义相似度」：
+          #   语义相似度要调模型 → 又是「用模型判断模型」→ 小模型不可靠，
+          #   而且它本身会失败（失败了就等于没有护栏）。
+          #   → 长度是**免费、确定、永远可用**的信号。
+          #
+          # ★★ 阈值 40% 的依据：
+          #   正常润色（同义改写、调整语序）长度波动在 ±15% 以内；
+          #   而「悄悄重写论点」必然伴随 >40% 的长度变化。
+          - id: length_preserved
+            description: 润色后长度偏离原文不得超过 40%（防止悄悄重写内容）
+            check: |
+              (value, ctx) => {
+                const v = value || {};
+                const polished = String(v['润色后正文'] || '').trim();
+                if (!polished) return '「润色后正文」为空 —— 原文内容丢失';
+                const upstream = (ctx && ctx.upstream) || {};
+                const para = upstream['paragraph'];
+                if (!para || typeof para !== 'object') return null;
+                const original = String(para['body'] || '').trim();
+                if (!original) return null;
+                const ratio = Math.abs(polished.length - original.length) / original.length;
+                if (ratio > 0.4) {
+                  return `润色后长度偏离原文 ${(ratio * 100).toFixed(0)}%（原文 ${original.length} 字 → ${polished.length} 字），超过允许的 40% —— 这不是润色，是重写了内容`;
+                }
+                return null;
+              }
+          # ★★ 数据/公式/引文段落：必须原样保留关键数字
+          #   → 用「数字集合必须一致」来判定。
+          #   ★ 为什么这值得单独一条规则：
+          #     长度守恒**抓不到**「数字被改但长度差不多」的情况
+          #     （比如「23.5%」改成「24.5%」，长度一模一样）。
+          #     → 所以需要一条专门针对「数字」的规则。
+          #
+          # ★★★ 第二十八轮修正（反向用例逼出来的真实漏洞）：
+          #   原来这条规则写的是
+          #     `if (v['是否涉及数据或引文'] !== '是') return null;`
+          #   —— 也就是「**模型自己决定要不要检查数字**」。
+          #
+          #   ★★★ 后果（这正是「只会放行的自检是假保护」）：
+          #     模型如果一边把 0.92 改成 0.95、一边把「是否涉及数据或引文」填成「否」，
+          #     这条规则就**静默跳过** → 悄悄改数据被放行。
+          #     ★ 而模型完全有能力这么做 —— 它同时在生成正文和填这个字段。
+          #
+          #   ★★ 修法：**无条件检查数字**。
+          #     「模型说自己没涉及数据」不能作为「不检查数据」的理由 ——
+          #     真要放行的唯一合理理由是「原文里本来就没有数字」。
+          #
+          #   ★★ 那「2023 年」写成「二〇二三年」怎么办？
+          #     → 不再依赖模型的自述，改为**只查有实义的数据型数字**：
+          #       带小数点、带百分号、带单位的（如 1e-4、16、100、0.92、12%）。
+          #     → 纯年份（1990-2100 的四位整数）放行 —— 它不是实验数据。
+          - id: numbers_unchanged
+            description: 原文里的数据型数字必须原样出现在润色结果里（防止悄悄改数据）
+            check: |
+              (value, ctx) => {
+                const v = value || {};
+                const polished = String(v['润色后正文'] || '').trim();
+                const upstream = (ctx && ctx.upstream) || {};
+                const para = upstream['paragraph'];
+                if (!para || typeof para !== 'object') return null;
+                const original = String(para['body'] || '').trim();
+                if (!original || !polished) return null;
+                // ★★★ 无条件检查 —— 不看模型自述「是否涉及数据或引文」
+                //   （理由见上方注释：模型自述不能作为「不检查」的理由）
+                //
+                // ★ 只查**数据型**数字：带小数点 / 百分号 / 科学计数法 / 单位的
+                //   → 纯年份（1900-2100 的四位整数）不查，
+                //     否则「2023 年」写成「二〇二三年」会被误伤（学术上没错）。
+                const numRe = /(?:\d+\.\d+|\d+%|\d+e-?\d+|\d+\s*(?:层|倍|万|亿|个|次|人|元|天|小时|分钟|秒|张|轮|批))/gi;
+                const orig = original.match(numRe) || [];
+                const after = polished.match(numRe) || [];
+                const missing = orig.filter((n) => !after.includes(n));
+                if (missing.length > 0) {
+                  return `原文中的数据「${missing.join('、')}」在润色结果里不见了或被改了 —— 数据不能改动`;
+                }
+                return null;
+              }
+
+  # ── 3. 聚合（脚本，结构性保证）────────────────────────────
+  #   ★★★ 聚合是**脚本**做的，不是模型做的 ——
+  #     所以「标题没被改」「段落顺序没变」「参考文献没被丢」
+  #     是**结构性保证**，不是「指望模型听话」。
+  #   ★★ 如果让模型输出整篇论文，上面三条全都变成「祈祷」。
+  - id: assemble_paper
+    type: script
+    tool: assemble_paper
+    args:
+      paragraphs: "{{steps.split_paper.value.paragraphs}}"
+      polished: "{{steps.polish_paragraphs.value}}"
+    permission: none
+    output: polished_paper
+
+  # ── 4. 导出（脚本 + 权限确认 + 产出物验收）────────────────
+  #   ★★ accept 是第十八轮新增的「产出物验收」配置。
+  #     read-after-write 只证明「字节写进去了」，
+  #     accept 才证明「内容做对了」。
+  - id: export
+    type: script
+    tool: write_file
+    args:
+      path: "{{output.path}}"
+      content: "{{steps.assemble_paper.value}}"
+      accept:
+        minChars: 100
+    permission: write
+    requiresPermission: true

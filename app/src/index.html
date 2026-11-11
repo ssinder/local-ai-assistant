@@ -220,6 +220,38 @@
     .file-pick input[type="text"] { flex: 1; min-width: 0; }
     .file-pick button { flex: none; padding: 11px 14px; font-size: 13.5px; }
 
+    /* ══════════════════════════════════════════════════════════════
+       ★★★ 场景切换器（第二十八轮新增）
+       ══════════════════════════════════════════════════════════════
+       ★ 设计原则：**看起来像选项，不像菜单**。
+         小白对「下拉菜单」会预期「里面还有别的」，
+         而对「并排的两个按钮」一眼就知道「就这两种，选一个」。
+       ★ 选中态用**填充 + 白字**（不是描边）——
+         描边在小屏和低对比度屏幕上容易看漏。
+    */
+    .scenario-tabs {
+      display: flex; gap: 8px; flex-wrap: wrap;
+    }
+    .scenario-tab {
+      padding: 9px 16px; font-size: 14px;
+      border: 1px solid var(--line); border-radius: 8px;
+      background: #fff; color: var(--text-2); cursor: pointer;
+      font-family: inherit;
+    }
+    .scenario-tab:hover { border-color: var(--accent); color: var(--text); }
+    .scenario-tab.active {
+      background: var(--accent); border-color: var(--accent);
+      color: #fff; font-weight: 500;
+    }
+
+    /* ★ 说明框 —— 讲清楚「会做什么、不会做什么」 */
+    .callout {
+      margin: 4px 0 16px; padding: 12px 14px; border-radius: 9px;
+      background: var(--accent-soft); color: #0c447c;
+      font-size: 13px; line-height: 1.65;
+    }
+    .callout strong { color: var(--accent); }
+
     /* 进度列表 */
     .progress-list {
       margin: 14px 0 0; padding: 0; list-style: none;
@@ -373,26 +405,80 @@
     <section class="card" id="card-scenario" style="display: none">
       <h2><span class="step done">4</span>开始改写</h2>
 
+      <!-- ★★★ 场景选择器（第二十八轮新增）★★★
+           ★ 为什么要有它：
+             第三个场景包（paper-polish）落地了，
+             而界面此前只有「简历改写」一套表单。
+             → 如果给每个场景各写一套表单，第三次就会变成三份几乎一样的代码，
+               改一处交互要改三处 —— 而「三处里有两处忘了改」正是老问题的形态。
+             → 正确做法：**一个切换器 + 每个场景一块自己的输入区**，
+               公共部分（按钮、进度、结果）复用。
+           ★★ 而且这正好是「基础 agent 模块要可复用」这个架构主张在前端的一次兑现：
+             引擎的 foreach / 分支 / 护栏都是通用的，
+             前端也不该为每个场景重写一遍。 -->
       <div class="field">
-        <label for="in-target-role">你想投什么岗位？</label>
-        <input
-          type="text"
-          id="in-target-role"
-          placeholder="例如：后端开发工程师"
-          autocomplete="off"
-        />
-        <p class="field-hint">AI 会按这个岗位来调整简历的措辞和重点。</p>
+        <label for="in-scenario">你想做什么？</label>
+        <div class="scenario-tabs" id="scenario-tabs">
+          <button class="scenario-tab active" data-scenario="resume-rewrite">
+            改简历
+          </button>
+          <button class="scenario-tab" data-scenario="paper-polish">润色论文</button>
+        </div>
       </div>
 
-      <div class="field">
-        <label for="in-resume-path">简历文件</label>
-        <div class="file-pick">
-          <input type="text" id="in-resume-path" placeholder="选择 .txt / .md 文件" readonly />
-          <button id="btn-pick-resume">选择文件</button>
+      <!-- ── 场景 1：简历改写 ── -->
+      <div class="scenario-panel" id="panel-resume-rewrite">
+        <div class="field">
+          <label for="in-target-role">你想投什么岗位？</label>
+          <input
+            type="text"
+            id="in-target-role"
+            placeholder="例如：后端开发工程师"
+            autocomplete="off"
+          />
+          <p class="field-hint">AI 会按这个岗位来调整简历的措辞和重点。</p>
         </div>
-        <p class="field-hint" id="resume-hint">
-          选好后会需要授权这个文件所在的文件夹 —— 应用只能读你授权过的位置。
-        </p>
+
+        <div class="field">
+          <label for="in-resume-path">简历文件</label>
+          <div class="file-pick">
+            <input type="text" id="in-resume-path" placeholder="选择 .txt / .md 文件" readonly />
+            <button id="btn-pick-resume">选择文件</button>
+          </div>
+          <p class="field-hint" id="resume-hint">
+            选好后会需要授权这个文件所在的文件夹 —— 应用只能读你授权过的位置。
+          </p>
+        </div>
+      </div>
+
+      <!-- ── 场景 2：论文润色 ── -->
+      <div class="scenario-panel" id="panel-paper-polish" style="display: none">
+        <div class="field">
+          <label for="in-paper-path">论文文件</label>
+          <div class="file-pick">
+            <input type="text" id="in-paper-path" placeholder="选择 .txt / .md 文件" readonly />
+            <button id="btn-pick-paper">选择文件</button>
+          </div>
+          <p class="field-hint">
+            逐段润色语言表达，<strong>不会改动</strong>你的论点、数据和引文。
+          </p>
+        </div>
+
+        <!-- ★★★ 把「会发生什么」讲在前面（第二十八轮新增）★★★
+             ★ 为什么这段话重要：
+               论文润色是本产品里**唯一**一个「用户会拿它去交作业」的场景。
+               用户最怕的不是「AI 写得不好」，而是「AI 偷偷改了我的数据」。
+               → 我们的护栏（长度守恒 + 数据不变）确实存在，
+                 但如果用户**不知道**，它就只是心理安慰。
+               → 明确说清楚「哪些会变、哪些不会变」，用户才敢用。 -->
+        <div class="callout">
+          <strong>这个工具会做什么：</strong>调整用词、语序、句式和标点。
+          <br />
+          <strong>不会做什么：</strong>不改你的论点、不改任何数字和公式、不改参考文献、不加任何原文没有的内容。
+          <br />
+          <strong>如果检查发现内容变化过大</strong>，这一段会被判定为不合格并重新处理，
+          实在改不成就会停下来告诉你 —— <strong>不会</strong>给你一份「看着通顺但内容被改过」的结果。
+        </div>
       </div>
 
       <div class="actions">

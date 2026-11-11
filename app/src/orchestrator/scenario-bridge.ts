@@ -151,12 +151,26 @@ export interface RunScenarioRequest {
  *
  * ★★★ 而且这张表是**显式的**，不是从 id 猜出来的 ——
  *   猜的话（把下划线换空格）会得到「extract profile」这种半吊子英文。
+ *
+ * ★★★ 第二十八轮新增：paper-polish 的步骤名。
+ *   ★ 为什么 `polish_paragraphs` 要译成「逐段润色」而不是「润色段落」：
+ *     前者说清了「**一段一段来**」——
+ *     而这正是这个场景的关键特征（也是它和「整篇重写」的区别）。
+ *     用户看到「逐段润色」，就知道模型是分段处理的，
+ *     而不是把整篇论文丢进去改一遍。
  */
 const STEP_LABELS: Record<string, string> = {
+  // ── resume-rewrite ──
   read_resume: '读取文件',
   extract_profile: '整理你的经历',
   rewrite: '按目标岗位改写',
   export: '保存结果',
+
+  // ── paper-polish ──
+  split_paper: '拆分论文段落',
+  polish_paragraphs: '逐段润色',
+  polish_one: '润色这一段',
+  assemble_paper: '把润色结果拼回全文',
 }
 
 /** 拿步骤的中文名；没登记的退回 id 本身 */
