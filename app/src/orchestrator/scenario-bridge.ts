@@ -125,6 +125,22 @@ export interface RunScenarioRequest {
   grantedPaths: string[]
   /** ★ 引擎连接信息 */
   endpoint: { baseUrl: string; apiKey: string; port: number }
+  /**
+   * ★★★ 要回传到 `RunResult.outputs` 的**输出名**（第三十轮新增）
+   *
+   * ★★★ 为什么由调用方点名，而不是「全部回传」：
+   *   场景里声明了 output 的步骤，既有**面向用户的产出物**，
+   *   也有**流程内部的中间态**（如 `paper_split` —— 它装着整篇论文）。
+   *   → 全部回传会把大量用户没要求的数据带过边界，
+   *     还会让预览面板被整篇论文撑爆。
+   *
+   * ★★ 「哪些要展示」是**展示层**的关切，不是场景包的关切：
+   *   场景包负责产出数据，界面负责决定展示什么。
+   *   → 显式点名 = 最小化原则。
+   *
+   * ★ 不传 = 不回传任何产出物（保持旧行为）。
+   */
+  exposeOutputs?: string[]
   /** ★ 模型档位 —— 决定默认温度与 token 预算 */
   modelTier?: 'tiny' | 'small' | 'medium' | 'large'
   /**
@@ -344,6 +360,11 @@ export async function runScenario(req: RunScenarioRequest): Promise<RunResult> {
     // ★★★ 档位天花板透传（第二十七轮新增）
     //   缺省不传 = 不限制（引擎自己不知道设备能承受什么）。
     tierCeiling: req.tierCeiling,
+    // ★★★ 产出物回传（第三十轮新增）★★★
+    //   ★ 桥接层只做**透传**，不做判断 ——
+    //     「要哪些产出」是调用方（前端）的决定，
+    //     桥接层若自己猜，就会变成「引擎替界面做决定」。
+    exposeOutputs: req.exposeOutputs,
   })
 
   // ★ 把 RunnerEvent 翻译成用户能懂的事件

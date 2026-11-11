@@ -42,6 +42,17 @@
  */
 
 import { extractChangeMeta, extractProducedText } from './produced-text.ts'
+// ★ 差异对照（第三十轮新增）—— 报告里直接标出「哪几个字变了」
+//
+// ★★★ 为什么单独一个模块而不是写在 paper-tools.ts 里：
+//   diff 是**通用**能力（任何「前后对照」的场景都能用），
+//   而 paper-tools.ts 是**论文领域**的。
+//   → 通用能力放通用模块，与 produced-text.ts 同一原则。
+import {
+  diffSummary,
+  renderOpList,
+  type DiffOp,
+} from './diff-tools.ts'
 
 /** ★ 单个段落 */
 export interface PaperParagraph {
@@ -438,6 +449,18 @@ export interface PolishChange {
   deltaRatio: number
   /** 是否实际发生变化 */
   changed: boolean
+  /**
+   * ★★★ 逐条改动清单（第三十轮新增）
+   *
+   * ★ 为什么要有它：
+   *   「原文 / 改后」两段并列，用户要**自己**找差异 ——
+   *   而扫读时最容易漏掉**中间**的改动（往往正是数据那处）。
+   *   → 把「把 X 改成 Y」直接列出来，用户不用找。
+   *
+   * ★ 注意：这是**字面**差异，不是语义判断。
+   *   「改动好不好」由内容守恒护栏与业务规则负责。
+   */
+  diffOps: DiffOp[]
 }
 
 /**
@@ -508,6 +531,8 @@ export function buildChangeRecords(
       polished: polishedText,
       deltaRatio,
       changed: polishedText !== original && polishedText.length > 0,
+      // ★★★ 第三十轮：把字面差异算出来，用户不用自己找
+      diffOps: diffSummary(original, polishedText).ops,
     })
   }
 
@@ -552,6 +577,10 @@ export function renderChangeReport(
   }
   lines.push(`涉及数据/引文的段落：${withData.length} 段（这些段落的数据与引文已原样保留）`)
 
+  // ★★★ 第三十轮：改动处数汇总 —— 一眼看出「这次润色动了几处」
+  const totalOps = records.reduce((n, r) => n + r.diffOps.length, 0)
+  lines.push(`文字改动：共 ${totalOps} 处${totalOps === 0 ? '（只调整了空格或排版）' : ''}`)
+
   // ★★★ 模型自述与规则判定不一致 —— 必须说出来 ★★★
   //
   //   ★★★ 为什么这值得单独提示：
@@ -585,12 +614,39 @@ export function renderChangeReport(
       `${r.metaMismatch ? ' · 模型曾自称「不涉及数据」，已按原文核对' : ''}`,
     )
     lines.push(`  字数：${r.original.length} → ${r.polished.length}（${r.deltaRatio >= 0 ? '+' : ''}${Math.round(r.deltaRatio * 100)}%）`)
+
+    // ★★★ 第三十轮：改动清单 —— 用户不用自己找差异 ★★★
+    //
+    //   ★ 为什么放在「原文/改后」**之前**：
+    //     用户最想看的是「改了什么」；
+    //     「原文 / 改后」是佐证材料。
+    //   → 结论先行，佐证在后。
+    if (r.diffOps.length > 0) {
+      lines.push(`  改了什么（共 ${r.diffOps.length} 处）：`)
+      lines.push(...renderOpList(r.diffOps))
+    } else {
+      // ★ 没有字面差异但内容不同 → 只能是**空白差异**
+      //   （或零宽字符、全角空格这类「看起来一样」的差异）
+      //   → 必须说清楚，否则用户会以为「什么都没改」，
+      //     而报告里的「实际改动」却写着这一段被改了。
+      lines.push('  改了什么：只有空格/排版上的细微差别，文字本身没变。')
+    }
+
     lines.push('  原文：')
     lines.push(indentBlock(r.original))
     lines.push('  改后：')
     lines.push(indentBlock(r.polished))
     lines.push('')
   }
+
+  lines.push('── 说明 ──')
+  lines.push('  · 上面列出的是**逐字对照**的结果：只标出真正被增删的字词。')
+  lines.push('  · 对照时**忽略空格差异**（中文论文里空格极不统一，')
+  lines.push('    否则满屏都是没意义的空格改动，反而会盖住真正的文字改动）。')
+  lines.push('  · 改动**好不好**不由这份报告判断 —— 那由两道校验负责：')
+  lines.push('    ① 长度守恒（润色后长度偏离原文 40% 以上会被拦下重试）')
+  lines.push('    ② 数据不变（原文里的数据型数字必须原样出现）')
+  lines.push('  · 含数据/引文的段落，其数字与引文都经过逐个核对，未被改动。')
 
   return lines.join('\n')
 }

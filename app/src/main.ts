@@ -53,6 +53,8 @@ import {
   type ScenarioProgress,
 } from './orchestrator/scenario-bridge.ts'
 import { createTauriScenarioSource } from './orchestrator/host.ts'
+// ★★★ 产出物预览渲染（第三十轮新增）—— 纯函数，可独立测试
+import { renderOutputPreview as renderOutputPreviewHtml } from './orchestrator/output-preview.ts'
 // ★★★ 使用统计（第二十七轮新增）—— 只读指标，不含任何用户内容
 import {
   fetchUsageSummary,
@@ -300,6 +302,30 @@ interface ScenarioUiConfig {
    * ★ 不需要这个文件的场景 → 留空。
    */
   extraOutputFile?: string
+  /**
+   * ★★★ 界面预览的产出（第三十轮新增）★★★
+   *
+   * ★ 用在哪：论文润色的「改动报告」。
+   *   第二十九轮把报告写成了独立文件，但**界面只给路径**——
+   *   → 用户要「核对改动」必须先打开文件、翻到对应段落。
+   *   → 而「改动报告」存在的全部意义就是**方便核对**。
+   *
+   * ★★★ 为什么用**输出名**（契约）而不是步骤 id：
+   *   输出名是场景包对外声明的契约，步骤 id 是内部实现细节。
+   *   → 前端按契约名取，场景内部怎么改都不影响界面。
+   *
+   * ★★ 为什么只预览、不预览全文：
+   *   论文可能有几十段，全文塞进界面会淹没重点。
+   *   → 预览只给**前若干段**，并明确说「完整报告在文件里」。
+   *
+   * ★ 不需要预览的场景 → 留空。
+   */
+  previewOutput?: {
+    /** 场景里的输出名 */
+    output: string
+    /** 面板标题（面向小白） */
+    title: string
+  }
 }
 
 const SCENARIOS: ScenarioUiConfig[] = [
@@ -320,6 +346,9 @@ const SCENARIOS: ScenarioUiConfig[] = [
     outputLabel: '润色完成，结果已保存到：',
     // ★★★ 改动报告 —— 让用户能逐段核对「改了什么」
     extraOutputFile: '论文改动报告.txt',
+    // ★★★ 第三十轮：改动报告直接在界面里预览
+    //   → 用户不必打开文件就能核对改动。
+    previewOutput: { output: 'change_report', title: '逐段改动对照' },
   },
 ]
 
@@ -1049,6 +1078,23 @@ async function pickPaperFile(): Promise<void> {
 }
 
 /**
+ * ★★★ 渲染产出物预览（第三十轮新增）
+ *
+ * ★★★ 实现放在 `orchestrator/output-preview.ts` —— 不在这里：
+ *   ① main.ts 依赖 DOM，**测不了**；
+ *      而预览渲染恰恰是最容易「静默出错」的地方
+ *      （拆块逻辑错一个字符 → 界面什么都不显示，
+ *        而流程「成功」、文件也在、用户却看不到任何改动）。
+ *   ② 纯函数模块可以**直接断言输出的每一行**。
+ */
+function renderOutputPreview(
+  cfg: ScenarioUiConfig,
+  outputs: Record<string, unknown> | undefined,
+): string {
+  return renderOutputPreviewHtml(cfg.previewOutput, outputs)
+}
+
+/**
  * ★★★ 执行场景（通用版）
  *
  * ★ 流程：
@@ -1154,6 +1200,13 @@ async function runCurrentScenario(): Promise<void> {
         state.hardware?.tier,
         state.hardware?.availableMemoryGb,
       ),
+      // ★★★ 产出物回传（第三十轮新增）★★★
+      //   ★ 只点名**要预览的那一个** ——
+      //     场景里声明了 output 的步骤还有中间态（如 paper_split，装着整篇论文），
+      //     全部回传会把预览面板撑爆，也会把用户没要求的数据带过边界。
+      //   ★ 按**输出名**（契约）点名，不按步骤 id（实现细节）——
+      //     场景内部重构不影响界面。
+      exposeOutputs: cfg.previewOutput ? [cfg.previewOutput.output] : [],
       onProgress: (p) => {
         s.progress.push(p)
         renderScenarioProgress()
@@ -1167,10 +1220,14 @@ async function runCurrentScenario(): Promise<void> {
       const extraLine = extraPath
         ? `<br /><span class="result-extra">改动报告：${esc(extraPath)}</span>`
         : ''
+      // ★★★ 第三十轮：改动报告**直接在界面里预览** ★★★
+      //   → 用户不必打开文件就能核对改动。
+      const previewHtml = renderOutputPreview(cfg, res.outputs)
       $('#scenario-result').innerHTML = `
         <div class="result-box">
           ${esc(cfg.outputLabel)}<br />${esc(outPath)}${extraLine}
-        </div>`
+        </div>
+        ${previewHtml}`
       showMessage(`${cfg.name}完成。`, 'ok')
     } else if (res.degraded?.ok) {
       // ★★★ 降级交付（第二十六轮新增）—— 部分成功必须说清楚 ★★★

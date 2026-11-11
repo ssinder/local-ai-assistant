@@ -167,6 +167,22 @@ export interface RunnerOptions {
   onProgress?: (msg: string, detail?: string) => void
   /** 单个 LLM 步骤的最大重试次数 */
   maxRetries?: number
+  /**
+   * ★★★ 要回传到 `RunResult.outputs` 的**输出名**（第三十轮新增）
+   *
+   * ★★★ 为什么必须由调用方点名，而不是「全部回传」：
+   *   场景里声明了 output 的步骤既有**面向用户的产出物**，
+   *   也有**流程内部的中间态**（如 `paper_split` —— 它装着整篇论文）。
+   *   → 全部回传会把大量用户没要求的数据带过边界，
+   *     还会让预览面板被整篇论文撑爆。
+   *
+   * ★★ 「哪些要展示」是**展示层**的关切，不是场景包的关切：
+   *   场景包负责产出数据，界面负责决定展示什么。
+   *   → 显式点名 = 最小化原则。
+   *
+   * ★ 不传 = 不回传任何产出物（保持旧行为）。
+   */
+  exposeOutputs?: string[]
 
   // ── 第十八轮新增：可配置的校验环节 ──────────────────────
   //
@@ -335,6 +351,14 @@ export class Runner {
     onProgress?: RunnerOptions['onProgress']
   }
   /**
+   * ★★★ 要回传哪些输出名（第三十轮新增）
+   *
+   * ★ 与 `opts` 分开存，而不是塞进 `opts`：
+   *   `opts` 是 `Required<...>`，`exposeOutputs` 是**可选**的
+   *   （不传 = 不回传任何产出物），塞进去就得处理 `undefined`。
+   */
+  private exposeOutputs: string[]
+  /**
    * ★★★ 运行预算守卫（第二十二轮新增）
    *
    * ★ 为什么是「每次 run 新建」而不是「构造时新建」：
@@ -372,6 +396,8 @@ export class Runner {
     this.budget = new BudgetGuard(this.opts.budget)
     this.failurePolicy = this.opts.failurePolicy ?? DEFAULT_FAILURE_POLICY
     this.sleep = this.opts.sleep ?? realSleep
+    // ★★★ 第三十轮：要回传的输出名（显式点名）
+    this.exposeOutputs = options.exposeOutputs ?? []
   }
 
   /**
@@ -716,7 +742,60 @@ export class Runner {
       finalValue: last?.value,
       totalLatencyMs: Date.now() - t0,
       usage,
+      // ★★★ 第三十轮：把场景产出物一并带回（按输出名索引）★★★
+      //
+      //   ★ 为什么需要：
+      //     论文润色给两份文件（润色结果 + 改动报告），
+      //     而界面只给路径 → 用户要「核对改动」必须先打开文件。
+      //   ★ 为什么用**输出名**而不是步骤 id：
+      //     输出名是场景对外的契约，步骤 id 是内部实现细节。
+      outputs: this.collectOutputs(scenario, results, stepValues),
     }
+  }
+
+  /**
+   * ★★★ 收集场景产出物（第三十轮新增）
+   *
+   * ★★★ 只收集**调用方点名要的**输出名 ——
+   *   详见 `RunnerOptions.exposeOutputs` 的注释：
+   *   「哪些产出给用户看」是展示层的关切，不该由引擎替所有人决定。
+   *
+   * ★★★ 第三十轮实测踩到的两个坑（都记在这里，避免重蹈）：
+   *
+   *   坑 ① 「只按 output 名过滤」不够 ——
+   *     foreach 步骤声明的 `output: polished_paragraphs` 是**循环结果数组**，
+   *     属于流程内部中间态，不该进预览。
+   *
+   *   坑 ② 「只收顶层步骤的 output」也不够 ——
+   *     `paper_split` 是顶层 script 步骤，它声明了 output（供下游引用），
+   *     但它装着**整篇论文**，进预览会把面板撑爆。
+   *     → 显式点名是唯一干净的解法。
+   *
+   * ★★★ 隐私边界：
+   *   这些内容只随返回值回到当前界面，
+   *   **绝不**进用量上报、**绝不**落盘。
+   *   → 用量上报的字段集合由 `buildUsageReport` 白名单强制，
+   *     那里根本没有 outputs 这一项。
+   */
+  private collectOutputs(
+    scenario: LoadedScenario,
+    results: StepResult[],
+    stepValues: Record<string, unknown>,
+  ): Record<string, unknown> {
+    const outputs: Record<string, unknown> = {}
+    if (this.exposeOutputs.length === 0) return outputs
+
+    for (const r of results) {
+      if (!r.ok) continue
+      const declared = scenario.steps.find((d) => d.id === r.stepId)
+      if (!declared?.output) continue
+      // ★ 只回传点名要的
+      if (!this.exposeOutputs.includes(declared.output)) continue
+      const v = stepValues[r.stepId]
+      if (v === undefined) continue
+      outputs[declared.output] = v
+    }
+    return outputs
   }
 
   /**
