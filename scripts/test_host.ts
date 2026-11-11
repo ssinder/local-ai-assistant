@@ -29,9 +29,22 @@ import {
   type NodeFsLike,
 } from '../app/src/orchestrator/host.ts'
 
-/** Node fs 的适配 —— 把 fs/promises 的签名对齐到 NodeFsLike */
+/**
+ * Node fs 的适配 —— 把 fs/promises 的签名对齐到 NodeFsLike
+ *
+ * ★★★ 第二十九轮修正 —— readFile 有**两个重载**：
+ *   readFile(p, 'utf8') → string
+ *   readFile(p)         → Buffer
+ *   原实现用 `(p, enc) => readFile(p, enc) as Promise<string>` ——
+ *   `enc` 是必填参数，调用 readFile(p) 时 enc 是 undefined，
+ *   Node 会**默认按 Buffer 读**，但 TS 的类型断言把它骗成了 string。
+ *   → 而 host.ts 的 readBinary 依赖「不带编码参数 = 返回字节」这个语义。
+ */
 export const nodeFs: NodeFsLike = {
-  readFile: (p, enc) => readFile(p, enc) as Promise<string>,
+  readFile: ((p: string, enc?: 'utf8') =>
+    enc === undefined
+      ? (readFile(p) as Promise<Buffer>)
+      : (readFile(p, enc) as Promise<string>)) as NodeFsLike['readFile'],
   writeFile: (p, data, enc) => writeFile(p, data, enc),
   mkdir: (p, opts) => mkdir(p, opts),
   stat: (p) => stat(p),

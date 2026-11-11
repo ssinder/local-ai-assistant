@@ -549,6 +549,38 @@ pub struct FileContent {
     pub truncated: bool,
 }
 
+/// ★★★ 读文件为二进制（第二十九轮新增）—— .docx 支持
+///
+/// ★ 为什么需要它：
+///   `read_authorized_file` 走 `read_to_string`，对 .docx（ZIP 二进制）来说
+///   非法 UTF-8 字节会被**替换**成 U+FFFD —— 文件内容被静默损坏，
+///   表现是「zip 解压失败」，而用户会以为是文件坏了。
+///
+/// ★ 为什么传输用 base64 而不是字节数组：
+///   Uint8Array 走 Tauri IPC 会被序列化成「对象 + 键名」，
+///   一份 100KB 的论文 → 几十万字符的数字数组，既慢又占内存。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BinaryFileContent {
+    /// base64 编码的文件内容
+    pub data: String,
+    /// 原始字节数
+    pub size: usize,
+}
+
+/// 读文件为二进制（受权限约束）
+#[tauri::command]
+pub fn read_authorized_binary(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<BinaryFileContent, String> {
+    let perms = state.permissions.lock().unwrap();
+    let bytes = crate::permission::read_binary(&perms, Path::new(&path))?;
+    use base64::Engine as _;
+    let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    Ok(BinaryFileContent { data, size: bytes.len() })
+}
+
 /// 写文件
 #[tauri::command]
 pub fn write_authorized_file(
@@ -924,7 +956,7 @@ pub fn pick_file() -> Result<Option<String>, String> {
         let script = r#"
 Add-Type -AssemblyName System.Windows.Forms;
 $d = New-Object System.Windows.Forms.OpenFileDialog;
-$d.Filter = "文本文件 (*.txt;*.md;*.text)|*.txt|*.md|*.text|所有文件 (*.*)|*.*";
+$d.Filter = "支持的文档 (*.txt;*.md;*.text;*.docx)|*.txt|*.md|*.text|*.docx|所有文件 (*.*)|*.*";
 if ($d.ShowDialog() -eq 'OK') { $d.FileName }
 "#;
         let out = std::process::Command::new("powershell")

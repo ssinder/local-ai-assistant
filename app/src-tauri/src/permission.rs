@@ -147,6 +147,20 @@ pub fn read_file(perms: &Permissions, path: &Path, max_chars: usize) -> Result<(
     }
 }
 
+/// ★★★ 读文件为二进制（受权限约束）—— 第二十九轮新增
+///
+/// ★ 为什么需要这条：
+///   `read_file` 走的是 `read_to_string` —— 对 .docx（ZIP 二进制）来说，
+///   非法 UTF-8 字节会被**替换**成 U+FFFD，文件内容被静默损坏。
+///   → 表现是「zip 解压失败」，而用户会以为是文件坏了。
+///
+/// ★ 授权检查与 `read_file` **完全一致** —— 走同一条 `perms.check()`。
+///   新增一条读路径绝不能成为绕过授权的后门。
+pub fn read_binary(perms: &Permissions, path: &Path) -> Result<Vec<u8>, String> {
+    let canon = perms.check(path)?;
+    std::fs::read(&canon).map_err(|e| format!("读取文件失败 {}: {}", canon.display(), e))
+}
+
 /// 写文件（受权限约束）—— 带 read-after-write 校验
 ///
 /// ★ 为什么必须回读：磁盘满、权限不足、杀毒软件拦截都会让写失败，
@@ -221,5 +235,54 @@ mod tests {
         assert!(!perms.is_granted(&p("/tmp/x/a.txt")));
         let err = perms.check(&p("/tmp/x/a.txt")).unwrap_err();
         assert!(err.contains("尚未授权"));
+    }
+
+    // ── 二进制读取（第二十九轮新增）───────────────────────────
+
+    /// ★ 二进制读取必须与文本读取走**同一条**授权检查
+    ///
+    /// ★★★ 为什么这条测试必须有：
+    ///   新增一条读路径时，最容易犯的错是「忘了加授权检查」——
+    ///   而那就是一个能读任意文件的后门。
+    ///   → 所以这里显式断言：未授权目录的二进制读取**必须失败**。
+    #[test]
+    fn binary_read_respects_the_same_permission_boundary() {
+        let mut perms = Permissions::new();
+        perms.grant(&p("/tmp/x")).unwrap();
+
+        // 未授权目录 → 必须报错
+        let err = read_binary(&perms, &p("/tmp/other/a.docx")).unwrap_err();
+        assert!(
+            err.contains("不在已授权") || err.contains("尚未授权"),
+            "二进制读取绕过了授权检查: {err}"
+        );
+
+        // 相对路径 → 必须报错
+        assert!(read_binary(&perms, &p("a.docx")).is_err());
+    }
+
+    /// ★ 二进制读取能拿到**原始字节**（不被 UTF-8 替换）
+    ///
+    /// ★★★ 这是本函数存在的全部理由：
+    ///   .docx 是 ZIP 二进制，含大量非法 UTF-8 序列。
+    ///   若这里走 `read_to_string`，字节会被替换成 U+FFFD → 文件静默损坏。
+    ///   → 断言读出来的字节与写入的**完全一致**。
+    #[test]
+    fn binary_read_returns_exact_bytes_without_utf8_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("t.docx");
+        // 典型 ZIP 头 + 非法 UTF-8 序列
+        let bytes: Vec<u8> = vec![0x50, 0x4b, 0x03, 0x04, 0xff, 0xfe, 0xfd, 0x00, 0x80];
+        std::fs::write(&file, &bytes).unwrap();
+
+        let mut perms = Permissions::new();
+        perms.grant(dir.path()).unwrap();
+
+        let got = read_binary(&perms, &file).unwrap();
+        assert_eq!(got, bytes, "二进制内容被改动（很可能发生了 UTF-8 替换）");
+        assert!(
+            got.windows(2).any(|w| w == [0xff, 0xfe]),
+            "非法 UTF-8 字节被替换掉了 —— 这正是本函数要防的事"
+        );
     }
 }

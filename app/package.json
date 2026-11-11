@@ -9,7 +9,7 @@
     "build": "vite build",
     "preview": "vite preview",
     "tauri": "tauri",
-    "test": "npm run test:runner && npm run test:orchestrator && npm run test:collapse && npm run test:compat && npm run test:verify && npm run test:setup && npm run test:validation && npm run test:offline && npm run test:wiring && npm run test:contract && npm run test:branch && npm run test:failure-events && npm run test:truncation && npm run test:budget && npm run test:tier && npm run test:ceiling && npm run test:paper && npm run test:paper:negative",
+    "test": "npm run test:runner && npm run test:orchestrator && npm run test:collapse && npm run test:compat && npm run test:verify && npm run test:setup && npm run test:validation && npm run test:offline && npm run test:wiring && npm run test:contract && npm run test:branch && npm run test:failure-events && npm run test:truncation && npm run test:budget && npm run test:tier && npm run test:ceiling && npm run test:paper && npm run test:paper:negative && npm run test:docx && npm run test:docx:wiring && npm run test:docx:negative && npm run test:foreach-guard",
     "test:runner": "node --experimental-strip-types ../scripts/test_runner.ts",
     "test:orchestrator": "node --experimental-strip-types ../scripts/test_orchestrator.ts",
     "test:collapse": "node --experimental-strip-types ../scripts/test_collapse_guard.ts",
@@ -28,6 +28,10 @@
     "test:ceiling": "node --experimental-strip-types ../scripts/test_tier_ceiling_usage.ts",
     "test:paper": "node --experimental-strip-types ../scripts/test_paper_scenario.ts",
     "test:paper:negative": "node --experimental-strip-types ../scripts/e2e_paper_negative.ts",
+    "test:docx": "node --experimental-strip-types ../scripts/test_docx.ts",
+    "test:docx:wiring": "node --experimental-strip-types ../scripts/test_docx_wiring.ts",
+    "test:docx:negative": "node --experimental-strip-types ../scripts/e2e_docx_negative.ts",
+    "test:foreach-guard": "node --experimental-strip-types ../scripts/test_foreach_guard.ts",
     "test:e2e": "node --experimental-strip-types ../scripts/e2e_resume.ts",
     "test:e2e:negative": "node --experimental-strip-types ../scripts/e2e_resume_negative.ts",
     "test:e2e:contract": "node --experimental-strip-types ../scripts/e2e_contract.ts",
@@ -40,6 +44,7 @@
   },
   "dependencies": {
     "@tauri-apps/api": "^2.12.4",
+    "fflate": "^0.8.2",
     "yaml": "^2.9.1"
   },
   "devDependencies": {

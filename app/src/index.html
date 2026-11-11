@@ -456,10 +456,11 @@
         <div class="field">
           <label for="in-paper-path">论文文件</label>
           <div class="file-pick">
-            <input type="text" id="in-paper-path" placeholder="选择 .txt / .md 文件" readonly />
+            <input type="text" id="in-paper-path" placeholder="选择 .docx / .txt / .md 文件" readonly />
             <button id="btn-pick-paper">选择文件</button>
           </div>
           <p class="field-hint">
+            支持 Word（.docx）与纯文本（.txt / .md）。
             逐段润色语言表达，<strong>不会改动</strong>你的论点、数据和引文。
           </p>
         </div>
@@ -478,6 +479,9 @@
           <br />
           <strong>如果检查发现内容变化过大</strong>，这一段会被判定为不合格并重新处理，
           实在改不成就会停下来告诉你 —— <strong>不会</strong>给你一份「看着通顺但内容被改过」的结果。
+          <br />
+          <strong>关于 Word 文件：</strong>结果会另存为 <code>.txt</code>，
+          方便你逐段核对后再贴回 Word —— 我们不会直接改写你的原文件。
         </div>
       </div>
 

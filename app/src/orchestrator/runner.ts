@@ -1172,8 +1172,8 @@ export class Runner {
    * ★★★ 这是 foreach 的**核心护栏**（第二十八轮新增）
    *
    * ★ 判据：
-   *   若循环变量是一个「有 body 字段的对象」，且本项产出是字符串，
-   *   则要求 `|产出长度 - 原文长度| / 原文长度 <= 40%`。
+   *   若循环变量是一个「有 body 字段的对象」，
+   *   则要求 `|产出文本长度 - 原文长度| / 原文长度 <= 40%`。
    *
    * ★★★ 为什么「有 body 字段」这个条件是必要的：
    *   foreach 是通用能力，循环变量可能是任意结构
@@ -1181,9 +1181,28 @@ export class Runner {
    *   → 只有当它**明确带着原文**（字段名 body / text / content / original）
    *     时，才谈得上「守恒」。
    *   → 否则跳过检查，而不是拿「undefined 长度」去算比例。
+   *
+   * ★★★★ 第二十九轮修正 —— 产出**不一定是字符串** ★★★★
+   *
+   *   ★★★ 这是一个真机实测抓出来的**真实缺陷**：
+   *     原实现第一行是 `if (typeof produced !== 'string') return null` ——
+   *     而论文润色的 body 步骤产出一个**结构化对象**
+   *     （`{润色后正文, 改动类型, 是否涉及数据或引文}`），
+   *     **不是字符串**。
+   *     → 护栏对论文润色这个场景**完全失效**，
+   *       一次都没真正拦过东西。
+   *
+   *   ★★ 而且更糟的是**静默失效**：
+   *     护栏看起来在那儿（代码存在、逻辑正确），
+   *     但因为一个类型判断，它对**唯一使用它的场景**从不生效。
+   *     → 这正是「定义了但不接线」的变种（R41 的同族）。
+   *
+   *   ★★★ 修法：产出文本由**统一函数**提取（extractProducedText），
+   *     护栏与聚合都用它 —— 一处定义，不再有「一处认字符串、一处不认」的分叉。
    */
   private checkItemPreserved(item: unknown, produced: unknown): string | null {
-    if (typeof produced !== 'string') return null
+    const text = extractProducedText(produced)
+    if (text === null) return null
     if (!item || typeof item !== 'object' || Array.isArray(item)) return null
 
     const obj = item as Record<string, unknown>
@@ -1198,7 +1217,7 @@ export class Runner {
     if (!original) return null
 
     const oLen = original.trim().length
-    const pLen = produced.trim().length
+    const pLen = text.trim().length
     if (oLen === 0) return null
 
     // ★ 产出为空 —— 原文内容丢失（这是最严重的一种）
@@ -1216,7 +1235,6 @@ export class Runner {
   }
 
   // ── 脚本步骤 ───────────────────────────────────────────────
-
   private async runScript(
     step: ScriptStep,
     scenario: LoadedScenario,
@@ -2043,4 +2061,93 @@ function truthyKey(v: unknown): string {
  */
 function pickBranchValue(step: BranchStep, value: unknown): unknown {
   return pickRefField(step.basedOn, value)
+}
+
+/**
+ * ★★★★ 产出文本提取 —— 结构化产出的「文本视图」（第二十九轮新增） ★★★★
+ *
+ * 【★ 这是一个真机实测抓出来的真实缺陷的解法】
+ *
+ * ★★★ 背景：
+ *   foreach 的 body 步骤通常返回一个**结构化对象**
+ *   （论文润色是 `{润色后正文, 改动类型, 是否涉及数据或引文}`），
+ *   而「这个产出对应的文本是什么」在不同地方有不同的答案：
+ *
+ *   · 内容守恒护栏（runner.ts）—— 原本只认字符串 → **护栏完全失效**
+ *   · 聚合工具（tools.ts）—— 只接受字符串 → **润色结果被丢弃**
+ *
+ *   → 两处各写一份、各认一种类型，就是「同类概念、两套实现」的又一次重演
+ *     （第二十八轮刚在 step-ref.ts 上修过一次）。
+ *
+ * ★★★★ 修法：**一处定义，三处复用**：
+ *   ① 内容守恒护栏用它取「产出文本」
+ *   ② 聚合工具用它取「每段的润色后正文」
+ *   ③ 场景作者可以在业务规则里用它做自定义判断
+ *
+ * 【★ 提取顺序是有讲究的】
+ *
+ *   ① **显式指定的文本字段**（`producedTextField`）
+ *      → 场景作者明确说「产出里的哪个字段是正文」时，**优先**用它。
+ *
+ *   ② **常见中文字段名**（润色后正文 / 正文 / 内容 / 文本 / 结果 / 改写后 …）
+ *      → 覆盖绝大多数「模型输出结构化对象」的场景。
+ *
+ *   ③ **对象里唯一的字符串值**
+ *      → 结构未知时的兜底：只有一个字符串字段时，它**必然**是正文。
+ *
+ *   ④ **对象本身当字符串**
+ *      → 产出本来就是字符串时。
+ *
+ *   ★ 顺序 ③ 之前**不能**用「取第一个字符串」：
+ *     `{润色后正文: '...', 改动类型: '语言润色'}` 里
+ *     第一个字符串不一定是正文 —— 字段顺序不该决定语义。
+ *
+ * @param produced 步骤产出
+ * @param producedTextField 场景指定的文本字段名（可选）
+ * @returns 提取到的文本；提取不到返回 null
+ */
+export function extractProducedText(
+  produced: unknown,
+  producedTextField?: string,
+): string | null {
+  // ④ 本身就是字符串
+  if (typeof produced === 'string') return produced
+  if (!produced || typeof produced !== 'object' || Array.isArray(produced)) return null
+
+  const obj = produced as Record<string, unknown>
+
+  // ① 显式指定
+  if (producedTextField) {
+    const v = obj[producedTextField]
+    if (typeof v === 'string') return v
+  }
+
+  // ② 常见中文字段名
+  const COMMON_TEXT_FIELDS = [
+    '润色后正文',
+    '改写后正文',
+    '正文',
+    '内容',
+    '文本',
+    '结果',
+    '改写结果',
+    '润色结果',
+    'text',
+    'content',
+    'body',
+    'output',
+    'result',
+  ]
+  for (const key of COMMON_TEXT_FIELDS) {
+    const v = obj[key]
+    if (typeof v === 'string' && v.trim().length > 0) return v
+  }
+
+  // ③ 唯一的字符串值
+  const stringValues = Object.values(obj).filter(
+    (v): v is string => typeof v === 'string' && v.trim().length > 0,
+  )
+  if (stringValues.length === 1) return stringValues[0]!
+
+  return null
 }

@@ -39,6 +39,7 @@ import { readFileSync, readdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 
 import {
+  base64ToBytes,
   createNodeFileIO,
   createNodeScenarioSource,
   createTauriFileIO,
@@ -394,6 +395,42 @@ section('§5 两个宿主实现遵守同一套接口')
     ['read', 'write', 'size'].every((m) =>
       typeof (nodeIo as never as Record<string, unknown>)[m] === 'function' &&
       typeof (tauriIo as never as Record<string, unknown>)[m] === 'function'))
+
+  // ★★ 第二十九轮：二进制读取（.docx 支持）
+  //
+  // ★ 两个宿主都必须实现 readBinary ——
+  //   只实现一个 = 另一个宿主上 .docx 功能**静默不可用**，
+  //   而用户看到的错误信息会让人以为是文件的问题。
+  check('★★ 两个 FileIO 都实现了 readBinary（.docx 支持）',
+    typeof (nodeIo as never as Record<string, unknown>)['readBinary'] === 'function' &&
+      typeof (tauriIo as never as Record<string, unknown>)['readBinary'] === 'function')
+
+  // ★★ base64 解码必须跨宿主行为一致（纯函数，不依赖 Buffer/atob）
+  {
+    // ★ 12 个 base64 字符 → 9 字节（4 字符 → 3 字节，最后一组补齐）
+    //   'UEsDBAD//3CA' 解出来是 50 4B 03 04 ... 即 ZIP 文件头
+    const b64 = 'UEsDBAD//3CA'
+    const decoded = base64ToBytes(b64)
+    check('★★★ base64 解码不依赖 Buffer / atob（两个宿主行为一致）',
+      decoded.length === 9 && decoded[0] === 0x50 && decoded[1] === 0x4b && decoded[2] === 0x03,
+      `解出 ${decoded.length} 字节: ${Array.from(decoded.slice(0, 4))}`)
+    check('★★ base64 解码对非字母表字符是宽容的（换行/空格）',
+      base64ToBytes('UEsD\nBAD//3CA').length === 9,
+      `实际 ${base64ToBytes('UEsD\nBAD//3CA').length}`)
+  }
+
+  // ★★ Tauri 宿主的 readBinary 必须走 invoke（不能绕过 Rust 的授权检查）
+  {
+    const calls: string[] = []
+    const io2 = createTauriFileIO(async <T,>(cmd: string): Promise<T> => {
+      calls.push(cmd)
+      return { data: 'UEsDBA==', size: 6 } as T
+    })
+    const bin = await io2.readBinary!('/tmp/a.docx')
+    check('★★★ Tauri 的二进制读取走 invoke（落在 Rust 授权检查内）',
+      calls.includes('read_authorized_binary'), calls.join(','))
+    check('★★ Tauri 的二进制读取能拿到字节', bin.length === 6, `实际 ${bin.length}`)
+  }
 
   const nodeSource = createNodeScenarioSource(nodeFs, { resolve: pathResolve }, SCENARIOS_ROOT)
   const tauriSource = createTauriScenarioSource({})

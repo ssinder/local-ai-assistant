@@ -17,6 +17,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
 reqwest = { version = "0.12", features = ["json"], default-features = false }
+# ★ 二进制传输（第二十九轮新增）—— .docx 支持
+#   Rust → 前端传字节用 base64：Uint8Array 走 Tauri IPC 会被
+#   序列化成「对象 + 键名」，十万字节的文档 → 几十万字符的数字数组。
+base64 = "0.22"
 
 [dev-dependencies]
 tempfile = "3"

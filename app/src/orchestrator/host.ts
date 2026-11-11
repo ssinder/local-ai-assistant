@@ -87,6 +87,23 @@ export interface FileIO {
   write(path: string, content: string): Promise<void>
   /** 文件字节数；不存在或不是文件返回 -1 */
   size(path: string): Promise<number>
+  /**
+   * ★★★ 读文件为**二进制** —— 第二十九轮新增（.docx 支持）
+   *
+   * ★★ 为什么必须单独开一个方法，而不能把 `read` 改成返回字节：
+   *   `read` 返回 utf8 字符串，是**文本**语义；
+   *   而 .docx 是 ZIP 二进制，用 utf8 解码会**静默损坏数据**
+   *   （非法字节序列被替换成 U+FFFD，解压必然失败，
+   *     而错误信息会是「zip 损坏」—— 误导用户以为是文件坏了）。
+   *   → 两条通道职责不同，混在一起必然有人用错。
+   *
+   * ★★★ 为什么是**可选**方法而不是必填：
+   *   `FileIO` 被 8 个测试脚本 + 前端共用；
+   *   若设为必填，所有只处理文本的场景都要实现一个用不到的方法，
+   *   → 而「实现了但永远不调用」的死代码比「没有」更糟。
+   *   → 可选 + 调用前显式检查 + 缺失时给出**可操作的**错误信息。
+   */
+  readBinary?(path: string): Promise<Uint8Array>
 }
 
 /**
@@ -141,6 +158,7 @@ export interface LLMTransport {
  */
 export interface NodeFsLike {
   readFile(path: string, enc: 'utf8'): Promise<string>
+  readFile(path: string): Promise<Buffer>
   writeFile(path: string, data: string, enc: 'utf8'): Promise<void>
   mkdir(path: string, opts: { recursive: boolean }): Promise<unknown>
   stat(path: string): Promise<{ isFile(): boolean; size: number }>
@@ -172,6 +190,16 @@ export function createNodeFileIO(fs: NodeFsLike, path: {
       } catch {
         return -1
       }
+    },
+    /**
+     * ★★★ 二进制读取（第二十九轮新增）—— .docx 支持
+     *
+     * ★ Node 的 `readFile(p)` 不带编码参数就返回 Buffer ——
+     *   Buffer 是 Uint8Array 的子类，直接返回即可。
+     */
+    async readBinary(p: string): Promise<Uint8Array> {
+      const buf = await fs.readFile(p)
+      return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
     },
   }
 }
@@ -243,8 +271,58 @@ export function createTauriFileIO(invoke: TauriInvoke): FileIO {
       // ★ Rust 侧的 file_size 命令返回字节数；不存在或无权限时返回 -1
       return invoke<number>('file_size', { path })
     },
+    /**
+     * ★★★ 二进制读取（第二十九轮新增）—— .docx 支持
+     *
+     * ★★ 传输格式是 **base64**，不是 JSON 数组：
+     *   Uint8Array 走 Tauri IPC 会被序列化成「对象 + 键名」，
+     *   十万字节的文档 → 几十万字符的 JSON 数字数组 ——
+     *   既慢又占内存。
+     *   → base64 是 4/3 膨胀的**文本**，对 IPC 友好得多。
+     *
+     * ★ 真正的读取与**授权检查都在 Rust 侧**（permission.rs），
+     *   前端拿不到「读任意路径」的能力。
+     */
+    async readBinary(path: string): Promise<Uint8Array> {
+      const res = await invoke<{ data: string; size: number }>(
+        'read_authorized_binary',
+        { path },
+      )
+      return base64ToBytes(res.data)
+    },
   }
 }
+
+/**
+ * ★ base64 → 字节数组 —— 纯实现，不依赖 Buffer / atob
+ *
+ * ★★ 为什么要自己写：
+ *   - `Buffer` 只存在于 Node，WebView 里没有
+ *   - `atob` 在 Node 18+ 与浏览器里都有，但返回的是**二进制字符串**，
+ *     还得再转一次 —— 两套路径两种行为，容易出岔子。
+ *   → 一处实现，两个宿主行为完全一致。
+ */
+export function base64ToBytes(b64: string): Uint8Array {
+  const clean = (b64 ?? '').replace(/[^A-Za-z0-9+/=]/g, '')
+  const len = clean.length
+  // 每 4 个 base64 字符 → 3 个字节
+  const byteLen = Math.floor((len * 3) / 4)
+  const out = new Uint8Array(byteLen)
+  let p = 0
+  for (let i = 0; i < len; i += 4) {
+    const c0 = B64_CHARS.indexOf(clean[i] ?? '')
+    const c1 = B64_CHARS.indexOf(clean[i + 1] ?? '')
+    const c2 = B64_CHARS.indexOf(clean[i + 2] ?? '')
+    const c3 = B64_CHARS.indexOf(clean[i + 3] ?? '')
+    if (p < byteLen) out[p++] = (c0 << 2) | (c1 >> 4)
+    if (p < byteLen) out[p++] = ((c1 & 15) << 4) | (c2 >> 2)
+    if (p < byteLen) out[p++] = ((c2 & 3) << 6) | c3
+  }
+  return out
+}
+
+/** base64 字符表 */
+const B64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
 
 /**
  * ★ Tauri 版场景包来源 —— 场景包在**构建时**打进前端产物

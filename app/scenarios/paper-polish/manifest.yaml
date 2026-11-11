@@ -25,7 +25,12 @@ backends: [cuda, vulkan, metal, cpu]
 #   论文被截断 = 后半段没被润色 = 用户以为全文都处理过了
 preflight:
   minChars: 200
-  expectExtensions: [".txt", ".md", ".text"]
+  # ★★ 第二十九轮：加入 .docx —— 论文最常见的格式就是 Word
+  #   ★ 注意：这条检查只对**文本路径**生效（readFileTool 的输入预检），
+  #   .docx 走的是二进制解析路径（splitPaperTool 内部分流），
+  #   不经过 readFileTool —— 但扩展名在这里统一声明，
+  #   让场景作者一眼能看出「这个场景接受哪些格式」。
+  expectExtensions: [".txt", ".md", ".text", ".docx"]
   # ★ 关键词只做「全部找不到才警告」—— 论文题材千变万化，
   #   不能像合同那样要求「甲方乙方」这种固定词。
   expectKeywords: ["研究", "方法", "结果", "结论", "分析", "本文"]

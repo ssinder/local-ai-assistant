@@ -30,6 +30,9 @@ fn main() {
             local_ai_assistant_lib::commands::pick_file,
             local_ai_assistant_lib::commands::read_authorized_file,
             local_ai_assistant_lib::commands::write_authorized_file,
+            // ★★ 读二进制文件（第二十九轮新增）—— .docx（ZIP）必须走这条
+            //   走 read_to_string 会把非法 UTF-8 字节替换成 U+FFFD，静默损坏文件
+            local_ai_assistant_lib::commands::read_authorized_binary,
             local_ai_assistant_lib::commands::start_sidecar,
             local_ai_assistant_lib::commands::stop_sidecar,
             local_ai_assistant_lib::commands::sidecar_status,

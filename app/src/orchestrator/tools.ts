@@ -47,7 +47,7 @@ import {
   preflightInput,
   type AcceptanceOptions,
 } from './preflight.ts'
-import type { ScriptTool, ScriptToolContext } from './runner.ts'
+import { extractProducedText, type ScriptTool, type ScriptToolContext } from './runner.ts'
 import { isAbsolute, isWithin, resolve } from './paths.ts'
 import { splitContract, scanContractRules } from './contract-tools.ts'
 // ★ 论文润色（第二十八轮新增）
@@ -63,6 +63,13 @@ import {
   type PaperParagraph,
 } from './paper-tools.ts'
 import { describePaperStats } from './paper-tool-adapters.ts'
+// ★ .docx 支持（第二十九轮新增）
+//
+// ★★★ 为什么 docx 解析器是**独立文件**：
+//   docx-tools.ts 是**纯函数层**（字节 → 段落），不做任何 IO；
+//   而这里的宿主封装要做 IO（读二进制）→ 两者职责不同。
+//   → 与「领域纯函数 / 宿主封装」的既有分层一致。
+import { ensureDocxParser, parseDocx } from './docx-tools.ts'
 
 /**
  * 路径是否在授权目录内。
@@ -448,17 +455,78 @@ export const splitPaperTool: ScriptTool = async (args, ctx) => {
   const path = String(args['path'] ?? '')
   const maxChars = Number(args['maxChars'] ?? 60000)
 
-  // ★ 复用 readFileTool —— 输入预检（空/乱码/截断）全部继承
-  const text = await readFileTool({ path, maxChars }, ctx)
-  if (typeof text !== 'string') {
-    throw new Error(`读取论文文件失败：${path}`)
+  // ★★★ 按扩展名分流（第二十九轮新增）★★★
+  //
+  // ★★ 为什么必须分流，而不能「一律用 readFileTool」：
+  //   .docx 是 **ZIP 二进制**。用 utf8 读会把非法字节序列替换成 U+FFFD ——
+  //   文件被**静默损坏**，随后解压必然失败，
+  //   而错误信息是「zip 损坏」→ 用户会以为是文件坏了，
+  //   实际是我们把它读坏了。
+  //
+  // ★★ 为什么不用「读进来再猜是不是二进制」：
+  //   猜错了就是静默损坏。**按扩展名分流是确定的**。
+  const isDocx = path.toLowerCase().endsWith('.docx')
+  let paragraphs: PaperParagraph[] = []
+  let sourceLabel = path
+
+  if (isDocx) {
+    // ── .docx 路径 ──────────────────────────────
+    // ★ 授权检查与文本路径完全一致（同一套 assertReadable）
+    const abs = assertReadable(path, ctx)
+
+    // ★★ 二进制读是**可选能力** —— 缺失时必须给出可操作的说明，
+    //   而不是「Cannot read property of undefined」
+    if (!ctx.io.readBinary) {
+      throw new Error(
+        `当前环境不支持读取 Word 文件: ${abs}\n` +
+        `  → 这个功能需要应用的完整版本（命令行预览版不支持二进制文件）。\n` +
+        `  → 你可以：① 在 Word 里「另存为 → 纯文本（.txt）」后再试；\n` +
+        `     ② 重新安装完整版本。`,
+      )
+    }
+
+    const bytes = await ctx.io.size(abs)
+    if (bytes === 0) {
+      throw new Error(
+        `Word 文件是空的: ${abs}\n` +
+        `  → 空文件会让后面每一步都「合法地」处理空内容，` +
+        `最后得到一份格式完美但什么都没有的结果。请换一个非空文件。`,
+      )
+    }
+
+    // ★ 载入解压库（动态 import，首次调用时才付出代价）
+    await ensureDocxParser()
+
+    const bin = await ctx.io.readBinary(abs)
+    const docxParas = parseDocx(bin)
+
+    // ★★★ 统一成 PaperParagraph 结构 ——
+    //   这是本轮最重要的架构要求：
+    //   **两条输入路径产出同一种结构**，
+    //   下游（foreach 逐段润色、脚本聚合）零改动。
+    //   → 加一种输入格式不该让整条链路变形。
+    paragraphs = docxParas.map((p) => ({
+      index: p.index,
+      kind: p.kind as PaperParagraph['kind'],
+      body: p.body,
+      offset: 0, // ★ docx 路径没有字符偏移的概念
+      chars: p.chars,
+    }))
+    sourceLabel = `${abs}（Word 文档，已解析出 ${paragraphs.length} 段）`
+  } else {
+    // ── 纯文本路径（.txt / .md）─────────────────
+    // ★ 复用 readFileTool —— 输入预检（空/乱码/截断）全部继承
+    const text = await readFileTool({ path, maxChars }, ctx)
+    if (typeof text !== 'string') {
+      throw new Error(`读取论文文件失败：${path}`)
+    }
+    paragraphs = splitPaper(text)
   }
 
-  const paragraphs = splitPaper(text)
   if (paragraphs.length === 0) {
     throw new Error(
       `论文文件里没有可识别的段落: ${path}\n` +
-      `  → 请确认文件是纯文本论文（.txt / .md），` +
+      `  → 请确认文件是纯文本论文（.txt / .md）或 Word 文档（.docx），` +
       `     而不是扫描件图片或 PDF。`,
     )
   }
@@ -492,6 +560,8 @@ export const splitPaperTool: ScriptTool = async (args, ctx) => {
     bodyParagraphs: bodyParas,
     bodyIndexes: bodyParas.map((p) => p.index),
     notes: describePaperStats(stats),
+    // ★ 输入来源 —— 让下游与日志知道「这份论文是从哪来的、怎么解析的」
+    source: sourceLabel,
   }
 }
 
@@ -533,12 +603,46 @@ export const assemblePaperTool: ScriptTool = async (args) => {
   //   → 先筛出正文段落，再按位置一一对应。
   const bodyParas = paras.filter((p) => p.kind === 'body')
   const map: Record<number, string> = {}
+  let dropped = 0
   for (let i = 0; i < bodyParas.length; i++) {
-    const v = polished[i]
-    if (typeof v !== 'string') continue
+    // ★★★★ 第二十九轮修正：产出**可能是结构化对象** ★★★★
+    //
+    //   ★★★ 这是一个真机实测抓出来的**真实缺陷**：
+    //     原来这里写的是 `if (typeof v !== 'string') continue` ——
+    //     而 foreach 的 body 步骤产出的是**结构化对象**
+    //     （`{润色后正文, 改动类型, 是否涉及数据或引文}`），
+    //     **不是字符串**。
+    //     → 每一段都被 `continue` 跳过 → 聚合结果**全是原文**。
+    //     → 而流程**正常成功**，产出物看起来是完整的论文。
+    //     → 用户以为润色过了，其实一个字都没改。
+    //     ★ 这正是「看起来对但其实错了」的最坏形态。
+    //
+    //   ★★ 修法：用共享的 extractProducedText 取「产出文本」。
+    //     与内容守恒护栏共用同一套提取逻辑 → 不会再有分叉。
+    const v = extractProducedText(polished[i])
+    if (v === null) {
+      dropped++
+      continue
+    }
     const text = v.trim()
-    if (!text) continue
+    if (!text) {
+      dropped++
+      continue
+    }
     map[bodyParas[i]!.index] = text
+  }
+
+  // ★★★ 全部段落都没取到文本 —— 必须报错，不能静默产出原文 ★★★
+  //
+  //   这是本缺陷最危险的地方：如果只是「丢了几段」，用户还能发现；
+  //   如果「全丢了」，产出就是**原文**，看起来完全正常。
+  //   → 所以这里显式检查「正文段落数 > 0 但一段都没落上」。
+  if (bodyParas.length > 0 && Object.keys(map).length === 0) {
+    throw new Error(
+      `聚合时没能从任何一段的润色结果里取到正文（正文共 ${bodyParas.length} 段）。\n` +
+      `  → 这通常说明润色结果的格式与预期不符。\n` +
+      `  → 已中止 —— 不会给你一份「看起来是润色结果、其实是原文」的文件。`,
+    )
   }
 
   const full = assemblePaper(paras, map)
@@ -557,6 +661,17 @@ export const assemblePaperTool: ScriptTool = async (args) => {
       `聚合后丢失了 ${missing.length} 个非正文段落（可能是标题或参考文献）：\n` +
       missing.slice(0, 5).map((m) => `  - ${m}`).join('\n') +
       `\n  → 这通常意味着润色结果与原文段落对不上，请重试。`,
+    )
+  }
+
+  // ★ 部分段落没取到文本时，明确说出来（不静默）
+  if (dropped > 0) {
+    // ★ 注意：这里**不抛错** —— 部分段落失败已经由 foreach 的 onError 语义决定了
+    //   （默认 abort，所以正常流程走到这里时 dropped 必然是 0）。
+    //   → 但若场景配了 keepGoing，就要让用户看见「有 N 段没润色」。
+    ctx?.onProgress?.(
+      `有 ${dropped} 段没有取到润色结果，这些段落保留原文`,
+      `共 ${bodyParas.length} 段正文`,
     )
   }
 
