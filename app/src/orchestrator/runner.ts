@@ -54,6 +54,7 @@ import {
 import type { LLMClient } from './llm.ts'
 import { exceedsCeiling, type ModelTier } from './tier.ts'
 import { isBudgetErrorCode as sharedIsBudgetErrorCode } from './error-codes.ts'
+import { extractProducedText as sharedExtractProducedText } from './produced-text.ts'
 import type { FileIO } from './host.ts'
 import type {
   BranchStep,
@@ -2110,44 +2111,11 @@ export function extractProducedText(
   produced: unknown,
   producedTextField?: string,
 ): string | null {
-  // ④ 本身就是字符串
-  if (typeof produced === 'string') return produced
-  if (!produced || typeof produced !== 'object' || Array.isArray(produced)) return null
-
-  const obj = produced as Record<string, unknown>
-
-  // ① 显式指定
-  if (producedTextField) {
-    const v = obj[producedTextField]
-    if (typeof v === 'string') return v
-  }
-
-  // ② 常见中文字段名
-  const COMMON_TEXT_FIELDS = [
-    '润色后正文',
-    '改写后正文',
-    '正文',
-    '内容',
-    '文本',
-    '结果',
-    '改写结果',
-    '润色结果',
-    'text',
-    'content',
-    'body',
-    'output',
-    'result',
-  ]
-  for (const key of COMMON_TEXT_FIELDS) {
-    const v = obj[key]
-    if (typeof v === 'string' && v.trim().length > 0) return v
-  }
-
-  // ③ 唯一的字符串值
-  const stringValues = Object.values(obj).filter(
-    (v): v is string => typeof v === 'string' && v.trim().length > 0,
-  )
-  if (stringValues.length === 1) return stringValues[0]!
-
-  return null
+  return sharedExtractProducedText(produced, producedTextField)
 }
+
+/**
+ * ★★★ 「产出元信息」也从共享模块取 ——
+ *   护栏、聚合、溯源三者对「产出是什么」的判断必须一致。
+ */
+export { extractChangeMeta } from './produced-text.ts'

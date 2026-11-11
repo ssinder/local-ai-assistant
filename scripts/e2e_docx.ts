@@ -142,6 +142,8 @@ const workdir = mkdtempSync(join(tmpdir(), 'e2e-docx-'))
 const paperPath = join(workdir, '论文.docx')
 writeFileSync(paperPath, makeDocx(DOCX_PARAS))
 const outPath = join(workdir, '润色结果.txt')
+// ★ 改动报告路径（第二十九轮新增）—— 论文场景的附加产出
+const reportPath = join(workdir, '改动报告.txt')
 
 const scenario = await loadScenario('paper-polish', {
   source: nodeScenarioSource(SCENARIOS_ROOT),
@@ -162,7 +164,7 @@ const runner = new Runner({
   tools: BUILTIN_TOOLS,
   io: nodeFileIO(),
   input: { file: paperPath },
-  output: { path: outPath },
+  output: { path: outPath, reportPath },
   grantedPaths: [workdir],
   modelTier: 'small',
   onProgress: (m) => {

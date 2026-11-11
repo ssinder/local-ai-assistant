@@ -190,7 +190,11 @@ async function runProbe(
     tools: { ...BUILTIN_TOOLS, make_items: makeItemsTool },
     io: nodeFileIO(),
     input: { file: inPath },
-    output: { path: outPath },
+    // ★★★ 第二十九轮补充：论文场景新增了「改动报告」导出步骤 ——
+    //   它需要 output.reportPath。
+    //   ★ 注意：这是**测试跟上产品变化**，不是产品缺陷 ——
+    //   「加了新步骤就要更新测试的输入」是常态。
+    output: { path: outPath, reportPath: join(workdir, 'report.txt') },
     grantedPaths: [workdir],
     modelTier: 'small',
     onProgress: (m) => {

@@ -187,9 +187,14 @@ steps:
                 // ★ 只查**数据型**数字：带小数点 / 百分号 / 科学计数法 / 单位的
                 //   → 纯年份（1900-2100 的四位整数）不查，
                 //     否则「2023 年」写成「二〇二三年」会被误伤（学术上没错）。
-                const numRe = /(?:\d+\.\d+|\d+%|\d+e-?\d+|\d+\s*(?:层|倍|万|亿|个|次|人|元|天|小时|分钟|秒|张|轮|批))/gi;
-                const orig = original.match(numRe) || [];
-                const after = polished.match(numRe) || [];
+                //
+                // ★★★★ 第二十九轮修正：这里用**注入的共享函数**，
+                //   而不是自己写一份正则 ——
+                //   改动溯源报告的「这段是否涉及数据」用的是**同一条规则**，
+                //   两边各写一份 → 改一处忘一处 → 数据检查静默失效（R19 的形态）。
+                //   → `extractDataNumbers` 由 manifest-loader 注入到规则作用域。
+                const orig = extractDataNumbers(original);
+                const after = extractDataNumbers(polished);
                 const missing = orig.filter((n) => !after.includes(n));
                 if (missing.length > 0) {
                   return `原文中的数据「${missing.join('、')}」在润色结果里不见了或被改了 —— 数据不能改动`;
@@ -211,7 +216,29 @@ steps:
     permission: none
     output: polished_paper
 
-  # ── 4. 导出（脚本 + 权限确认 + 产出物验收）────────────────
+  # ── 4. 改动溯源报告（脚本，结构性保证）──────────────────
+  #   ★★★ 为什么单独一步、单独一个文件：
+  #     学术写作里「每一处改动都要能解释」是**硬要求** ——
+  #     导师/审稿人问「你这里为什么改了」，你必须答得上来。
+  #
+  #   ★★★ 而模型**已经产出了**改动信息（改动类型 / 是否涉及数据或引文），
+  #     只是聚合时把结构化产出压成了纯文本，**这些信息全丢了**。
+  #     → 这一步把它们**留住**。
+  #
+  #   ★★ 为什么报告不是论文的一部分：
+  #     混进论文正文会破坏论文格式，而且用户要能**单独**核对。
+  #     → 独立的 .txt，用户可以并排对照。
+  - id: change_report
+    type: script
+    tool: build_change_report
+    args:
+      paragraphs: "{{steps.split_paper.value.paragraphs}}"
+      polished: "{{steps.polish_paragraphs.value}}"
+      source: "{{input.file}}"
+    permission: none
+    output: change_report
+
+  # ── 5. 导出（脚本 + 权限确认 + 产出物验收）────────────────
   #   ★★ accept 是第十八轮新增的「产出物验收」配置。
   #     read-after-write 只证明「字节写进去了」，
   #     accept 才证明「内容做对了」。
@@ -223,5 +250,20 @@ steps:
       content: "{{steps.assemble_paper.value}}"
       accept:
         minChars: 100
+    permission: write
+    requiresPermission: true
+
+  # ── 6. 导出改动报告（独立文件）────────────────────────────
+  #   ★★ 与主产物**分开写** —— 两份文件，一个「论文」、一个「改动说明」。
+  #   ★★★ 路径从 output.path 派生（把扩展名换成 .改动报告.txt），
+  #     这样用户不用多点一次、也不用自己起名。
+  - id: export_report
+    type: script
+    tool: write_file
+    args:
+      path: "{{output.reportPath}}"
+      content: "{{steps.change_report.value}}"
+      accept:
+        minChars: 20
     permission: write
     requiresPermission: true

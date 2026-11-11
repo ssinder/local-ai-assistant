@@ -70,6 +70,7 @@ import { describePaperStats } from './paper-tool-adapters.ts'
 //   而这里的宿主封装要做 IO（读二进制）→ 两者职责不同。
 //   → 与「领域纯函数 / 宿主封装」的既有分层一致。
 import { ensureDocxParser, parseDocx } from './docx-tools.ts'
+import { buildChangeRecords, renderChangeReport, type PaperParagraph } from './paper-tools.ts'
 
 /**
  * 路径是否在授权目录内。
@@ -679,6 +680,63 @@ export const assemblePaperTool: ScriptTool = async (args) => {
 }
 
 /**
+ * ★★★★ 逐段改动溯源报告（第二十九轮新增）★★★
+ *
+ * ★★★ 为什么需要这个工具：
+ *   学术写作里「**每一处改动都要能解释**」是硬要求 ——
+ *   导师/审稿人问「你这里为什么改了」，你必须答得上来。
+ *
+ * ★★★ 而模型**其实已经产出了**改动信息：
+ *   `改动类型`（语言润色/语句精简/…）与 `是否涉及数据或引文`。
+ *   → 但聚合时把结构化产出压成了纯文本，**这些信息全丢了**。
+ *   → 这就是「模型辛苦产出的信息白产」—— 不是没做，是做了没留住。
+ *
+ * ★★★ 为什么报告是**独立产出物**，而不是塞进论文正文：
+ *   ① 报告**不是论文的一部分** —— 混进去会破坏论文格式
+ *   ② 用户要能**逐段核对** —— 需要「第 N 段 / 改了什么 / 原文 → 改后」
+ *   ③ 报告可**单独重跑**而不重新调用模型
+ *
+ * ★★ 注意：报告**不含**标题与参考文献（它们根本没被润色，
+ *   出现在报告里只会让人以为「这些也改了」）。
+ */
+export const buildChangeReportTool: ScriptTool = async (args) => {
+  const paragraphs = args['paragraphs']
+  const polished = args['polished']
+  const source = args['source']
+
+  if (!Array.isArray(paragraphs)) {
+    throw new Error(
+      `build_change_report 需要 paragraphs 参数（分块结果），但收到的是 ${typeof paragraphs}`,
+    )
+  }
+  if (!Array.isArray(polished)) {
+    throw new Error(
+      `build_change_report 需要 polished 参数（逐段润色结果数组），但收到的是 ${typeof polished}`,
+    )
+  }
+
+  const paras = paragraphs as PaperParagraph[]
+  // ★★★ 必须与聚合用**同一套**取文本逻辑 ——
+  //   否则会出现「报告说改了、论文里没改」这种「看起来对但其实错了」。
+  //   → buildChangeRecords 内部调用的是 produced-text.ts 的 extractProducedText，
+  //     与 assemblePaperTool 用的是同一个函数。
+  const records = buildChangeRecords(paras, polished)
+
+  let originalChars = 0
+  let polishedChars = 0
+  for (const r of records) {
+    originalChars += r.original.length
+    polishedChars += r.polished.length
+  }
+
+  return renderChangeReport(records, {
+    source: typeof source === 'string' ? source : undefined,
+    originalChars,
+    polishedChars,
+  })
+}
+
+/**
  * ★★★ 标准工具注册表 —— manifest 里的 tool 名对应这里的键
  *
  * ★ 第十九轮的关键变化：**工具本身不再绑定任何 IO 实现**。
@@ -712,4 +770,5 @@ export const BUILTIN_TOOLS: Record<string, ScriptTool> = {
   //   → 这里只做注册，保持 tools.ts 是「通用工具注册表」。
   split_paper: splitPaperTool,
   assemble_paper: assemblePaperTool,
+  build_change_report: buildChangeReportTool,
 }

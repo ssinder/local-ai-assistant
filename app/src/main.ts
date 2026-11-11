@@ -286,6 +286,20 @@ interface ScenarioUiConfig {
   outputFile: string
   /** 结果区里显示的文件名标签 */
   outputLabel: string
+  /**
+   * ★★★ 附加产出文件名（第二十九轮新增）★★★
+   *
+   * ★ 用在哪：论文润色会额外产出一份「改动报告」——
+   *   学术场景里「每一处改动都要能解释」是硬要求，
+   *   用户需要能逐段核对「哪一段改了什么」。
+   *
+   * ★★ 为什么要**独立文件**而不是塞进主产物：
+   *   报告不是论文的一部分，混进去会破坏论文格式；
+   *   而且用户要能把它单独打开、单独转给导师。
+   *
+   * ★ 不需要这个文件的场景 → 留空。
+   */
+  extraOutputFile?: string
 }
 
 const SCENARIOS: ScenarioUiConfig[] = [
@@ -304,6 +318,8 @@ const SCENARIOS: ScenarioUiConfig[] = [
     runLabel: '开始润色',
     outputFile: '论文润色结果.txt',
     outputLabel: '润色完成，结果已保存到：',
+    // ★★★ 改动报告 —— 让用户能逐段核对「改了什么」
+    extraOutputFile: '论文改动报告.txt',
   },
 ]
 
@@ -1114,6 +1130,9 @@ async function runCurrentScenario(): Promise<void> {
     // ★ 输出路径 —— 源文件同目录下的「输出」子目录
     const outDir = `${inputs.sourceDir}/输出`
     const outPath = `${outDir}/${cfg.outputFile}`
+    // ★★★ 附加产出（改动报告）—— 第二十九轮新增
+    //   只有部分场景需要（如论文润色的逐段改动报告）。
+    const extraPath = cfg.extraOutputFile ? `${outDir}/${cfg.extraOutputFile}` : ''
 
     const res = await runScenario({
       scenarioId: cfg.id,
@@ -1122,7 +1141,7 @@ async function runCurrentScenario(): Promise<void> {
       // ★ invoke 传入 —— 桥接层保持零平台依赖
       invoke,
       input: inputs.input,
-      output: { path: outPath },
+      output: { path: outPath, reportPath: extraPath },
       grantedPaths: granted,
       endpoint: ep,
       // ★ 模型档位跟随自动配置的结论 —— 档位决定默认温度与 token 预算
@@ -1143,9 +1162,14 @@ async function runCurrentScenario(): Promise<void> {
     })
 
     if (res.ok) {
+      // ★★★ 有附加产出时，两个路径都要给用户看 ——
+      //   改动报告是「核对」用的，藏起来等于白做。
+      const extraLine = extraPath
+        ? `<br /><span class="result-extra">改动报告：${esc(extraPath)}</span>`
+        : ''
       $('#scenario-result').innerHTML = `
         <div class="result-box">
-          ${esc(cfg.outputLabel)}<br />${esc(outPath)}
+          ${esc(cfg.outputLabel)}<br />${esc(outPath)}${extraLine}
         </div>`
       showMessage(`${cfg.name}完成。`, 'ok')
     } else if (res.degraded?.ok) {

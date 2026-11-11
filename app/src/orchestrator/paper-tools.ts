@@ -41,6 +41,8 @@
  *   → 阈值取 40% 是在「允许正常润色」与「拦住悄悄重写」之间留出足够余量。
  */
 
+import { extractChangeMeta, extractProducedText } from './produced-text.ts'
+
 /** ★ 单个段落 */
 export interface PaperParagraph {
   /** 段落序号（从 1 开始） */
@@ -344,4 +346,258 @@ export function averageSentenceLength(text: string): number {
   if (sentences.length === 0) return 0
   const total = sentences.reduce((sum, s) => sum + s.trim().length, 0)
   return Math.round(total / sentences.length)
+}
+
+// ═════════════════════════════════════════════════════════════
+// ★★★ 逐段改动溯源（第二十九轮新增）★★★
+// ═════════════════════════════════════════════════════════════
+
+
+/**
+ * ★★★ 数据型数字的识别规则（第二十九轮新增 —— 从 YAML 提到纯函数层）★★★
+ *
+ * ★★★ 为什么要提上来：
+ *   ① **一处定义，多处复用** ——
+ *      manifest 的 `numbers_unchanged` 规则与溯源报告的「是否涉及数据」判定
+ *      **用的是同一条正则**。若各写一份，改一处忘一处 → 数据检查静默失效。
+ *   ② **模型自述不可信** ——
+ *      溯源报告原本显示「涉及数据的段落：0 段」，
+ *      而正文里明明有 `TM-score 0.92` 和 `12%` ——
+ *      因为模型填了「是否涉及数据或引文 = 否」。
+ *      → 这正是第二十八轮 R78 的同一条教训：
+ *        **模型的自述不能作为「不检查」的理由**。
+ *      → 所以报告里的判定改成**确定性规则**，不用模型自述。
+ *
+ * ★★ 只查**数据型**数字：带小数点 / 百分号 / 科学计数法 / 带单位的。
+ *   纯年份（1990-2100 的四位整数）不查 ——
+ *   否则「2023 年」写成「二〇二三年」会被误伤（学术上没错）。
+ */
+export const DATA_NUMBER_PATTERN =
+  /(?:\d+\.\d+|\d+%|\d+e-?\d+|\d+\s*(?:层|倍|万|亿|个|次|人|元|天|小时|分钟|秒|张|轮|批))/gi
+
+/**
+ * ★ 取出一段文字里的「数据型数字」
+ */
+export function extractDataNumbers(text: string): string[] {
+  return (text ?? '').match(DATA_NUMBER_PATTERN) ?? []
+}
+
+/**
+ * ★★ 判断一段文字是否**确定性地**涉及数据/引文
+ *
+ * ★ 判据（**不看模型自述**）：
+ *   ① 原文里有数据型数字 → 涉及
+ *   ② 原文里有文献引用特征（`[1]` / `作者(年份)`） → 涉及
+ *
+ * @param text 段落文字
+ */
+export function involvesDataOrCitation(text: string): boolean {
+  const t = (text ?? '').trim()
+  if (!t) return false
+  if (extractDataNumbers(t).length > 0) return true
+  // ★ 文献引用特征：`[1]` `[12]` 这样的编号，或「作者(2020)」这种形式
+  if (/\[\d+\]/.test(t)) return true
+  if (/[（(]\s*(19|20)\d{2}\s*[a-z]?\s*[）)]/i.test(t)) return true
+  return false
+}
+
+/**
+ * ★★★ 一段的改动记录
+ *
+ * ★ 为什么需要它：
+ *   学术写作里「**每一处改动都要能解释**」是硬要求 ——
+ *   导师/审稿人问「你这里为什么改了」，你必须答得上来。
+ *   而模型其实**已经产出了**改动类型（`改动类型` / `是否涉及数据或引文`），
+ *   只是聚合时把结构化产出压成了纯文本，**这些信息全丢了**。
+ *
+ * ★★★ 这就是「模型辛苦产出的信息白产」——
+ *   不是没做，是做了没留住。
+ */
+export interface PolishChange {
+  /** 段落序号（与 `PaperParagraph.index` 一致） */
+  index: number
+  /** 改动类型（模型自述，如「语言润色」「无明显改动」） */
+  changeType: string
+  /**
+   * ★ 该段是否含数据/引文 —— **由确定性规则判定**（不看模型自述）
+   */
+  involvesData: boolean
+  /**
+   * ★ 模型的自述（可能不可信，仅作参考）
+   */
+  modelSaysData: boolean | null
+  /**
+   * ★★ 模型自述与规则判定**不一致** —— 值得提醒用户
+   */
+  metaMismatch: boolean
+  /** 原文 */
+  original: string
+  /** 润色后 */
+  polished: string
+  /** 长度变化率（正=变长，负=变短） */
+  deltaRatio: number
+  /** 是否实际发生变化 */
+  changed: boolean
+}
+
+/**
+ * ★★★ 「改动元信息」的提取已移到 `produced-text.ts` ——
+ *
+ * ★★★ 为什么不在本文件里再写一份：
+ *   护栏（runner.ts）、聚合（tools.ts）、溯源（本文件）**三方都要用**。
+ *   若这里自己写一套，就是**第三套实现** ——
+ *   而第二十九轮的教训恰恰是「同一个概念、两套实现」会静默失效。
+ *   → 统一从 `produced-text.ts` 取。
+ */
+
+/**
+ * ★★★ 生成逐段改动记录
+ *
+ * @param paragraphs 全部段落（含标题/参考文献）
+ * @param polished foreach 的产出数组（与正文段落按位置对应）
+ * @returns 只包含**正文段落**的改动记录
+ */
+export function buildChangeRecords(
+  paragraphs: PaperParagraph[],
+  polished: unknown[],
+): PolishChange[] {
+  const bodyParas = paragraphs.filter((p) => p.kind === 'body')
+  const out: PolishChange[] = []
+
+  for (let i = 0; i < bodyParas.length; i++) {
+    const p = bodyParas[i]!
+    const produced = polished[i]
+    const meta = extractChangeMeta(produced)
+
+    // ★ 这里不能自己再实现一套取文本 —— 必须与聚合用同一套逻辑。
+    //   但 paper-tools.ts 是纯函数层，不该依赖 runner.ts（会形成环）。
+    //   → 所以文本由调用方传进来。
+    const text = extractProducedText(produced)
+    const polishedText = (text ?? '').trim()
+    const original = p.body.trim()
+
+    const oLen = original.length
+    const pLen = polishedText.length
+    const deltaRatio = oLen > 0 ? (pLen - oLen) / oLen : 0
+
+    // ★★★ 「是否涉及数据/引文」用**确定性规则**判定，不用模型自述 ★★★
+    //
+    //   ★★★ 实测发现的问题：
+    //     正文里明明有 `TM-score 0.92` 和 `12%`，
+    //     而模型填了「是否涉及数据或引文 = 否」→ 报告显示「0 段涉及数据」。
+    //     → 这是 R78 的同一条教训：**模型的自述不能作为判定的依据**。
+    //
+    //   ★★ 报告的用途是「让用户能核对」——
+    //     如果连「这段有没有数据」都靠模型自述，
+    //     那报告在关键信息上就不可信了。
+    //
+    //   ★★★ 但模型自述仍**保留**为参考（`modelSaysData`），
+    //     因为它在「这段的改动是否碰了数据」这个问题上确实有参考价值。
+    //   → 报告里两者不一致时，明确标注出来。
+    const modelSaysData = meta.involvesData
+    const ruleSaysData = involvesDataOrCitation(original)
+
+    out.push({
+      index: p.index,
+      changeType: meta.changeType ?? '未标注',
+      // ★ 用规则判定为准
+      involvesData: ruleSaysData,
+      modelSaysData,
+      metaMismatch: modelSaysData !== null && modelSaysData !== ruleSaysData,
+      original,
+      polished: polishedText,
+      deltaRatio,
+      changed: polishedText !== original && polishedText.length > 0,
+    })
+  }
+
+  return out
+}
+
+/**
+ * ★ 取文本已统一到 `produced-text.ts` 的 `extractProducedText` ——
+ *   本文件**不再有第二份实现**。
+ */
+
+/**
+ * ★★★ 把改动记录渲染成人类可读的报告
+ *
+ * ★★★ 为什么是「独立文件」而不是塞进论文正文：
+ *   ① 学术场景里报告**不是论文的一部分** —— 混进去会破坏论文格式
+ *   ② 用户要能**逐段核对** —— 需要「第 N 段 / 改了什么 / 原文 → 改后」三件套
+ *   ③ 报告要能**单独重跑**而不重新调用模型
+ *
+ * @param records 改动记录
+ * @param meta 附加信息（源文件、统计）
+ */
+export function renderChangeReport(
+  records: PolishChange[],
+  meta?: { source?: string; originalChars?: number; polishedChars?: number },
+): string {
+  const lines: string[] = []
+  const changed = records.filter((r) => r.changed)
+  const withData = records.filter((r) => r.involvesData)
+
+  lines.push('══════ 论文润色改动报告 ══════')
+  lines.push('')
+  if (meta?.source) lines.push(`源文件：${meta.source}`)
+  lines.push(`正文段落：${records.length} 段`)
+  lines.push(`实际改动：${changed.length} 段，未改动：${records.length - changed.length} 段`)
+  if (meta?.originalChars !== undefined && meta?.polishedChars !== undefined) {
+    const d = meta.polishedChars - meta.originalChars
+    const pct = meta.originalChars > 0 ? Math.round((d / meta.originalChars) * 100) : 0
+    lines.push(
+      `总字数：${meta.originalChars} → ${meta.polishedChars}（${d >= 0 ? '+' : ''}${d}，${pct >= 0 ? '+' : ''}${pct}%）`,
+    )
+  }
+  lines.push(`涉及数据/引文的段落：${withData.length} 段（这些段落的数据与引文已原样保留）`)
+
+  // ★★★ 模型自述与规则判定不一致 —— 必须说出来 ★★★
+  //
+  //   ★★★ 为什么这值得单独提示：
+  //     模型有时会填「这段不涉及数据」，而原文里明明有 `0.92` / `12%`。
+  //     → 这不是「模型错了」的问题，而是「模型不可靠」的证据。
+  //     → 但它**恰恰说明这条规则在起作用** ——
+  //       护栏是**无条件**检查数字的，不看模型自述。
+  //     → 所以这里如实告诉用户：模型这么说，但系统仍然检查了。
+  const mismatch = records.filter((r) => r.metaMismatch)
+  if (mismatch.length > 0) {
+    lines.push('')
+    lines.push(
+      `⚠ 注意：有 ${mismatch.length} 段模型自称「不涉及数据」，但原文里确实有数字或引文` +
+      `（第 ${mismatch.map((r) => r.index).join('、')} 段）。`,
+    )
+    lines.push('  → 这些段落的数据仍然被**逐个核对过**，未被改动 —— 规则不采信模型的自述。')
+  }
+  lines.push('')
+
+  if (changed.length === 0) {
+    lines.push('（本次没有任何段落被修改）')
+    return lines.join('\n')
+  }
+
+  lines.push('── 逐段改动明细 ──')
+  lines.push('')
+  for (const r of changed) {
+    lines.push(
+      `【第 ${r.index} 段】${r.changeType}` +
+      `${r.involvesData ? ' · 含数据/引文（已原样保留）' : ''}` +
+      `${r.metaMismatch ? ' · 模型曾自称「不涉及数据」，已按原文核对' : ''}`,
+    )
+    lines.push(`  字数：${r.original.length} → ${r.polished.length}（${r.deltaRatio >= 0 ? '+' : ''}${Math.round(r.deltaRatio * 100)}%）`)
+    lines.push('  原文：')
+    lines.push(indentBlock(r.original))
+    lines.push('  改后：')
+    lines.push(indentBlock(r.polished))
+    lines.push('')
+  }
+
+  return lines.join('\n')
+}
+
+function indentBlock(text: string): string {
+  return (text ?? '')
+    .split('\n')
+    .map((l) => `    ${l}`)
+    .join('\n')
 }

@@ -102,3 +102,82 @@ if (typeof produced !== 'string') return null
 
 两处都改为用 `extractProducedText()`，并新增「产出确实被改过」断言
 （长度守恒**不能**区分「改得对」与「一个字都没改」—— 后者也满足守恒）。
+
+---
+
+# 第二十九轮（续）：逐段改动溯源报告
+
+## 一句话
+
+论文场景现在除了润色后的论文，还会产出一份**改动报告** —— 逐段列出「哪一段改了什么、原文、改后、改动类型、字数变化」。
+
+## 为什么这是学术场景的硬要求
+
+「每一处改动都要能解释」—— 导师/审稿人问「你这里为什么改了」，必须答得上来。
+
+## ★★★★ 「模型已经产出了，只是没留住」
+
+schema 里本来就有 `改动类型` / `是否涉及数据或引文`，模型也真的填了 →
+但聚合时把结构化产出压成纯文本 → **两个字段全丢**。
+
+与本轮前半段的两个缺陷同源（都是「结构化产出被降维成字符串」），但形态不同：
+**不是做错了，是做对了但没留下**。
+
+## 设计决策：报告是独立产出物
+
+- ❌ 塞进论文正文 → 破坏论文格式
+- ❌ 只在界面显示 → 用户不能单独转给导师
+- ✅ 独立文件 → 两个并列，用户可对照
+
+新增工具 `build_change_report` + manifest 两个步骤（`change_report` / `export_report`）。
+前端 `ScenarioUiConfig.extraOutputFile` 承载附加产出路径。
+
+## ★★★★★ 又一次「同类概念、两套实现」—— 当场重犯
+
+实现时在 `paper-tools.ts` 里又写了一份取文本逻辑 = 本轮刚批评过的错误。
+
+修法：抽出**零依赖**的 `app/src/orchestrator/produced-text.ts`，三方共用：
+- `runner.ts`（护栏）
+- `tools.ts`（聚合）
+- `paper-tools.ts`（溯源）
+
+★ 为什么不放 `runner.ts`：它是编排层，`paper-tools.ts` 是纯函数层（0 IO）。
+后者从前者取函数 → 循环依赖 + 破坏纯函数层可独立测试。
+
+## ★★★★ 「模型自述不可信」再次应验
+
+第一次生成的报告显示「涉及数据的段落：0 段」，而正文明明有 `TM-score 0.92` 和 `12%` ——
+因为模型填了「是否涉及数据或引文 = 否」。
+
+修法：判定改用**确定性规则**（`involvesDataOrCitation`：数据型数字 + 引文特征），
+模型自述降级为参考；两者不一致时**在报告里明说**。
+
+★ 这个提示反而证明护栏在起作用 —— 数字检查是**无条件**的。
+
+## ★★★★ YAML 规则也能复用共享定义
+
+业务规则用 `new Function` 编译 → **不能 import** → 正则会变成两份实现。
+
+修法：给 `compileRule` 注入 `RULE_SCOPE`，YAML 里调 `extractDataNumbers(...)`。
+
+★ 用**解构**不用 `with`：`with` 在严格模式非法，
+`new Function` 的严格性取决于函数体 → 加一句 `'use strict'` 就会让**所有规则集体失效**。
+
+## 白名单机制正确地拦住了我
+
+新增 `build_change_report` 后第一次跑真机 e2e 直接失败：
+「步骤「change_report」使用的工具「build_change_report」有外网访问能力」
+→ 登记进 `TOOL_NETWORK_SCOPE`（白名单语义：忘了登记 = 默认不安全 = 会被拦住）。
+
+## 新增测试
+
+- `scripts/test_change_report.ts`（40 项）
+- `scripts/test_foreach_guard.ts`（29 项）
+- e2e_paper 增加「④.5 改动溯源报告」章节（10 项）
+
+## 验证状态（本轮续）
+
+- ✅ 25 组测试全绿
+- ✅ 真机 e2e：e2e_paper 39/39（含报告）、e2e_docx 22/22、e2e_paper_negative 21/21
+- ✅ `cargo test --lib` 150 passed
+- ✅ vite build + typecheck 全过

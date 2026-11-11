@@ -23,7 +23,7 @@
  * ★ 不 mock 任何东西。真实 llama-server、真实模型、真实文件。
  */
 
-import { readFileSync, writeFileSync, mkdtempSync } from 'node:fs'
+import { readFileSync, writeFileSync, mkdtempSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
@@ -127,11 +127,19 @@ async function runPaper(): Promise<{
   lengthRatios: number[]
   /** ★ foreach 的逐项产出（用于验证「每一段都落地了」） */
   polishedItems: unknown[]
+  /** ★ 改动报告路径（第二十九轮新增） */
+  reportPath: string
+  /** ★ 改动报告是否存在 */
+  reportExists: boolean
+  /** ★ 改动报告内容 */
+  reportText: string
 }> {
   const workdir = mkdtempSync(join(tmpdir(), 'e2e-paper-'))
   const paperPath = join(workdir, 'paper.txt')
   writeFileSync(paperPath, SAMPLE_PAPER, 'utf8')
   const outPath = join(workdir, '润色结果.txt')
+  // ★ 改动报告路径（第二十九轮新增）—— 论文场景的附加产出
+  const reportPath = join(workdir, '改动报告.txt')
 
   const scenario = await loadScenario('paper-polish', {
     source: nodeScenarioSource(SCENARIOS_ROOT),
@@ -152,7 +160,7 @@ async function runPaper(): Promise<{
     tools: BUILTIN_TOOLS,
     io: nodeFileIO(),
     input: { file: paperPath },
-    output: { path: outPath },
+    output: { path: outPath, reportPath },
     grantedPaths: [workdir],
     modelTier: 'small',
     onProgress: (m) => {
@@ -184,6 +192,15 @@ async function runPaper(): Promise<{
     events,
     outPath,
     outText,
+    reportPath,
+    reportExists: existsSync(reportPath),
+    reportText: (() => {
+      try {
+        return readFileSync(reportPath, 'utf8')
+      } catch {
+        return ''
+      }
+    })(),
     error: res.error?.message,
     usage: res.usage,
     polishedCount: polished.length,
@@ -324,6 +341,37 @@ if (r.ok) {
   check('★ 分块步骤被执行', r.executed.includes('split_paper'))
   check('★ 聚合步骤被执行', r.executed.includes('assemble_paper'))
   check('★ 导出步骤被执行', r.executed.includes('export'))
+
+  // ★★★ 改动溯源报告（第二十九轮新增）★★★
+  section('④.5 改动溯源报告（学术场景的硬要求）')
+
+  check('★★★ 改动报告步骤被执行', r.executed.includes('change_report'))
+  check('★★★ 改动报告导出步骤被执行', r.executed.includes('export_report'))
+  check('★★★ 改动报告文件存在', r.reportExists, `路径 ${r.reportPath}`)
+  check('★★★ 改动报告非空', r.reportText.length > 0, `长度 ${r.reportText.length}`)
+
+  if (r.reportText.length > 0) {
+    check('★★ 报告有标题', r.reportText.includes('论文润色改动报告'))
+    check('★★ 报告说明了改了几段', /实际改动：\d+ 段/.test(r.reportText), '没找到「实际改动：N 段」')
+    check('★★★ 报告列出了改动明细', r.reportText.includes('原文：') && r.reportText.includes('改后：'))
+    check('★★ 报告标出了改动类型', /【第 \d+ 段】/.test(r.reportText), '没找到逐段标题')
+    // ★★★ 关键：报告里出现的原文必须是**真的原文**（不能编造）
+    check(
+      '★★★ 报告里的原文来自真实原文（不是编造的）',
+      r.reportText.includes('TM-score 达到了 0.92') ||
+        r.reportText.includes('TM-score 达到 0.92'),
+      '没找到原文中含 TM-score 的句子',
+    )
+    // ★★★ 报告不能包含标题/参考文献（它们没被润色）
+    check(
+      '★★★ 报告不含标题（标题没被润色，不该出现在报告里）',
+      !r.reportText.includes('# 基于深度学习的蛋白质结构预测方法研究'),
+    )
+    check(
+      '★★★ 报告不含参考文献条目',
+      !r.reportText.includes('AlphaFold2'),
+    )
+  }
 
   section('⑤ 用量与可观测性')
 

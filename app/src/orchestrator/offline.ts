@@ -267,6 +267,11 @@ export const TOOL_NETWORK_SCOPE: Record<string, ToolNetworkScope> = {
   // ★ 必须显式登记 —— 白名单语义下「忘了登记 = 默认不安全 = 会被拦住」。
   split_paper: 'none',
   assemble_paper: 'none',
+  // ★ 改动溯源报告（第二十九轮新增）—— 纯本地文本处理，不碰网络
+  // ★ 必须显式登记 —— 白名单语义下「忘了登记 = 默认不安全 = 会被拦住」。
+  // ★ 这次登记是被真机 e2e **逼出来的**：没登记 → 场景加载直接失败。
+  // ★ 这正是白名单语义的价值：新增工具不可能「偷偷联网」。
+  build_change_report: 'none',
   // ★ 明确标注：这些工具连本机也是不允许的
   http_get: 'network',
   http_post: 'network',

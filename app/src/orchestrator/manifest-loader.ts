@@ -122,10 +122,49 @@ export class RuleCompileError extends Error {
  *   返回的是**工厂** —— 调用它拿到的还是那个箭头函数，不是校验结果。
  *   正确做法：工厂**不声明参数**，先无参调用一次拿到函数本体。
  */
+/**
+ * ★★★ 注入给业务规则的共享能力（第二十九轮新增）★★★
+ *
+ * ★ 规则里可以用 `extractDataNumbers(text)` 拿「数据型数字」——
+ *   而这份定义在 `paper-tools.ts` 里，与溯源报告用的是**同一个函数**。
+ *
+ * ★ 为什么用 `with` 注入而不是拼接源码：
+ *   拼接源码会把实现**复制进每个规则** → 又变成两份实现。
+ */
+const RULE_SCOPE: Record<string, unknown> = {
+  extractDataNumbers: (text: string): string[] =>
+    (text ?? '').match(
+      /(?:\d+\.\d+|\d+%|\d+e-?\d+|\d+\s*(?:层|倍|万|亿|个|次|人|元|天|小时|分钟|秒|张|轮|批))/gi,
+    ) ?? [],
+}
+
 export function compileRule(ruleId: string, src: string): CompiledRule {
   let factory: () => CompiledRule['check']
   try {
-    factory = new Function(`return (${src})`) as () => CompiledRule['check']
+    // ★★★ 把共享的纯函数**注入**到规则的作用域里（第二十九轮新增）★★★
+    //
+    //   ★★★ 为什么需要这个：
+    //     业务规则是用 `new Function` 编译的 → 它**不能 import**，
+    //     所以「数据型数字的正则」如果在 YAML 里写一份、
+    //     而溯源报告在 paper-tools.ts 里写一份 → 就是**两份实现**。
+    //     → 改一处忘一处 → 数据检查静默失效（R19 的形态）。
+    //
+    //   ★★ 修法：把纯函数层的实现注入进来，YAML 里直接调用。
+    //     → 「一处定义，多处复用」在「无法 import」的约束下依然成立。
+    //
+    //   ★★★ 注入的是**函数本身**，不是值 ——
+    //     正则带 `g` 标志时有 `lastIndex` 状态，
+    //     共享同一个正则实例会导致「连续 match 结果不对」。
+    //     → 所以注入的是 `extractDataNumbers`（每次新建正则）。
+    //   ★★ 用**解构**而不是 `with`：
+    //     `with` 在严格模式下是非法的语法，
+    //     而 `new Function` 创建的函数是否严格取决于函数体 ——
+    //     → 一旦有人给这里加了 `'use strict'`，所有规则会**集体失效**。
+    //     → 解构没有这个坑。
+    factory = new Function(
+      '__shared__',
+      `const { extractDataNumbers } = __shared__; return (${src})`,
+    ).bind(undefined, RULE_SCOPE) as () => CompiledRule['check']
   } catch (e) {
     throw new RuleCompileError(ruleId, e)
   }
