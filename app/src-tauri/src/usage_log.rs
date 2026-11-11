@@ -179,6 +179,59 @@ pub struct UsageSummary {
     pub avg_steps: f64,
     /// 平均耗时（毫秒）
     pub avg_latency_ms: f64,
+    /// ★★★ 按场景分组的统计
+    ///
+    /// ★★★ 为什么需要分组：
+    ///   全局汇总是**混在一起**的 ——
+    ///   「平均每次成功烧 8000 token」这个数字对谁都没用：
+    ///   - 简历改写天生就便宜（一段文本、一次模型调用）
+    ///   - 论文润色天生就贵（逐段调用，调用次数与段落数成正比）
+    ///   → 混在一起的均值**同时掩盖了两个场景的真相**：
+    ///     看不出「哪个场景贵」，也看不出「哪个场景的预算配得不对」。
+    ///
+    /// ★★★ 分组后能回答的问题：
+    ///   - 「论文润色每次平均烧多少？」→ 该配多少预算
+    ///   - 「哪个场景成功率低？」→ 校验是不是太严
+    ///   - 「哪个场景撞预算最多？」→ 预算配低了还是场景本身太重
+    ///
+    /// ★★ 隐私：场景 id 是**产品常量**（resume-rewrite / paper-polish …），
+    ///   不含用户信息 → 可以分组。
+    ///
+    /// ★★★ `#[serde(default)]` —— 向后兼容的关键：
+    ///   `#[derive(Default)]` **只影响 `Default::default()`，不影响反序列化**。
+    ///   没有这一行的话，读一份**旧版本写出来的**汇总 JSON
+    ///   （没有 `byScenario` 字段）会直接报错：
+    ///   `missing field 'byScenario'`。
+    ///   → 用户升级后，之前缓存的统计就读不出来了。
+    #[serde(default)]
+    pub by_scenario: Vec<ScenarioUsage>,
+}
+
+/// ★★★ 单个场景的用量统计
+///
+/// ★ 为什么单独一个结构体而不是 `HashMap<String, ...>`：
+///   - `HashMap` 的序列化顺序不确定 → 每次读回顺序都不一样
+///     → 界面上的列表会**跳动**，用户以为数据在变
+///   - `Vec` + 显式排序 → 顺序**稳定可复现**
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ScenarioUsage {
+    /// 场景 id（产品常量）
+    pub scenario_id: String,
+    /// 该场景的运行次数
+    pub runs: i64,
+    /// 成功次数
+    pub successful_runs: i64,
+    /// 撞预算次数
+    pub budget_hits: i64,
+    /// 降级交付次数
+    pub degraded_runs: i64,
+    /// 成功任务的平均 token 消耗
+    pub avg_tokens_per_success: f64,
+    /// 平均耗时（毫秒）
+    pub avg_latency_ms: f64,
+    /// 平均步骤数
+    pub avg_steps: f64,
 }
 
 /// ★★★ 用量日志的存放位置
@@ -311,8 +364,65 @@ impl UsageLog {
             p95_retries: percentile(&all_retries, 95),
             avg_steps: sum_steps as f64 / total_runs as f64,
             avg_latency_ms: sum_latency as f64 / total_runs as f64,
+            by_scenario: summarize_by_scenario(records),
         }
     }
+}
+
+/// ★★★ 按场景分组的统计
+///
+/// ★★★ 为什么**口径必须与全局完全一致**：
+///   如果分组的「撞预算」用另一套判定，
+///   用户会看到「全局撞预算 3 次，论文润色 0 次」这种自相矛盾的数字。
+///   → 直接复用 `is_budget_code`，不另写一套。
+///
+/// ★★ 为什么排序：
+///   - 先按**运行次数降序**（最常用的场景排前面）
+///   - 次数相同按**场景 id 升序**（保证稳定 —— 同一次运行读两次顺序必须一样）
+fn summarize_by_scenario(records: &[UsageRecord]) -> Vec<ScenarioUsage> {
+    use std::collections::BTreeMap;
+
+    // ★ 用 BTreeMap 收集 —— 它保证 key 有序 → 输出顺序天然稳定
+    let mut groups: BTreeMap<&str, Vec<&UsageRecord>> = BTreeMap::new();
+    for r in records {
+        groups.entry(r.scenario_id.as_str()).or_default().push(r);
+    }
+
+    let mut out: Vec<ScenarioUsage> = groups
+        .into_iter()
+        .map(|(scenario_id, rs)| {
+            let runs = rs.len() as i64;
+            let successful: Vec<&&UsageRecord> = rs.iter().filter(|r| r.ok).collect();
+            let successful_runs = successful.len() as i64;
+            let sum_tokens: i64 = successful.iter().map(|r| r.tokens).sum();
+            let sum_latency: i64 = rs.iter().map(|r| r.latency_ms).sum();
+            let sum_steps: i64 = rs.iter().map(|r| r.steps).sum();
+
+            ScenarioUsage {
+                scenario_id: scenario_id.to_string(),
+                runs,
+                successful_runs,
+                // ★ 与全局口径一致：同一张白名单
+                budget_hits: rs.iter().filter(|r| is_budget_code(&r.error_code)).count() as i64,
+                degraded_runs: rs.iter().filter(|r| r.degraded).count() as i64,
+                avg_tokens_per_success: if successful_runs > 0 {
+                    sum_tokens as f64 / successful_runs as f64
+                } else {
+                    0.0
+                },
+                avg_latency_ms: sum_latency as f64 / runs as f64,
+                avg_steps: sum_steps as f64 / runs as f64,
+            }
+        })
+        .collect();
+
+    // ★ 运行次数降序；次数相同按 id 升序（保证顺序稳定可复现）
+    out.sort_by(|a, b| {
+        b.runs
+            .cmp(&a.runs)
+            .then_with(|| a.scenario_id.cmp(&b.scenario_id))
+    });
+    out
 }
 
 /// ★★★ 百分位数（线性插值法）
@@ -478,6 +588,225 @@ mod tests {
         assert_eq!(s.avg_tokens_per_success, 0.0);
     }
 
+    // ─────────────────────────────────────────────────────────
+    // ★★★ 按场景分组统计（第三十一轮）
+    // ─────────────────────────────────────────────────────────
+
+    /// 造一条**指定场景**的记录
+    fn rec_of(
+        scenario_id: &str,
+        ok: bool,
+        code: &str,
+        degraded: bool,
+        tokens: i64,
+        steps: i64,
+        latency: i64,
+    ) -> UsageRecord {
+        let mut per = BTreeMap::new();
+        per.insert("read_file".to_string(), 1);
+        UsageRecord::new(
+            scenario_id,
+            "small",
+            ok,
+            code,
+            degraded,
+            tokens,
+            tokens / 2,
+            tokens - tokens / 2,
+            steps,
+            3,
+            0,
+            4,
+            latency,
+            per,
+        )
+    }
+
+    #[test]
+    fn by_scenario_is_empty_when_no_records() {
+        let s = UsageLog::summarize(&[]);
+        assert!(s.by_scenario.is_empty(), "没有记录就不该有分组");
+    }
+
+    #[test]
+    fn by_scenario_groups_records_correctly() {
+        let recs = vec![
+            rec_of("resume-rewrite", true, "", false, 1000, 4, 500),
+            rec_of("resume-rewrite", false, "VALIDATION_FAILED", false, 3000, 6, 700),
+            rec_of("paper-polish", true, "", false, 20000, 40, 9000),
+            rec_of("paper-polish", true, "", false, 30000, 50, 11000),
+        ];
+        let s = UsageLog::summarize(&recs);
+
+        assert_eq!(s.by_scenario.len(), 2, "两个场景 → 两个分组");
+
+        // ★ 运行次数降序：paper-polish(2) 与 resume-rewrite(2) 次数相同
+        //   → 按 id 升序，paper-polish 在前
+        let first = &s.by_scenario[0];
+        let second = &s.by_scenario[1];
+        assert_eq!(first.scenario_id, "paper-polish");
+        assert_eq!(second.scenario_id, "resume-rewrite");
+
+        assert_eq!(first.runs, 2);
+        assert_eq!(first.successful_runs, 2);
+        // (20000 + 30000) / 2 = 25000
+        assert_eq!(first.avg_tokens_per_success, 25000.0);
+        // (9000 + 11000) / 2 = 10000
+        assert_eq!(first.avg_latency_ms, 10000.0);
+        // (40 + 50) / 2 = 45
+        assert_eq!(first.avg_steps, 45.0);
+
+        assert_eq!(second.runs, 2);
+        assert_eq!(second.successful_runs, 1);
+        // 只算**成功**那次的 token：1000
+        assert_eq!(second.avg_tokens_per_success, 1000.0);
+    }
+
+    #[test]
+    fn by_scenario_budget_hits_use_same_whitelist_as_global() {
+        let recs = vec![
+            rec_of("paper-polish", false, "BUDGET_TOKEN_EXCEEDED", false, 9999, 60, 12000),
+            rec_of("paper-polish", false, "VALIDATION_FAILED", false, 111, 6, 700),
+            rec_of("resume-rewrite", false, "BUDGET_STEPS_EXCEEDED", false, 222, 60, 900),
+        ];
+        let s = UsageLog::summarize(&recs);
+
+        // ★★★ 全局与分组的撞预算次数必须能对上 ——
+        //   否则用户会看到「全局 2 次，论文润色 0 次」这种自相矛盾的数字。
+        let global_budget = s.budget_hits;
+        let grouped_budget: i64 = s.by_scenario.iter().map(|g| g.budget_hits).sum();
+        assert_eq!(
+            global_budget, grouped_budget,
+            "分组的撞预算次数之和必须等于全局值"
+        );
+        assert_eq!(global_budget, 2);
+
+        let paper = s.by_scenario.iter().find(|g| g.scenario_id == "paper-polish").unwrap();
+        assert_eq!(paper.budget_hits, 1, "只有 BUDGET_TOKEN_EXCEEDED 那次算撞预算");
+    }
+
+    #[test]
+    fn by_scenario_degraded_runs_counted() {
+        let recs = vec![
+            rec_of("paper-polish", false, "BUDGET_TOKEN_EXCEEDED", true, 5000, 30, 8000),
+            rec_of("paper-polish", true, "", false, 6000, 31, 9000),
+        ];
+        let s = UsageLog::summarize(&recs);
+        let paper = &s.by_scenario[0];
+        assert_eq!(paper.degraded_runs, 1);
+        // ★ 降级交付的记录 ok=false → 不计入成功数
+        assert_eq!(paper.successful_runs, 1);
+    }
+
+    #[test]
+    fn by_scenario_order_is_stable_across_calls() {
+        let recs = vec![
+            rec_of("contract-review", true, "", false, 100, 2, 100),
+            rec_of("paper-polish", true, "", false, 100, 2, 100),
+            rec_of("resume-rewrite", true, "", false, 100, 2, 100),
+        ];
+        // ★★★ 同一份数据读两次，顺序必须完全一样 ——
+        //   否则界面上的列表会跳动，用户以为数据在变。
+        let a = UsageLog::summarize(&recs).by_scenario;
+        let b = UsageLog::summarize(&recs).by_scenario;
+        assert_eq!(a, b, "两次统计的分组顺序必须一致");
+
+        // 次数相同 → 按 id 升序
+        let ids: Vec<&str> = a.iter().map(|g| g.scenario_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["contract-review", "paper-polish", "resume-rewrite"]
+        );
+    }
+
+    #[test]
+    fn by_scenario_totals_match_global() {
+        let recs = vec![
+            rec_of("a", true, "", false, 1000, 4, 500),
+            rec_of("a", false, "X", false, 2000, 6, 700),
+            rec_of("b", true, "", false, 3000, 8, 900),
+        ];
+        let s = UsageLog::summarize(&recs);
+
+        let sum_runs: i64 = s.by_scenario.iter().map(|g| g.runs).sum();
+        assert_eq!(sum_runs, s.total_runs, "分组运行次数之和 = 全局运行次数");
+
+        let sum_success: i64 = s.by_scenario.iter().map(|g| g.successful_runs).sum();
+        assert_eq!(sum_success, s.successful_runs);
+    }
+
+    #[test]
+    fn by_scenario_all_failed_has_zero_avg_tokens() {
+        // ★★★ 全失败时不能除以 0 —— 否则是 NaN，序列化到 JSON 会变成 null
+        let recs = vec![rec_of("x", false, "VALIDATION_FAILED", false, 100, 2, 300)];
+        let s = UsageLog::summarize(&recs);
+        let g = &s.by_scenario[0];
+        assert_eq!(g.successful_runs, 0);
+        assert_eq!(g.avg_tokens_per_success, 0.0);
+        assert!(!g.avg_tokens_per_success.is_nan());
+    }
+
+    /// ★★★ 旧版本的汇总 JSON（没有 byScenario）必须仍能读出来
+    ///
+    /// ★★ 为什么这条重要：
+    ///   `#[derive(Default)]` **只影响 `Default::default()`**，
+    ///   对 `Deserialize` 完全没有作用 ——
+    ///   少了 `#[serde(default)]`，读旧数据会直接 `missing field` 报错。
+    ///   → 用户升级后，之前缓存的统计就读不出来 = 功能倒退。
+    #[test]
+    fn summary_deserializes_legacy_json_without_by_scenario() {
+        // ★ 这份 JSON 就是**旧版本**写出来的形状（11 个字段，没有 byScenario）
+        let legacy = r#"{
+            "totalRuns": 3,
+            "successfulRuns": 2,
+            "budgetHits": 1,
+            "degradedRuns": 0,
+            "avgTokensPerSuccess": 1500.0,
+            "p50Tokens": 1200,
+            "p95Tokens": 1800,
+            "p50Retries": 0,
+            "p95Retries": 1,
+            "avgSteps": 5.0,
+            "avgLatencyMs": 800.0
+        }"#;
+
+        let s: UsageSummary = serde_json::from_str(legacy).expect("旧数据必须能读出来");
+        assert_eq!(s.total_runs, 3);
+        assert_eq!(s.successful_runs, 2);
+        assert_eq!(s.budget_hits, 1);
+        assert!(s.by_scenario.is_empty(), "旧数据没有分组 → 分组为空");
+    }
+
+    /// ★★★ 新版本写出来的 JSON 必须能读回（往返一致），且字段名是 camelCase
+    #[test]
+    fn summary_roundtrip_preserves_by_scenario() {
+        let recs = vec![
+            rec_of("paper-polish", true, "", false, 20000, 40, 9000),
+            rec_of("resume-rewrite", true, "", false, 1000, 4, 500),
+        ];
+        let s = UsageLog::summarize(&recs);
+        let json = serde_json::to_string(&s).unwrap();
+        let back: UsageSummary = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, s, "汇总往返必须一致");
+
+        // ★ 字段名必须是 camelCase —— 前端按这个名字读
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!(v.get("byScenario").is_some(), "序列化后必须叫 byScenario");
+        let first = &v["byScenario"][0];
+        for key in [
+            "scenarioId",
+            "runs",
+            "successfulRuns",
+            "budgetHits",
+            "degradedRuns",
+            "avgTokensPerSuccess",
+            "avgLatencyMs",
+            "avgSteps",
+        ] {
+            assert!(first.get(key).is_some(), "分组里必须有字段 {key}");
+        }
+    }
+
     /// ★★★ 隐私红线：记录里不能出现用户内容
     ///
     /// ★★★ 为什么不用「JSON 全文搜索子串」来断言：
@@ -581,6 +910,102 @@ mod tests {
         sh.sort();
 
         assert_eq!(local, sh, "Rust BUDGET_CODES 与共享表 budgetCodes 不一致");
+    }
+
+    // ─────────────────────────────────────────────────────────
+    // ★★★ 跨语言字段契约（第三十一轮）
+    // ─────────────────────────────────────────────────────────
+
+    /// ★★★ 共享的字段契约表
+    ///
+    /// ★ 与 `error-codes.json` 同范式：**一份表，两边读同一份字节**。
+    #[cfg(test)]
+    const SHARED_USAGE_SHAPE_JSON: &str =
+        include_str!("../../src/orchestrator/usage-shape.json");
+
+    /// 取契约表里的一个字段名数组
+    fn shape_field_names(raw: &serde_json::Value, key: &str) -> Vec<String> {
+        raw[key]
+            .as_array()
+            .unwrap_or_else(|| panic!("契约表缺 {key} 数组"))
+            .iter()
+            .map(|v| v.as_str().unwrap_or_default().to_string())
+            .collect()
+    }
+
+    /// ★★★ Rust 序列化出的字段名必须与契约表**完全一致**
+    ///
+    /// ★★★ 为什么这道闸重要：
+    ///   TS 侧的 `UsageSummary` 是手写 interface，Rust 侧是手写 struct。
+    ///   两边各写一份 → 字段改名时**必然漂移**。
+    ///   而漂移的后果特别隐蔽：
+    ///     前端读 `s.avgTokensPerSuccess` 拿到 undefined →
+    ///     界面显示「NaN」或空白 → **不会让任何测试变红**。
+    ///   → 用一份共享表把两边的字段名锁死。
+    #[test]
+    fn serialized_field_names_match_shared_contract() {
+        let raw: serde_json::Value =
+            serde_json::from_str(SHARED_USAGE_SHAPE_JSON).expect("用量契约表解析失败");
+
+        // ── ① UsageSummary 的顶层字段 ──
+        let recs = vec![rec_of("paper-polish", true, "", false, 20000, 40, 9000)];
+        let s = UsageLog::summarize(&recs);
+        let json = serde_json::to_value(&s).unwrap();
+        let obj = json.as_object().expect("汇总应序列化为对象");
+
+        let mut actual: Vec<String> = obj.keys().cloned().collect();
+        let mut expected = shape_field_names(&raw, "usageSummary");
+        actual.sort();
+        expected.sort();
+
+        assert_eq!(
+            actual, expected,
+            "UsageSummary 的字段集合与契约表不一致\n  实际：{:?}\n  契约：{:?}",
+            actual, expected
+        );
+
+        // ── ② ScenarioUsage 的字段 ──
+        let g = &s.by_scenario[0];
+        let gjson = serde_json::to_value(g).unwrap();
+        let gobj = gjson.as_object().expect("分组应序列化为对象");
+
+        let mut gactual: Vec<String> = gobj.keys().cloned().collect();
+        let mut gexpected = shape_field_names(&raw, "scenarioUsage");
+        gactual.sort();
+        gexpected.sort();
+
+        assert_eq!(
+            gactual, gexpected,
+            "ScenarioUsage 的字段集合与契约表不一致\n  实际：{:?}\n  契约：{:?}",
+            gactual, gexpected
+        );
+    }
+
+    /// ★★★ 契约表里的字段名必须是 camelCase（serde 的 rename_all 产物）
+    ///
+    /// ★ 为什么单独守这一条：
+    ///   契约表本身也可能被人写成 snake_case ——
+    ///   那时「Rust 与契约一致」会通过，但**前端读不到**。
+    ///   → 契约表必须保证是前端能用的形状。
+    #[test]
+    fn contract_field_names_are_camel_case() {
+        let raw: serde_json::Value =
+            serde_json::from_str(SHARED_USAGE_SHAPE_JSON).expect("用量契约表解析失败");
+
+        for key in ["usageSummary", "scenarioUsage"] {
+            for name in shape_field_names(&raw, key) {
+                assert!(
+                    !name.contains('_'),
+                    "契约表字段名 {name} 含下划线 → 应为 camelCase"
+                );
+                // ★ 首字母必须小写（camelCase 而不是 PascalCase）
+                let first = name.chars().next().unwrap();
+                assert!(
+                    first.is_lowercase(),
+                    "契约表字段名 {name} 首字母应小写"
+                );
+            }
+        }
     }
 
     /// ★★★ 撞预算判定必须是**白名单命中**，不是前缀

@@ -186,4 +186,34 @@ export interface UsageSummary {
   p95Retries: number
   avgSteps: number
   avgLatencyMs: number
+  /**
+   * ★★★ 按场景分组的统计（第三十一轮新增）
+   *
+   * ★★★ 为什么需要它：
+   *   全局汇总是**混在一起**的 ——
+   *   「平均每次成功烧 8000 token」对谁都没用：
+   *   简历改写天生便宜（一段文本、一次模型调用），
+   *   论文润色天生贵（逐段调用，调用次数与段落数成正比）。
+   *   → 混在一起的均值**同时掩盖了两个场景的真相**：
+   *     看不出「哪个场景贵」，也看不出「哪个场景的预算配得不对」。
+   *
+   * ★ 与 Rust 侧 `ScenarioUsage` 一一对应。
+   */
+  byScenario: ScenarioUsage[]
+}
+
+/**
+ * ★ 单个场景的用量统计 —— 与 Rust 侧 `ScenarioUsage` 对齐
+ *
+ * ★ 场景 id 是**产品常量**（resume-rewrite / paper-polish …），不含用户信息。
+ */
+export interface ScenarioUsage {
+  scenarioId: string
+  runs: number
+  successfulRuns: number
+  budgetHits: number
+  degradedRuns: number
+  avgTokensPerSuccess: number
+  avgLatencyMs: number
+  avgSteps: number
 }

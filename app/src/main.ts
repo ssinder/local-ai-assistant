@@ -60,6 +60,8 @@ import {
   fetchUsageSummary,
   type UsageSummary,
 } from './orchestrator/usage-reporter.ts'
+// ★★★ 按场景分组的用量展示（第三十一轮新增）—— 纯计算，可独立测试
+import { renderScenarioBreakdown } from './orchestrator/usage-scenarios.ts'
 
 /**
  * ★★★ 内置场景包表 —— 由 Vite 在**构建时**静态展开
@@ -928,7 +930,8 @@ function renderUsageSummary(s: UsageSummary): void {
       s.budgetHits > 0
         ? `<p class="usage-note">有 ${s.budgetHits} 次因为内容太长而提前停止 —— 换个短一点的文件通常会更好。</p>`
         : ''
-    }`
+    }
+    ${renderScenarioBreakdown(s.byScenario)}`
 }
 
 /**

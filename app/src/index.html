@@ -322,6 +322,29 @@
       font-size: 12.5px; line-height: 1.6;
     }
 
+    /* ★★★ 按场景分组的用量（第三十一轮新增）★★★
+       全局均值会把「便宜的简历」和「昂贵的论文」混在一起，
+       什么也说明不了 → 分开展示，用户一眼看出哪个场景最费。 */
+    .usage-scn {
+      margin-top: 14px; padding-top: 12px;
+      border-top: 1px solid var(--line);
+    }
+    .usage-scn-title {
+      font-size: 12.5px; color: var(--text-2); margin-bottom: 8px;
+    }
+    .usage-scn-row {
+      display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap;
+      padding: 6px 0; font-size: 12.5px; line-height: 1.7;
+    }
+    .usage-scn-name {
+      font-weight: 500; color: var(--text); min-width: 5.5em;
+    }
+    .usage-scn-stat { color: var(--text-2); }
+    .usage-scn-warn {
+      color: var(--warn); background: var(--warn-soft);
+      padding: 1px 7px; border-radius: 6px; font-size: 12px;
+    }
+
     /* ★★★ 产出物预览（第三十轮新增）★★★
        「改动报告」的价值是**方便核对**——
        藏在文件路径后面等于白做，所以直接在界面里展开。 */

@@ -1,0 +1,31 @@
+{
+  "_comment": "用量统计的跨语言字段契约 —— TS 与 Rust 读同一份字节（第三十一轮新增）",
+  "_why": "1) TS 侧的 UsageSummary / ScenarioUsage 是手写 interface，Rust 侧是手写 struct + serde(rename_all='camelCase')。两边各写一份，必然会漂移 —— 而字段名对不上时，前端读到的是 undefined，界面会显示「NaN 次」或干脆空白，且不会让任何测试变红。2) 本文件是「字段名该长什么样」的**唯一真相来源**：Rust 测试断言真实序列化结果等于本表，TS 测试断言本表的每个字段都真的被消费。3) 改动字段名时，先改本表，再改两边代码 —— 忘了任何一边，测试会红。",
+  "_rule": "新增/改名任何用量统计字段，必须先改本文件。Rust 侧的 serde 默认不跳空值，所以序列化出的键集合必须与本表**完全一致**（多一个少一个都算破防）。",
+
+  "usageSummary": [
+    "totalRuns",
+    "successfulRuns",
+    "budgetHits",
+    "degradedRuns",
+    "avgTokensPerSuccess",
+    "p50Tokens",
+    "p95Tokens",
+    "p50Retries",
+    "p95Retries",
+    "avgSteps",
+    "avgLatencyMs",
+    "byScenario"
+  ],
+
+  "scenarioUsage": [
+    "scenarioId",
+    "runs",
+    "successfulRuns",
+    "budgetHits",
+    "degradedRuns",
+    "avgTokensPerSuccess",
+    "avgLatencyMs",
+    "avgSteps"
+  ]
+}
