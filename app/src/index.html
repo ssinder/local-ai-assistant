@@ -262,6 +262,33 @@
       margin-top: 8px; font-size: 12.5px; line-height: 1.6;
       opacity: 0.9; word-break: break-word;
     }
+
+    /* ★★★ 使用统计（第二十七轮新增）★★★
+       数字要大、标签要小 —— 让用户一眼看到「跑了多少次」，
+       而不是去读一串指标。 */
+    .usage-grid {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(96px, 1fr));
+      gap: 10px;
+    }
+    .usage-cell {
+      padding: 12px 10px; border-radius: 9px;
+      background: var(--bg); border: 1px solid var(--line);
+      text-align: center;
+    }
+    .usage-num {
+      display: block; font-size: 22px; font-weight: 600;
+      line-height: 1.2; color: var(--text);
+      font-variant-numeric: tabular-nums;
+    }
+    .usage-unit { font-size: 13px; font-weight: 500; margin-left: 2px; color: var(--text-2); }
+    .usage-label {
+      display: block; margin-top: 3px; font-size: 12px; color: var(--text-2);
+    }
+    .usage-note {
+      margin: 12px 0 0; padding: 9px 11px; border-radius: 8px;
+      background: var(--warn-soft); color: var(--warn);
+      font-size: 12.5px; line-height: 1.6;
+    }
   </style>
 </head>
 <body>
@@ -376,6 +403,31 @@
       <ul class="progress-list" id="scenario-progress"></ul>
 
       <div id="scenario-result"></div>
+    </section>
+
+    <!--
+      ★★★ 使用统计（第二十七轮新增）
+
+      ★ 为什么要有这个面板：
+        引擎会记录每次运行的**指标**（token / 步数 / 重试 / 耗时），
+        这些数字支撑着「预算该配多少」的调参闭环 ——
+        但如果只有开发者能看，那它对用户毫无意义。
+
+      ★★★ 为什么必须把「只存指标不存内容」写在界面上：
+        隐私承诺如果只存在于代码注释里，用户是**不知道**的。
+        → 把「我们记了什么、没记什么」直接摆出来，
+          比任何隐私政策页面都有效 —— 因为它在**用户用完之后**才出现。
+    -->
+    <section class="card" id="card-usage" style="display: none">
+      <h2><span class="step">5</span>使用统计</h2>
+
+      <div id="usage-summary"></div>
+
+      <p class="field-hint" style="margin-top: 12px">
+        我们只记录<strong>数字</strong>：跑了多少次、用了多少 token、耗时多久。
+        <strong>不会记录</strong>你的简历内容、文件路径或模型输出。
+        这些统计只存在你这台电脑上。
+      </p>
     </section>
   </div>
 

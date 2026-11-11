@@ -66,9 +66,77 @@ export const TIER_TO_MODEL_TIER: Record<string, ModelTier> = {
   performance: 'medium',
 }
 
+/**
+ * ★★★ 硬件档位 → **模型档位天花板**（第二十七轮新增）
+ *
+ * ★★★ 为什么天花板不能直接用 `TIER_TO_MODEL_TIER`：
+ *   那是「**自动配置时选哪个模型**」的映射 ——
+ *   它回答的是「这台机器**推荐**跑哪一档」。
+ *
+ *   而天花板是「这台机器**最多能承受**哪一档」——
+ *   它回答的是「超过哪一档就会卡死」。
+ *
+ * ★★★ 两者的区别在 `performance` 档上体现得最清楚：
+ *   - 映射表：performance → medium（4B）
+ *     → 16GB+ 机器的**推荐**模型是 4B
+ *   - 天花板：performance → **large**（9B）
+ *     → 16GB+ 机器**勉强能承受** 9B（虽然会很慢）
+ *
+ *   为什么天花板更高：
+ *     9B Q4_K_M 约 4.9GB，加上 ctx 与开销约 6.5GB ——
+ *     在 16GB 机器上虽然慢，但**不会卡死**。
+ *     → 「慢」是可接受的，「卡死」不是。
+ *
+ * ★★ 反过来，minimal 档的天花板是 tiny：
+ *   4GB 机器跑 2B（约 3.5GB 常驻）→ 内存直接耗尽 → 必卡死。
+ *   → 这正是 #79 要拦的情况。
+ *
+ * ★★★ 为什么这个映射要放在 TS 侧而不是 Rust 侧：
+ *   Rust 侧已有 `HardwareTier::detect(mem)`（按**物理总量**分档），
+ *   但真正决定「跑不跑得动」的是**可用内存**（还要留系统开销）。
+ *   而 `DeviceProfile::tier_ceiling()` 用的正是可用内存。
+ *   → 两边口径不同时，**以可用内存为准**（第十一轮已确立这条口径）。
+ */
+export const TIER_TO_TIER_CEILING: Record<string, ModelTier> = {
+  minimal: 'tiny',
+  standard: 'small',
+  performance: 'large',
+}
+
 /** ★ 把 Rust 的档位翻译成 TS 的模型档位（带兜底） */
 export function toModelTier(tier: string | undefined): ModelTier {
   return TIER_TO_MODEL_TIER[tier ?? ''] ?? 'medium'
+}
+
+/**
+ * ★★★ 把 Rust 的硬件档位翻译成**模型档位天花板**（第二十七轮新增）
+ *
+ * @param tier Rust 的 HardwareTier
+ * @param availableMemoryGb 当前**可用**内存 GB —— 决定真实上限
+ * @returns 模型档位天花板
+ *
+ * ★★ 为什么还要看可用内存，而不只是硬件档位：
+ *   一台 16GB 的机器，如果用户开了 6 个 Chrome 标签 + 微信 + 钉钉，
+ *   可用内存可能只剩 4GB —— 那它此刻能承受的其实是 tiny 档。
+ *   → 天花板必须按**此刻的可用内存**算。
+ *
+ * ★★★ 分档依据（与 Rust 侧 `DeviceProfile::tier_ceiling` 同口径）：
+ *   可用内存 < 6GB  → tiny  （2B 约需 3.5GB 常驻 + 系统开销）
+ *   可用内存 < 12GB → small （4B 约需 5.5GB）
+ *   否则             → large （9B 约需 6.5GB，且慢但不死）
+ */
+export function toTierCeiling(
+  tier: string | undefined,
+  availableMemoryGb?: number,
+): ModelTier {
+  // ★ 优先按**可用内存**判定 —— 它比硬件档位更贴近真实承受力
+  if (typeof availableMemoryGb === 'number' && availableMemoryGb > 0) {
+    if (availableMemoryGb < 6) return 'tiny'
+    if (availableMemoryGb < 12) return 'small'
+    return 'large'
+  }
+  // 没有可用内存信息 → 退回硬件档位映射
+  return TIER_TO_TIER_CEILING[tier ?? ''] ?? 'small'
 }
 
 // ─────────────────────────────────────────────────────────────

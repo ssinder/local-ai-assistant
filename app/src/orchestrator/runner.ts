@@ -52,7 +52,8 @@ import {
   type Sleeper,
 } from './failure-profile.ts'
 import type { LLMClient } from './llm.ts'
-import { tierAtLeast, type ModelTier } from './tier.ts'
+import { exceedsCeiling, type ModelTier } from './tier.ts'
+import { isBudgetErrorCode as sharedIsBudgetErrorCode } from './error-codes.ts'
 import type { FileIO } from './host.ts'
 import type {
   BranchStep,
@@ -215,6 +216,24 @@ export interface RunnerOptions {
   modelTier?: ModelTier
 
   /**
+   * ★★★ 设备档位天花板（第二十七轮新增）
+   *
+   * ★★★ 这是「档位不够」的反方向约束：
+   *   实际使用的档位**高于**天花板 → **阻断**（不是警告）。
+   *
+   * ★★ 为什么必须阻断而不能只警告：
+   *   「档位太低」= 结果可能差一点，用户能接受；
+   *   「档位太高」= 内存不够 → 整机疯狂换页 → **卡死**
+   *     → 用户以为软件坏了，重启，然后放弃产品。
+   *   代价差一个量级，所以处理方式也必须不同。
+   *
+   * ★ 缺省 = 不限制（undefined 时不做这项检查）。
+   *   之所以默认不限制：调用方（前端）才有硬件信息，
+   *   引擎自己不知道天花板是多少。
+   */
+  tierCeiling?: ModelTier
+
+  /**
    * ★★ 设备能力不足时是否**严格阻断**（第二十六轮新增）
    *
    * ★ 默认 false = 警告并继续。
@@ -322,6 +341,7 @@ export class Runner {
       onProgress: options.onProgress,
       budget: options.budget ?? {},
       modelTier: options.modelTier ?? 'small',
+      tierCeiling: options.tierCeiling,
       strictCapability: options.strictCapability ?? false,
       failurePolicy: options.failurePolicy === undefined ? DEFAULT_FAILURE_POLICY : options.failurePolicy,
       sleep: options.sleep ?? realSleep,
@@ -417,20 +437,33 @@ export class Runner {
       currentTier: this.opts.modelTier,
       minModelTier: scenario.manifest.minModelTier,
       strict: this.opts.strictCapability,
+      // ★ 第二十七轮：设备档位天花板 —— 超出即阻断
+      tierCeiling: this.opts.tierCeiling,
     })
     if (!cap.ok) {
+      // ★★★ 天花板被突破时，错误码要**区分开**（第二十七轮新增）★★★
+      //   为什么：用户看到「配置不足」时不知道该换小模型，
+      //   而看到「超出本机能力」时知道该**关掉占内存的程序**。
+      //   → 两种情况的建议完全不同，不能共用一个错误码。
+      const isCeiling = this.opts.tierCeiling !== undefined &&
+        exceedsCeiling(this.opts.modelTier, this.opts.tierCeiling)
       emit({
         type: 'check_fail',
-        message: '当前设备配置不足以运行这个场景，已中止',
+        message: isCeiling
+          ? '当前模型超出这台电脑的能力，已中止'
+          : '当前设备配置不足以运行这个场景，已中止',
         detail: cap.issues.map((i) => i.message).join('; '),
       })
       return this.fail(
         scenario,
         results,
         t0,
-        'CAPABILITY_INSUFFICIENT',
-        `当前设备配置不足以运行这个场景：\n` +
-        cap.issues.map((i) => `  - ${i.message}`).join('\n'),
+        isCeiling ? 'TIER_CEILING_EXCEEDED' : 'CAPABILITY_INSUFFICIENT',
+        isCeiling
+          ? `当前模型超出这台电脑的能力，流程未执行：\n` +
+            cap.issues.map((i) => `  - ${i.message}`).join('\n')
+          : `当前设备配置不足以运行这个场景：\n` +
+            cap.issues.map((i) => `  - ${i.message}`).join('\n'),
         emit,
         this.budget.getUsage(),
       )
@@ -1508,15 +1541,21 @@ export class Runner {
  * ★ 为什么用**白名单**而不是「不是校验类就算预算类」：
  *   白名单意味着「新增错误码时默认**不**降级」——
  *   这是安全的默认：宁可少交付，不可错交付。
+ *
+ * ★★★ 第二十七轮修正：这个白名单原本是**硬编码在函数体里**的，
+ *   与 Rust 侧 `summarize` 的判定、TS 侧 usage 落盘的白名单**三处各写一份**。
+ *
+ *   ★★★ 后果是**已经发生的漂移**：
+ *   `budget.ts` 会产出 `BUDGET_CONFIG_INVALID`，
+ *   但这个函数的白名单里**没有它** →
+ *   配置文件无效导致的失败**不会降级交付**，
+ *   而它本来属于「配置问题、产出物干净」的那一类。
+ *   → 而且这种漂移**不会让任何测试变红**。
+ *
+ *   → 现在统一读 `error-codes.json`，与 Rust 侧同一份字节。
  */
 function isBudgetErrorCode(code: string): boolean {
-  return (
-    code === 'BUDGET_TOKEN_EXCEEDED' ||
-    code === 'BUDGET_STEPS_EXCEEDED' ||
-    code === 'BUDGET_TOOL_CALLS_EXCEEDED' ||
-    code === 'BUDGET_REPEAT_CALL' ||
-    code === 'BUDGET_TOOL_CAP_EXCEEDED'
-  )
+  return sharedIsBudgetErrorCode(code)
 }
 
 /**

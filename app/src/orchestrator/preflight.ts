@@ -28,7 +28,7 @@
 
 import type { ValidationIssue } from './guard.ts'
 import { collectStrings, effectiveLength } from './sanity-internal.ts'
-import { tierAtLeast, type ModelTier } from './tier.ts'
+import { exceedsCeiling, tierAtLeast, type ModelTier } from './tier.ts'
 
 export interface CheckResult {
   ok: boolean
@@ -91,14 +91,54 @@ export interface CapabilityCheckOptions {
    * 场景作者认为「低于这个档位就完全没意义」时置 true。
    */
   strict?: boolean
+  /**
+   * ★★★ 设备档位天花板（第二十七轮新增）
+   *
+   * ★ 语义：设备能承受的**最高**档位。
+   *   实际使用的档位**高于**它 → **阻断**（不是警告）。
+   *
+   * ★★ 为什么天花板是阻断而最低档位只是警告：
+   *   「档位太低」= 结果可能差一点，用户能接受；
+   *   「档位太高」= 整机卡死，用户会放弃产品 —— 代价高得多。
+   *
+   * ★ 缺省 = 不限制（undefined 时不做这项检查）。
+   */
+  tierCeiling?: ModelTier
 }
 
 /**
  * ★ 档位能力检查
  *
- * @returns ok=false 表示应当阻断（仅 strict 模式）
+ * @returns ok=false 表示应当阻断（仅 strict 模式或超出天花板）
  */
 export function checkCapability(opts: CapabilityCheckOptions): CheckResult {
+  // ★★★ 天花板检查优先（第二十七轮新增）★★★
+  //
+  // ★ 为什么要放在最前面：
+  //   天花板被突破的后果是「**整机卡死**」，
+  //   而最低档位不够的后果只是「这次做得差」。
+  //   → 后果更严重的那个先查。
+  //
+  // ★★ 这里**直接阻断**（不走 strict 开关）：
+  //   天花板是**设备物理能力**的边界，不是场景作者的偏好。
+  //   场景作者说「我要 small 档」也不能突破 8GB 机器的天花板。
+  if (opts.tierCeiling && exceedsCeiling(opts.currentTier, opts.tierCeiling)) {
+    return {
+      ok: false,
+      issues: [
+        {
+          path: '$',
+          message:
+            `当前使用的模型档位是「${opts.currentTier}」，` +
+            `但这台电脑的内存只支撑得起「${opts.tierCeiling}」或更低档位。\n` +
+            `  → 继续运行会让电脑严重卡顿，甚至卡死。\n` +
+            `  → 建议：换一个更小的模型，或关掉其他占内存的程序后重新检测。`,
+          level: 'error',
+        },
+      ],
+    }
+  }
+
   const required = opts.minModelTier
   // 没声明最低档位 → 不限制
   if (!required) return { ok: true, issues: [] }
@@ -112,13 +152,31 @@ export function checkCapability(opts: CapabilityCheckOptions): CheckResult {
     `  → 继续运行可能因模型输出能力不足而失败，或输出质量明显下降。\n` +
     `  → 建议：在「设置」里换一个更大的模型，或先换一个更短的文件试试。`
 
+  // ★★★ issue 的级别必须与 `ok` 一致（第二十七轮修正）★★★
+  //
+  // ★★★ 原来无论 strict 与否，level 都硬编码成 'error'，
+  //   而 `ok` 却是 `opts.strict !== true` ——
+  //   于是非 strict 模式下出现了 `ok: true` 却带 `level: 'error'` 的 issue。
+  //
+  // ★★ 后果：破坏了全代码库共用的不变式
+  //   「ok === issues.every(i => i.level !== 'error')」
+  //   （preflightInput / preflightParams / auditConsistency / acceptArtifact
+  //     **全都**遵守这条，只有 checkCapability 例外）。
+  //   → 任何按这条不变式消费结果的地方，
+  //     都会把「警告」误判成「错误」。
+  //
+  // ★ 正确语义：
+  //   strict=true  → 阻断 → level='error'，ok=false
+  //   strict=false → 警告 → level='warning'，ok=true
+  const strict = opts.strict === true
+
   return {
-    ok: opts.strict !== true,
+    ok: !strict,
     issues: [
       {
         path: '$',
         message,
-        level: 'error',
+        level: strict ? 'error' : 'warning',
       },
     ],
   }

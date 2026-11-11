@@ -31,6 +31,8 @@ import {
   buildModelCardSubtitle,
   buildSpeedHint,
   buildUnmeasuredNote,
+  toModelTier,
+  toTierCeiling,
 } from './orchestrator/auto-setup.ts'
 import {
   buildOfflineBoundary,
@@ -51,6 +53,11 @@ import {
   type ScenarioProgress,
 } from './orchestrator/scenario-bridge.ts'
 import { createTauriScenarioSource } from './orchestrator/host.ts'
+// ★★★ 使用统计（第二十七轮新增）—— 只读指标，不含任何用户内容
+import {
+  fetchUsageSummary,
+  type UsageSummary,
+} from './orchestrator/usage-reporter.ts'
 
 /**
  * ★★★ 内置场景包表 —— 由 Vite 在**构建时**静态展开
@@ -744,6 +751,92 @@ function renderScenarioProgress(): void {
 }
 
 /**
+ * ★★★ 渲染使用统计（第二十七轮新增）
+ *
+ * ★★★ 关键设计：**不用术语**。
+ *   界面上不能出现「token」「p95」「预算命中率」——
+ *   我们的用户是电脑小白，看到 `p95Tokens: 8421` 只会困惑。
+ *
+ * ★ 换个说法：
+ *   token      → 「处理了多少内容」
+ *   latency    → 「平均用了多久」
+ *   budgetHits → 「有多少次没做完」
+ *   degraded   → 「有多少次只完成了一部分」
+ *
+ * ★★ 为什么要把统计**显示给用户**：
+ *   这些数字的唯一用途是「调预算」——
+ *   而调预算的人既可能是我们，也可能是用户自己
+ *   （「这台电脑一次大概要多久」是用户会想知道的事）。
+ */
+function renderUsageSummary(s: UsageSummary): void {
+  const box = $('#usage-summary')
+  const total = s.totalRuns ?? 0
+
+  if (total === 0) {
+    box.innerHTML = `
+      <p style="margin:0; color:var(--text-2)">
+        还没有使用记录。改一次简历后，这里会显示用量统计。
+      </p>`
+    return
+  }
+
+  const mins = Math.round((s.avgLatencyMs ?? 0) / 100) / 10
+  const done = s.successfulRuns ?? 0
+  const partial = s.degradedRuns ?? 0
+  const incomplete = Math.max(0, total - done - partial)
+
+  box.innerHTML = `
+    <div class="usage-grid">
+      <div class="usage-cell">
+        <span class="usage-num">${total}</span>
+        <span class="usage-label">总运行次数</span>
+      </div>
+      <div class="usage-cell">
+        <span class="usage-num">${done}</span>
+        <span class="usage-label">完整完成</span>
+      </div>
+      ${
+        partial > 0
+          ? `<div class="usage-cell">
+              <span class="usage-num">${partial}</span>
+              <span class="usage-label">完成了一部分</span>
+            </div>`
+          : ''
+      }
+      ${
+        incomplete > 0
+          ? `<div class="usage-cell">
+              <span class="usage-num">${incomplete}</span>
+              <span class="usage-label">没有完成</span>
+            </div>`
+          : ''
+      }
+      <div class="usage-cell">
+        <span class="usage-num">${mins}<span class="usage-unit">秒</span></span>
+        <span class="usage-label">平均耗时</span>
+      </div>
+    </div>
+    ${
+      s.budgetHits > 0
+        ? `<p class="usage-note">有 ${s.budgetHits} 次因为内容太长而提前停止 —— 换个短一点的文件通常会更好。</p>`
+        : ''
+    }`
+}
+
+/**
+ * ★ 刷新使用统计（读回 Rust 侧的汇总）
+ *
+ * ★ 读不到就**什么都不显示** ——
+ *   统计是辅助信息，不该在界面上制造「出错了」的错觉。
+ */
+async function refreshUsageSummary(): Promise<void> {
+  const s = await fetchUsageSummary(invoke)
+  if (!s) return
+  $('#card-usage').style.display = 'block'
+  renderUsageSummary(s)
+}
+
+/**
  * ★ 更新「开始改写」按钮的可用状态
  *
  * ★ 前置条件：引擎已启动 + 选了文件 + 填了目标岗位。
@@ -848,6 +941,14 @@ async function runResumeRewrite(): Promise<void> {
       endpoint: ep,
       // ★ 模型档位跟随自动配置的结论 —— 档位决定默认温度与 token 预算
       modelTier: tierToModelTier(state.auto?.selection.tier),
+      // ★★★ 档位天花板（第二十七轮新增）★★★
+      //   按**此刻的可用内存**算 —— 一台 16GB 机器若被浏览器占满，
+      //   此刻真正能承受的其实是 tiny 档。
+      //   → 超出天花板即阻断：宁可不让跑，也不要让整机卡死。
+      tierCeiling: toTierCeiling(
+        state.hardware?.tier,
+        state.hardware?.availableMemoryGb,
+      ),
       onProgress: (p) => {
         s.progress.push(p)
         renderScenarioProgress()
@@ -883,6 +984,14 @@ async function runResumeRewrite(): Promise<void> {
   } finally {
     s.running = false
     updateScenarioButton()
+    // ★★★ 刷新使用统计（第二十七轮新增）
+    //
+    // ★ 放在 finally 里 —— 成功、失败、异常都要刷新：
+    //   只在成功时刷新的话，用户看到的数字会**偏少**，
+    //   而失败的运行恰恰是最耗资源、最需要被统计的。
+    //
+    // ★ 不 await —— 统计是辅助信息，不该让用户多等。
+    void refreshUsageSummary()
   }
 }
 
@@ -911,16 +1020,18 @@ async function askUserConfirm(question: string, options: string[]): Promise<stri
  * ★ 为什么要转：llm.ts 用 ModelTier 决定默认温度与 max_tokens，
  *   而这两项对**小模型的表现至关重要**（实测 0.8B 在 temp 0.5 起就幻觉）。
  *   → 档位映射错了，温度就错了，幻觉就回来了。
+ *
+ * ★★★ 第二十七轮修正：这个函数原本在 main.ts 里**又实现了一遍**，
+ *   而 `auto-setup.ts` 早就有 `toModelTier` —— 两份实现的**兜底值还不同**
+ *   （main.ts 默认 `small`，auto-setup.ts 默认 `medium`）。
+ *   → 这正是「档位单一真相源」要消灭的形态（R19 的变体）：
+ *     同一个转换有两处实现，改一处忘一处 → 档位悄悄变了。
+ *   → 现在统一用 auto-setup.ts 的版本。
  */
 function tierToModelTier(
   tier: 'minimal' | 'standard' | 'performance' | undefined,
 ): 'tiny' | 'small' | 'medium' | 'large' {
-  switch (tier) {
-    case 'minimal': return 'tiny'
-    case 'standard': return 'small'
-    case 'performance': return 'medium'
-    default: return 'small'
-  }
+  return toModelTier(tier)
 }
 
 // ── 启动 ──────────────────────────────────────────────────

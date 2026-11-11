@@ -39,6 +39,11 @@ fn main() {
             //   file_size：区分「文件是空的」与「文件不存在」
             local_ai_assistant_lib::commands::llm_chat,
             local_ai_assistant_lib::commands::file_size,
+            // ★★ 用量落盘（第二十七轮新增）—— 支撑「预算该配多少」的调参闭环
+            //   record_usage：前端上报一次运行的**指标**（不含任何用户内容）
+            //   usage_summary：读回汇总统计
+            local_ai_assistant_lib::commands::record_usage,
+            local_ai_assistant_lib::commands::usage_summary,
         ])
         .run(tauri::generate_context!())
         .expect("启动 Tauri 应用失败");

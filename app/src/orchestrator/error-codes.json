@@ -1,0 +1,37 @@
+{
+  "_comment": "共享错误码白名单 —— TS 与 Rust 读同一份字节（第二十七轮新增）",
+  "_why": "1) 白名单写在两处必然漂移：改了一边忘了另一边，统计口径就废了。2) usage 落盘的隐私红线要求「只存分类不存消息」，必须有一个封闭的码集合才能做校验。3) Rust 侧 summarize 用 BUDGET_ 前缀判定撞预算，与 TS 侧 isBudgetErrorCode 白名单必须同源。",
+  "_rule": "新增错误码必须同时加到这里 + TS 侧产出该码的位置；否则 usage 落盘会把它归一成 OTHER（安全但丢信息）。",
+
+  "codes": [
+    "",
+    "BUDGET_TOKEN_EXCEEDED",
+    "BUDGET_STEPS_EXCEEDED",
+    "BUDGET_TOOL_CALLS_EXCEEDED",
+    "BUDGET_TOOL_CAP_EXCEEDED",
+    "BUDGET_REPEAT_CALL",
+    "BUDGET_CONFIG_INVALID",
+    "VALIDATION_FAILED",
+    "CONFIG_FAILED",
+    "PREFLIGHT_FAILED",
+    "CAPABILITY_INSUFFICIENT",
+    "TIER_CEILING_EXCEEDED",
+    "STEP_EXCEPTION",
+    "SCENARIO_NOT_FOUND",
+    "TOOL_NOT_FOUND",
+    "TOOL_FAILED",
+    "LLM_ERROR",
+    "CANCELLED",
+    "TIMEOUT",
+    "OTHER"
+  ],
+
+  "budgetCodes": [
+    "BUDGET_TOKEN_EXCEEDED",
+    "BUDGET_STEPS_EXCEEDED",
+    "BUDGET_TOOL_CALLS_EXCEEDED",
+    "BUDGET_TOOL_CAP_EXCEEDED",
+    "BUDGET_REPEAT_CALL",
+    "BUDGET_CONFIG_INVALID"
+  ]
+}

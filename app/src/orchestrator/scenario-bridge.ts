@@ -57,6 +57,7 @@ import {
   type ScenarioSource,
 } from './host.ts'
 import type { RunResult } from './types'
+import { reportUsage, buildUsageReport } from './usage-reporter.ts'
 
 // ─────────────────────────────────────────────────────────────
 // 类型
@@ -126,6 +127,14 @@ export interface RunScenarioRequest {
   endpoint: { baseUrl: string; apiKey: string; port: number }
   /** ★ 模型档位 —— 决定默认温度与 token 预算 */
   modelTier?: 'tiny' | 'small' | 'medium' | 'large'
+  /**
+   * ★★★ 设备档位天花板（第二十七轮新增）
+   *
+   * ★ 语义：设备能承受的**最高**档位。
+   *   实际使用的档位高于它 → **阻断**（不是警告）——
+   *   因为「档位太高」的后果是**整机卡死**，不是「效果差一点」。
+   */
+  tierCeiling?: 'tiny' | 'small' | 'medium' | 'large'
   /** 进度回调 */
   onProgress?: (p: ScenarioProgress) => void
   /** 需要用户确认（写文件等） */
@@ -318,12 +327,28 @@ export async function runScenario(req: RunScenarioRequest): Promise<RunResult> {
     //     于是 Runner 这两项都做不了 —— 预算只能按 2B 标定、
     //     minModelTier 声明了也没人检查。
     modelTier: req.modelTier ?? 'medium',
+    // ★★★ 档位天花板透传（第二十七轮新增）
+    //   缺省不传 = 不限制（引擎自己不知道设备能承受什么）。
+    tierCeiling: req.tierCeiling,
   })
 
   // ★ 把 RunnerEvent 翻译成用户能懂的事件
   const res = await runner.run(scenario, (e) => {
     report(translateEvent(e))
   })
+
+  // ★★★ 上报用量（第二十七轮新增）
+  //
+  // ★★★ 为什么在这里上报、而不是让调用方（main.ts）报：
+  //   ① 这是**唯一**知道「一次运行完整发生了什么」的地方 ——
+  //      调用方可能只调了场景包的一部分；
+  //   ② 隐私红线在 `buildUsageReport` 里强制执行，
+  //      调用方绕不过；
+  //   ③ 上报失败绝不影响主流程（`reportUsage` 吞异常）。
+  //
+  // ★ 注意：**成功与失败都要报** ——
+  //   只报成功会低估消耗，而失败的消耗通常更高。
+  await reportUsage(req.invoke, buildUsageReport(res, req.modelTier ?? 'medium'))
 
   if (!res.ok) {
     // ★★★ 降级交付必须对用户可见（第二十六轮新增）

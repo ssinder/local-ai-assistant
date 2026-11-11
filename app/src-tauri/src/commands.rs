@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use serde::Serialize;
-use tauri::State;
+use tauri::{Manager, State};
 
 use crate::autopilot::{DeviceProfile, Selection, Selector};
 use crate::hw::{Backend, HardwareTier};
@@ -973,6 +973,169 @@ pub fn file_size(state: State<'_, AppState>, path: String) -> i64 {
 }
 
 // ─────────────────────────────────────────────────────────────
+// 用量落盘（第二十七轮新增）
+// ─────────────────────────────────────────────────────────────
+
+/// ★★★ 共享错误码白名单 —— TS 与 Rust 读**同一份字节**
+///
+/// ★★★ 为什么必须共享（而不是两边各写一份）：
+///   1) **漂移**：改了一边忘了另一边 → 统计口径不一致，
+///      而且这种不一致**不会让任何测试变红**。
+///   2) **隐私红线**：usage 落盘只允许存「封闭集合里的分类码」，
+///      必须有一份权威清单才能做校验。
+///   3) **撞预算口径**：Rust 侧 `summarize` 判定 budget-hit，
+///      TS 侧 `isBudgetErrorCode` 判定能否降级 —— 必须同源。
+///
+/// ★ `include_str!` 在**编译期**把文件内容嵌进二进制 ——
+///   打包成 .app / NSIS 安装包后依然有效，不依赖运行时文件路径。
+///
+/// ★ 只在测试里读这张表 —— 生产构建不背这份体积。
+#[cfg(test)]
+const SHARED_ERROR_CODES_JSON: &str =
+    include_str!("../../src/orchestrator/error-codes.json");
+
+/// ★ 生产用的错误码白名单 —— 编译期硬编码的最小封闭集
+///
+/// ★ 为什么生产不读 JSON：
+///   `include_str!` 也可以在生产用，但那样每次启动都要反序列化一遍。
+///   而这张表**几乎不变** → 编译期固化成静态数组最省。
+///   → 代价是：加码要改两处（JSON + 这里）。
+///   → 用 `error_codes_match_shared_table` 测试守住两处一致。
+const USAGE_ERROR_CODE_WHITELIST: &[&str] = &[
+    "",
+    "BUDGET_TOKEN_EXCEEDED",
+    "BUDGET_STEPS_EXCEEDED",
+    "BUDGET_TOOL_CALLS_EXCEEDED",
+    "BUDGET_TOOL_CAP_EXCEEDED",
+    "BUDGET_REPEAT_CALL",
+    "BUDGET_CONFIG_INVALID",
+    "VALIDATION_FAILED",
+    "CONFIG_FAILED",
+    "PREFLIGHT_FAILED",
+    "CAPABILITY_INSUFFICIENT",
+    "TIER_CEILING_EXCEEDED",
+    "STEP_EXCEPTION",
+    "SCENARIO_NOT_FOUND",
+    "TOOL_NOT_FOUND",
+    "TOOL_FAILED",
+    "LLM_ERROR",
+    "CANCELLED",
+    "TIMEOUT",
+    "OTHER",
+];
+
+/// ★ 把错误码归一化到白名单内
+///
+/// ★ 不在白名单里的码统一变成 `OTHER` ——
+///   保留「出错了」这个事实，但丢掉具体内容。
+///   ★★ 这就是隐私红线的**兜底**：即使前端有 bug 把错误消息塞进来，
+///     也只会存下一个 `OTHER`。
+fn normalize_usage_error_code(code: &str) -> String {
+    let upper = code.trim().to_uppercase();
+    if USAGE_ERROR_CODE_WHITELIST.contains(&upper.as_str()) {
+        return upper;
+    }
+    "OTHER".to_string()
+}
+
+/// ★ 净化场景 id —— 只允许 [a-z0-9-_]，长度上限 64
+///
+/// ★★★ 为什么要净化「本该是常量」的字段：
+///   场景 id 应该是产品自己的常量（resume-rewrite 等），
+///   但如果前端某处拼错了，传进来的可能是文件路径 ——
+///   落盘就成了隐私泄露。
+///   → 净化放在 Rust 侧是**最后一道防线**，不依赖前端不出错。
+pub fn sanitize_scenario_id(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '-' || *c == '_')
+        .take(64)
+        .collect()
+}
+
+/// ★ 净化模型档位 —— 只允许小写字母，长度上限 16
+pub fn sanitize_model_tier(raw: &str) -> String {
+    raw.trim()
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_lowercase())
+        .take(16)
+        .collect()
+}
+
+/// ★★★ 记录一次运行的用量
+///
+/// ★★★ 隐私红线在**这一层**就要守：
+///   命令的入参里**没有任何自由文本字段** ——
+///   只有场景 id、档位、数字、布尔、错误码。
+///   → 前端就算传错了，也**存不进**用户内容。
+///
+/// ★★ 写失败**不返回 Err**：
+///   统计落盘是辅助功能，失败不应该让用户的实际任务失败。
+///   → 返回 `bool`（是否写成功），前端可打日志但不影响主流程。
+#[tauri::command]
+pub fn record_usage(
+    app: tauri::AppHandle,
+    scenario_id: String,
+    model_tier: String,
+    ok: bool,
+    error_code: String,
+    degraded: bool,
+    tokens: i64,
+    prompt_tokens: i64,
+    completion_tokens: i64,
+    steps: i64,
+    tool_calls: i64,
+    retries: i64,
+    llm_calls: i64,
+    latency_ms: i64,
+    per_tool: std::collections::BTreeMap<String, i64>,
+) -> bool {
+    let Some(dir) = app.path().app_data_dir().ok() else {
+        eprintln!("[usage] 取不到应用数据目录，跳过记录");
+        return false;
+    };
+    let log = crate::usage_log::UsageLog::in_app_dir(&dir);
+
+    let record = crate::usage_log::UsageRecord::new(
+        &sanitize_scenario_id(&scenario_id),
+        &sanitize_model_tier(&model_tier),
+        ok,
+        &normalize_usage_error_code(&error_code),
+        degraded,
+        tokens.max(0),
+        prompt_tokens.max(0),
+        completion_tokens.max(0),
+        steps.max(0),
+        tool_calls.max(0),
+        retries.max(0),
+        llm_calls.max(0),
+        latency_ms.max(0),
+        per_tool,
+    );
+
+    match log.append(&record) {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!("[usage] 写入失败: {e}");
+            false
+        }
+    }
+}
+
+/// ★★★ 读取用量汇总 —— 「预算该配多少」的答案
+#[tauri::command]
+pub fn usage_summary(app: tauri::AppHandle) -> Result<crate::usage_log::UsageSummary, String> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("取不到应用数据目录: {e}"))?;
+    let log = crate::usage_log::UsageLog::in_app_dir(&dir);
+    let records = log.read_all()?;
+    Ok(crate::usage_log::UsageLog::summarize(&records))
+}
+
+// ─────────────────────────────────────────────────────────────
 // 测试（第十一轮新增：档位口径一致性）
 // ─────────────────────────────────────────────────────────────
 
@@ -1231,5 +1394,148 @@ mod tests {
                 avail
             );
         }
+    }
+
+    // ─────────────────────────────────────────────────────────
+    // 用量落盘（第二十七轮新增）
+    // ─────────────────────────────────────────────────────────
+
+    /// ★★★ 白名单必须与共享表**完全一致**
+    ///
+    /// ★★★ 为什么这是必须有的测试：
+    ///   白名单写两处（JSON + Rust 静态数组）必然有漂移风险，
+    ///   而漂移**不会让任何功能测试变红** ——
+    ///   只会让 usage 统计悄悄丢信息（新码被归一成 OTHER）。
+    ///
+    ///   → 这个测试就是防漂移的那道闸。
+    #[test]
+    fn error_codes_match_shared_table() {
+        let raw: serde_json::Value =
+            serde_json::from_str(SHARED_ERROR_CODES_JSON).expect("共享错误码表解析失败");
+        let codes: Vec<String> = raw["codes"]
+            .as_array()
+            .expect("共享表缺 codes 数组")
+            .iter()
+            .map(|v| v.as_str().unwrap_or_default().to_string())
+            .collect();
+
+        let mut local: Vec<String> = USAGE_ERROR_CODE_WHITELIST
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let mut shared = codes.clone();
+        local.sort();
+        shared.sort();
+
+        assert_eq!(
+            local, shared,
+            "Rust 白名单与共享表不一致 → 请同步 error-codes.json 与 USAGE_ERROR_CODE_WHITELIST"
+        );
+    }
+
+    /// ★★★ 共享表里的 budgetCodes 必须是 codes 的子集，且都以 BUDGET_ 开头
+    ///
+    /// ★ Rust 侧 `summarize` 用 `BUDGET_` 前缀判撞预算，
+    ///   TS 侧用 `budgetCodes` 白名单判能否降级 ——
+    ///   两者必须指向同一批码。
+    #[test]
+    fn budget_codes_are_prefix_and_subset() {
+        let raw: serde_json::Value =
+            serde_json::from_str(SHARED_ERROR_CODES_JSON).expect("共享错误码表解析失败");
+        let codes: Vec<String> = raw["codes"]
+            .as_array()
+            .expect("共享表缺 codes 数组")
+            .iter()
+            .map(|v| v.as_str().unwrap_or_default().to_string())
+            .collect();
+        let budget: Vec<String> = raw["budgetCodes"]
+            .as_array()
+            .expect("共享表缺 budgetCodes 数组")
+            .iter()
+            .map(|v| v.as_str().unwrap_or_default().to_string())
+            .collect();
+
+        for b in &budget {
+            assert!(codes.contains(b), "budgetCodes 里的 {b} 不在 codes 里");
+            assert!(b.starts_with("BUDGET_"), "budgetCodes 里的 {b} 不以 BUDGET_ 开头");
+        }
+        // ★ 反向：BUDGET_ 开头的码必须被列进 budgetCodes
+        for c in &codes {
+            if c.starts_with("BUDGET_") {
+                assert!(
+                    budget.contains(c),
+                    "{c} 以 BUDGET_ 开头但没进 budgetCodes → 撞预算统计会漏"
+                );
+            }
+        }
+    }
+
+    /// ★★★ 归一化：白名单内的码原样保留，白名单外的一律 OTHER
+    #[test]
+    fn normalize_error_code_whitelist() {
+        assert_eq!(normalize_usage_error_code("BUDGET_TOKEN_EXCEEDED"), "BUDGET_TOKEN_EXCEEDED");
+        assert_eq!(normalize_usage_error_code("validation_failed"), "VALIDATION_FAILED");
+        assert_eq!(normalize_usage_error_code("  VALIDATION_FAILED  "), "VALIDATION_FAILED");
+        assert_eq!(normalize_usage_error_code(""), "");
+
+        // ★★★ 隐私红线的兜底：任意乱码都只能变成 OTHER
+        assert_eq!(normalize_usage_error_code("文件 /Users/张三/简历.pdf 不存在"), "OTHER");
+        assert_eq!(normalize_usage_error_code("E2BIG"), "OTHER");
+    }
+
+    /// ★★★ 场景 id / 档位的净化 —— 命令层的第一道隐私闸门
+    ///
+    /// ★ 为什么场景 id 也要净化：
+    ///   它「应该」是产品常量（resume-rewrite），
+    ///   但如果前端某处拼错了，传进来的可能是文件路径 ——
+    ///   → 落盘就成了隐私泄露。净化放在 Rust 侧是**最后一道防线**，
+    ///     不依赖前端不出错。
+    #[test]
+    fn scenario_id_is_sanitized() {
+        assert_eq!(sanitize_scenario_id("resume-rewrite"), "resume-rewrite");
+        assert_eq!(sanitize_scenario_id("  paper-polish  "), "paper-polish");
+        // ★ 大写被滤掉（保留规则只允许小写）
+        assert_eq!(sanitize_scenario_id("Paper-Polish"), "aper-olish");
+
+        // ★★★ 核心断言是**不变量**，不是逐字期望值
+        //
+        /// ★★★ 为什么不再写 `assert_eq!(sanitize("/Users/张三/简历.pdf"), "serspdf")`：
+        ///   逐字期望值要求我先在脑子里完整跑一遍净化规则，
+        ///   规则一改（多允许一个字符）测试就假失败 ——
+        ///   而**真正不能被破坏的性质**其实只有三条：
+        ///     ① 不含路径分隔符（否则路径会落盘）
+        ///     ② 不含大写（保持 id 规范）
+        ///     ③ 不含非 ASCII（中文名会被剥掉）
+        ///   → 断言不变量，才不会「为了让测试变绿而放宽断言」。
+        for raw in [
+            "/Users/张三/简历.pdf",
+            "C:\\Users\\Tom\\a.txt",
+            "../../etc/passwd",
+            "张三",
+            "Paper-Polish",
+            "",
+        ] {
+            let s = sanitize_scenario_id(raw);
+            assert!(!s.contains('/'), "{raw} → {s} 仍含 /");
+            assert!(!s.contains('\\'), "{raw} → {s} 仍含 \\");
+            assert!(!s.contains(':'), "{raw} → {s} 仍含 :");
+            assert!(!s.contains('.'), "{raw} → {s} 仍含 .");
+            assert!(
+                s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_'),
+                "{raw} → {s} 含非法字符"
+            );
+            assert!(s.len() <= 64, "{raw} → {s} 超过长度上限");
+        }
+        // ★ 长度上限
+        assert_eq!(sanitize_scenario_id(&"a".repeat(200)).len(), 64);
+    }
+
+    /// ★ 档位净化 —— 同样只允许小写字母
+    #[test]
+    fn model_tier_is_sanitized() {
+        assert_eq!(sanitize_model_tier("small"), "small");
+        assert_eq!(sanitize_model_tier("SMALL"), "small");
+        assert_eq!(sanitize_model_tier("small/../etc"), "smalletc");
+        assert_eq!(sanitize_model_tier(&"x".repeat(50)).len(), 16);
     }
 }

@@ -96,3 +96,58 @@ export function parseTier(v: string | undefined | null, fallback: ModelTier): Mo
   const t = String(v).trim().toLowerCase() as ModelTier
   return TIER_ORDER.includes(t) ? t : fallback
 }
+
+// ─────────────────────────────────────────────────────────────
+// 档位天花板（第二十七轮新增）
+// ─────────────────────────────────────────────────────────────
+
+/**
+ * ★★★ 档位天花板 —— 设备能承受的最高档位
+ *
+ * 【为什么需要它 —— 这是「档位不够」的反方向问题】
+ *
+ * 第二十六轮做了 `minModelTier` 检查，解决的是：
+ *   「当前档位**太低**，这个场景可能做不好」。
+ *
+ * ★★★ 但还有另一个方向，本项目至今**完全没有防护**：
+ *   「当前档位**太高**，这台机器承受不住」。
+ *
+ *   真实场景（不是理论）：
+ *     用户在 8GB 笔记本上，手动选了一个 9B 模型（4.9GB）
+ *     → 系统内存不够 → 操作系统开始疯狂换页
+ *     → **整机卡死**，用户以为软件坏了，重启
+ *     → 体验比「用小模型效果差一点」差得多。
+ *
+ *   而本项目的自动配置（第十轮）会**自动**避免这个 ——
+ *   但用户可以手动选模型，配置文件里也可以写死。
+ *
+ * ★★★ 这对齐 FinOps / Agent Spend Guardrails 的 model-tier ceiling：
+ *   「禁止未经批准使用超出设备能力的模型」——
+ *   否则一次「升档」会让整台机器卡死，而代价由用户承担。
+ *
+ * 【语义】
+ *
+ *   `ceiling` = 设备能承受的**最高**档位。
+ *   实际使用的档位**高于** ceiling → 必须拦下。
+ *
+ *   ★ 注意方向与 `minModelTier` **正好相反**：
+ *     minModelTier —— 实际 < 要求 → 警告（可能做不好）
+ *     ceiling       —— 实际 > 上限 → 阻断（会卡死机器）
+ *
+ *   ★★ 为什么 ceiling 是**阻断**而 minModelTier 只是**警告**：
+ *     「档位太低」= 结果可能差一点，用户能接受；
+ *     「档位太高」= 机器会卡死，用户会失去耐心并放弃产品。
+ *     后者的代价高得多。
+ */
+export type TierCeiling = ModelTier
+
+/**
+ * ★ 判断「实际使用的档位是否超出了设备天花板」
+ *
+ * @param actual 实际使用的档位
+ * @param ceiling 设备能承受的最高档位
+ * @returns true = 超出了天花板（应当阻断）
+ */
+export function exceedsCeiling(actual: ModelTier, ceiling: TierCeiling): boolean {
+  return tierRank(actual) > tierRank(ceiling)
+}

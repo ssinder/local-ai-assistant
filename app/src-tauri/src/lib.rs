@@ -21,6 +21,7 @@ pub mod hw;
 pub mod permission;
 pub mod sidecar;
 pub mod smoke;
+pub mod usage_log;
 
 /// ★★★ 真机验证测试（第十轮新增）
 ///
@@ -59,3 +60,4 @@ mod weak_device;
 pub use commands::AppState;
 pub use hw::{Backend, HardwareTier};
 pub use permission::Permissions;
+pub use usage_log::{UsageLog, UsageRecord, UsageSummary};
