@@ -40,7 +40,15 @@ import { nodeFileIO, nodeScenarioSource } from './test_host.ts'
 import { LLMClient } from '../app/src/orchestrator/llm.ts'
 
 const SCENARIOS_ROOT = resolve(import.meta.dirname, '../app/scenarios')
-const BASE_URL = 'http://127.0.0.1:8399'
+// ★ 端口可覆盖 —— 与其余 e2e 脚本保持一致（E2E_PORT）
+//
+// ★ 为什么必须一致：
+//   之前这里硬编码 8399，其余 7 个 e2e 脚本都读 `E2E_PORT`。
+//   后果是「换端口跑 e2e」时这两个脚本**静默打到另一个引擎** ——
+//   如果那个引擎参数不对（比如缺 --reasoning off），
+//   报出来的错是「模型产生了思考内容」，与真实原因毫无关联，极难排查。
+const PORT = Number(process.env.E2E_PORT ?? 8399)
+const BASE_URL = `http://127.0.0.1:${PORT}`
 const API_KEY = 'testkey123'
 
 let passed = 0

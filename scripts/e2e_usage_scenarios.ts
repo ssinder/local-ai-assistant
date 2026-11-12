@@ -47,7 +47,10 @@ import { nodeFileIO, nodeScenarioSource } from './test_host.ts'
 import { LLMClient } from '../app/src/orchestrator/llm.ts'
 
 const SCENARIOS_ROOT = resolve(import.meta.dirname, '../app/scenarios')
-const BASE_URL = 'http://127.0.0.1:8399'
+// ★ 端口可覆盖 —— 与其余 e2e 脚本保持一致（E2E_PORT）
+//   理由同 e2e_output_preview.ts：硬编码会让「换端口」时静默打到别的引擎。
+const PORT = Number(process.env.E2E_PORT ?? 8399)
+const BASE_URL = `http://127.0.0.1:${PORT}`
 const API_KEY = 'testkey123'
 
 let passed = 0

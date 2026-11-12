@@ -21,6 +21,16 @@ export default defineConfig({
     //   dist/ 已在 .gitignore 里，不需要每次清空；
     //   真要清空时手动 `rm -rf dist` 即可。
     emptyOutDir: false,
+    // ★★★ **只打包真正的产品入口** —— preview.html 是开发用的模拟器，
+    //   不该进安装包。
+    //   ★ 为什么必须显式排除：
+    //     Vite 的 `root: 'src'` 意味着**根目录下的每个 .html 都会被打包**。
+    //     不排除的话，安装包里会多一个 preview.html + 一份 mock 数据 ——
+    //     用户看到两个入口会困惑，而 mock 里的假统计（38 次运行）也可能
+    //     被误当成真实数据。
+    rollupOptions: {
+      input: 'src/index.html',
+    },
   },
   server: {
     port: 5173,

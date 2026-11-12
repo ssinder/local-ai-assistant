@@ -480,6 +480,11 @@
             改简历
           </button>
           <button class="scenario-tab" data-scenario="paper-polish">润色论文</button>
+          <!-- ★★★ 第三十二轮：合同审查场景接入界面 ★★★
+               ★ 场景包、引擎、护栏、e2e 早就全部就绪，
+                 只差界面这一层 —— 结果是「使用统计里看得见合同审查，
+                 但用户找不到入口」，功能存在却等于不存在。 -->
+          <button class="scenario-tab" data-scenario="contract-review">审合同</button>
         </div>
       </div>
 
@@ -546,6 +551,40 @@
           <br />
           <strong>改了什么会直接显示在下面</strong>（不用你打开文件找）——
           每处改动都写清楚了是把哪几个字改成了哪几个字。
+        </div>
+      </div>
+
+      <!-- ── 场景 3：合同审查（第三十二轮接入）── -->
+      <div class="scenario-panel" id="panel-contract-review" style="display: none">
+        <div class="field">
+          <label for="in-contract-path">合同文件</label>
+          <div class="file-pick">
+            <input type="text" id="in-contract-path" placeholder="选择 .txt / .md 文件" readonly />
+            <button id="btn-pick-contract">选择文件</button>
+          </div>
+          <p class="field-hint">
+            支持纯文本合同（.txt / .md）。合同会用「第 X 条」切开逐条看。
+          </p>
+        </div>
+
+        <!-- ★★★ 把「会发生什么」讲在前面 ★★★
+             ★ 为什么合同场景更需要这段：
+               合同审查是本产品里**唯一**涉及「替用户做判断」的场景 ——
+               论文润色改的是措辞，简历改写改的是表达，
+               而合同审查会直接告诉用户「这条对你不利」。
+               → 用户必须知道：哪些结论是**规则算出来的**（确定），
+                 哪些是**模型判的**（可能有误），以及怎么核对。 -->
+        <div class="callout">
+          <strong>这个工具会做什么：</strong>先把合同按条款切开，
+          再用固定的数值规则扫描常见风险（付款周期过长、违约金过高、竞业限制过久……），
+          然后逐条判断条款对你是否不利，最后给出谈判建议。
+          <br />
+          <strong>不会做什么：</strong>不改你的合同原文、不替你改条款、不编造原文里没有的条款。
+          <br />
+          <strong>规则命中的风险一定会出现在报告里</strong> —— 这部分是按数值算出来的，不是模型说的；
+          模型判定的部分会标注理由，<strong>你得自己核对</strong>。
+          <br />
+          <strong>这不是法律意见</strong>：重大合同请找执业律师复核。
         </div>
       </div>
 

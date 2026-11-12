@@ -374,7 +374,30 @@ export function validateBusiness(
       const msg = rule.check(value, ctx)
       if (msg) issues.push({ path: '$', message: `[${ruleId(rule)}] ${msg}`, level: 'error' })
     } catch (e) {
-      issues.push({ path: '$', message: `[${ruleId(rule)}] 校验器异常: ${(e as Error).message}`, level: 'warning' })
+      // ★★★ 第三十二轮修正：校验器异常 = **规则失效** = 校验失败 ★★★
+      //
+      // ★★★ 原来这里 level 是 'warning' → `ok` 仍是 true → 整条规则**永久失效**：
+      //   业务规则是场景作者写在 YAML 里、用 `new Function` 编译的 JS 片段。
+      //   规则里一个手滑（比如 `para['body']` 而 `para` 是 undefined）
+      //   就会让**整条规则失效**，而流程正常成功、产出照常交付。
+      //
+      // ★★ 这比「规则报错」危险得多：
+      //   报错 = 用户知道出问题了；
+      //   静默失效 = 用户拿到一份「通过了长度守恒检查」但实际没检查的结果。
+      //   ★ 与项目铁律一致：「护栏失效比没有护栏更危险」。
+      //
+      // ★ 为什么不能靠「重试」解决：
+      //   规则代码里的 bug 不会因为重试而消失 —— 重试只会烧掉 token
+      //   然后以「重试耗尽」的形式失败，把「配置错误」伪装成「模型不行」。
+      //   → 明确报错，让场景作者去修规则。
+      issues.push({
+        path: '$',
+        message:
+          `[${ruleId(rule)}] 校验器异常: ${(e as Error).message}\n` +
+          `  → 这条业务规则**已失效**（校验器自身报错），不能算「检查通过」。\n` +
+          `  → 请检查场景 manifest 里这条规则的 check 代码。`,
+        level: 'error',
+      })
     }
   }
   return { ok: issues.every((i) => i.level !== 'error'), issues }

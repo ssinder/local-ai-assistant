@@ -530,6 +530,29 @@ mod tests {
         assert_eq!(all[1].retries, 2);
     }
 
+    /// ★★★ 打印一条真实记录的 JSON —— 给「测试指南」当参考
+    ///
+    /// ★★★ 为什么要有这个测试：
+    ///   文档里给出的隐私自检示例必须与**真实字节**一致，
+    ///   否则用户照着核对会以为「格式不对 = 有问题」。
+    ///   → 这里把真实序列化结果打印出来，文档直接抄它。
+    #[test]
+    fn print_record_shape_for_docs() {
+        let r = rec(true, "", 2389, 0, 6);
+        let json = serde_json::to_string(&r).unwrap();
+        println!("记录形状：{json}");
+        // ★ 断言字段顺序与文档一致（camelCase）
+        assert!(json.starts_with(r#"{"ts":"#), "应从 ts 开始：{json}");
+        assert!(json.contains(r#""scenarioId":"resume-rewrite""#));
+        assert!(json.contains(r#""modelTier":"small""#));
+        assert!(json.contains(r#""ok":true"#));
+        assert!(json.contains(r#""errorCode":"""#));
+        assert!(json.contains(r#""degraded":false"#));
+        assert!(json.contains(r#""tokens":2389"#));
+        assert!(json.contains(r#""latencyMs":1234"#));
+        assert!(json.contains(r#""perTool":{"read_file":1}"#));
+    }
+
     #[test]
     fn read_all_on_missing_file_returns_empty() {
         let log = UsageLog::new(std::env::temp_dir().join("wb-usage-never-exists/x.jsonl"));

@@ -126,6 +126,22 @@ steps:
             }
             return null;
           }
+      # ★★★ 第三十二轮新增：轻量路径也要保证「建议 ↔ 风险」一一对应 ★★★
+      #   轻量路径下规则库没命中 → 风险点必须为空 → 建议也必须为空。
+      #   但「必须为空」这件事目前**只由上一条规则间接保证**（它管风险点不管建议）。
+      #   → 模型若凭空产出「谈判建议」而风险点为空，报告就自相矛盾。
+      - id: advice_matches_risk_count
+        description: 谈判建议条数必须与风险点条数一致（一一对应）
+        check: |
+          (value) => {
+            const v = value || {};
+            const risks = Array.isArray(v['风险点']) ? v['风险点'] : [];
+            const advice = Array.isArray(v['谈判建议']) ? v['谈判建议'] : [];
+            if (risks.length !== advice.length) {
+              return `风险点有 ${risks.length} 条，谈判建议有 ${advice.length} 条 —— 两者必须一一对应（每个风险点都要有一条可操作的建议）`;
+            }
+            return null;
+          }
 
   # ── 轻量路径的导出 ────────────────────────────────────────
   #   ★★★ 为什么两条路径各自带一个 export，而不是共用一个：
@@ -277,6 +293,35 @@ steps:
             const cap = hits + findings + 2;
             if (risks > cap) {
               return `风险点有 ${risks} 条，但可解释的来源最多 ${cap} 条（规则命中 ${hits} + 模型判定 ${findings}）—— 多出来的多半是编造的`;
+            }
+            return null;
+          }
+      # ★★★ 第三十二轮新增：谈判建议必须与风险点一一对应 ★★★
+      #
+      # ★★★ 这条护栏修的是一个「声明了但没生效」的约定：
+      #   schemas/report.json 里写着「条数必须与「风险点」一样多，一一对应」，
+      #   prompts 里也写着「一一对应」——
+      #   但**没有任何一层在检查**。
+      #   → 小模型偶尔不遵守（把两个风险合并成一条建议），
+      #     e2e 就随机失败，而失败原因看起来像「引擎不稳定」。
+      #
+      # ★★ 为什么必须靠护栏而不是靠 schema：
+      #   JSON Schema 的 `description` 只是**给模型看的提示**，
+      #   它不校验数组长度之间的关系 ——
+      #   → 「声明」和「生效」之间隔着一层，只有护栏能补上。
+      #
+      # ★ 为什么这条护栏值得存在：
+      #   建议与风险点是一一对应的，用户才会拿报告逐条对照处理。
+      #   少一条建议 = 有一个风险没有谈判方案 = 报告不可用。
+      - id: advice_matches_risk_count
+        description: 谈判建议条数必须与风险点条数一致（一一对应）
+        check: |
+          (value) => {
+            const v = value || {};
+            const risks = Array.isArray(v['风险点']) ? v['风险点'] : [];
+            const advice = Array.isArray(v['谈判建议']) ? v['谈判建议'] : [];
+            if (risks.length !== advice.length) {
+              return `风险点有 ${risks.length} 条，谈判建议有 ${advice.length} 条 —— 两者必须一一对应（每个风险点都要有一条可操作的建议）`;
             }
             return null;
           }

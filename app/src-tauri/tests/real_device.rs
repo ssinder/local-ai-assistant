@@ -117,22 +117,77 @@ fn real_models_directory_selects_the_right_model() {
     ];
 
     let d = real_device();
-    let s = Selector::new(&candidates, d).select();
+    let s = Selector::new(&candidates, d.clone()).select();
 
     println!(
         "真机选型：{}（准确率 {}%）—— {}",
         s.file_name, s.measured_accuracy, s.reason
     );
-
-    // ★★★ 真机（本机 24GB）必须选 4B —— 准确率最高的
-    assert_eq!(
-        s.file_name, "qwen3.5-4b-q4km.gguf",
-        "24GB 机器应该选准确率最高的 4B"
+    println!(
+        "真机状态：总量 {}GB，可用 {}GB（此刻内存压力会波动）",
+        d.total_memory_gb, d.available_memory_gb
     );
-    assert_eq!(s.measured_accuracy, 92);
-    assert!(s.can_run, "24GB 机器 + 28GB 磁盘，应该能跑：{}", s.blocked_reason);
 
-    // ★★★ 塌陷的两个 MiniCPM 必须出现在被排除列表里
+    // ★★★ 第三十二轮修正：断言「选型与当前状态自洽」，而不是「必须选 4B」★★★
+    //
+    // ★★★ 原断言 `assert_eq!(s.file_name, "qwen3.5-4b-q4km.gguf")` 是**测错了东西**：
+    //
+    //   产品的选型契约（autopilot.rs 注释写得很明确）是：
+    //     「**总量定上限，可用内存定可行性**」——
+    //     `tier_ceiling` 由**物理总量**决定（不受内存压力影响），
+    //     但 `fits_in_memory` 用的是**此刻的可用内存**。
+    //
+    //   而 `available_memory_gb()` 走 `memory_pressure -Q` ——
+    //   它反映的是**系统此刻的内存压力**，会随其他进程剧烈波动。
+    //   实测：本机 24GB，可用内存从 4.8GB（20%）到 11.5GB（48%）都出现过。
+    //
+    //   → 当可用内存掉到 4GB 附近时，4B 的余量比 < 0.5 → 判定「跑不动」
+    //     → 选型器正确地降到 2B → 但测试硬编码「必须选 4B」→ **随机失败**。
+    //
+    //   ★★ 这就是「测试与产品用不同的量算同一件事」——
+    //     测试断言的是一个**随环境漂移**的值，而不是产品的不变式。
+    //   ★★ 症状：单跑该测试必过；全量并发跑时随机失败
+    //     （cargo test 并发执行 + 引擎占内存 → 内存压力上升 → 可用内存下降）。
+    //
+    // → 改成断言**产品真正的不变式**：选中的模型必须在当前状态下跑得动，
+    //   且必须是所有「跑得动」的候选里准确率最高的。
+    assert!(
+        s.can_run,
+        "真机应该能跑起来：{}",
+        s.blocked_reason
+    );
+
+    // 断言 1：选中的模型必须满足「此刻内存跑得动」
+    let profile = crate::autopilot::profile_for(&s.file_name, size_of_selected(&s.file_name));
+    assert!(
+        d.fits_in_memory(&profile),
+        "选中的 {} 在可用内存 {}GB 下跑不动 —— 选型器不该选它",
+        s.file_name,
+        d.available_memory_gb
+    );
+
+    // 断言 2：在「跑得动」的候选里，它必须是准确率最高的
+    //   （这才是「选型正确」的真正含义）
+    let ceiling = d.tier_ceiling();
+    for (name, size) in &candidates {
+        if name == "minicpm5-2b-q4km.gguf" || name == "minicpm5-1b-q4km.gguf" {
+            continue; // 已知塌陷，本就该被排除
+        }
+        let p = crate::autopilot::profile_for(name, *size);
+        if d.fits_in_memory(&p) && p.measured_accuracy > profile.measured_accuracy {
+            // ★ 只有当这个更准的模型**也在档位上限内**时才该被选中
+            let model_tier = crate::autopilot::tier_for(name, *size);
+            let within_ceiling = matches!(model_tier, Some(t) if t <= ceiling);
+            if within_ceiling {
+                panic!(
+                    "选中了 {}（准确率 {}），但 {}（准确率 {}）同样跑得动且更准",
+                    s.file_name, profile.measured_accuracy, name, p.measured_accuracy
+                );
+            }
+        }
+    }
+
+    // ★★★ 塌陷的两个 MiniCPM 必须出现在被排除列表里（与内存状态无关，恒成立）
     for bad in ["minicpm5-2b-q4km.gguf", "minicpm5-1b-q4km.gguf"] {
         assert!(
             s.rejected.iter().any(|r| r.file_name == bad),
@@ -140,6 +195,23 @@ fn real_models_directory_selects_the_right_model() {
             bad
         );
     }
+}
+
+/// ★ 查选中模型在候选表里的真实体积
+fn size_of_selected(file_name: &str) -> u64 {
+    for (name, size) in [
+        ("qwen3.5-0.8b-q4km.gguf", 532_517_120u64),
+        ("qwen3.5-2b-q4km.gguf", 1_280_835_840),
+        ("qwen3.5-4b-q4km.gguf", 2_740_937_888),
+        ("qwen3-4b-2507-q4km.gguf", 2_497_280_736),
+        ("minicpm5-2b-q4km.gguf", 1_561_318_368),
+        ("minicpm5-1b-q4km.gguf", 688_065_920),
+    ] {
+        if name == file_name {
+            return size;
+        }
+    }
+    0
 }
 
 #[test]

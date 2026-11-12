@@ -352,6 +352,25 @@ const SCENARIOS: ScenarioUiConfig[] = [
     //   → 用户不必打开文件就能核对改动。
     previewOutput: { output: 'change_report', title: '逐段改动对照' },
   },
+  {
+    // ★★★ 第三十二轮：合同审查接入界面 ★★★
+    //
+    // ★★★ 为什么这个场景值得单独说明：
+    //   它是**唯一一个「已经全部做好却没接到界面上」**的场景 ——
+    //   场景包（app/scenarios/contract-review/）、引擎支持、护栏、
+    //   真机 e2e 全部就绪且通过，
+    //   但前端 `SCENARIOS` 列表里没有它。
+    //   → 后果：使用统计里明明显示「合同审查 3 次」，
+    //     用户却找不到入口 —— 功能存在，但等于不存在。
+    //
+    // ★ 输出是 JSON（报告本身是结构化的：风险点 / 建议 / 总体评价）
+    id: 'contract-review',
+    name: '审合同',
+    title: '开始审查',
+    runLabel: '开始审查',
+    outputFile: '合同审查报告.json',
+    outputLabel: '审查完成，结果已保存到：',
+  },
 ]
 
 /** ★ 当前选中的场景 id */
@@ -388,6 +407,10 @@ const state = {
     paperPath: '' as string,
     /** ★★★ 论文文件所在目录（第二十八轮新增） */
     paperDir: '' as string,
+    /** ★★★ 用户选的合同文件绝对路径（第三十二轮新增） */
+    contractPath: '' as string,
+    /** ★★★ 合同文件所在目录（第三十二轮新增） */
+    contractDir: '' as string,
     /** 是否正在执行 */
     running: false,
     /** 已完成的进度项（用于渲染进度列表） */
@@ -973,11 +996,17 @@ function updateScenarioButton(): void {
  * ★ 每个场景的必填项不一样：
  *   - 简历改写：要文件 + 目标岗位
  *   - 论文润色：只要文件（论文本身已经说明了要润色成什么样）
+ *   - 合同审查：只要文件（合同本身就是待审对象）
  */
 function scenarioReady(): boolean {
   const s = state.scenario
-  if (currentScenarioId() === 'paper-polish') {
+  const id = currentScenarioId()
+  if (id === 'paper-polish') {
     return s.paperPath.length > 0
+  }
+  // ★★★ 第三十二轮：合同审查只要文件 ★★★
+  if (id === 'contract-review') {
+    return s.contractPath.length > 0
   }
   return s.resumePath.length > 0 && s.targetRole.trim().length > 0
 }
@@ -1081,6 +1110,20 @@ async function pickPaperFile(): Promise<void> {
 }
 
 /**
+ * ★★★ 选择合同文件（第三十二轮新增）
+ *
+ * ★ 与选简历/论文一样：选完自动授权所在目录。
+ */
+async function pickContractFile(): Promise<void> {
+  await pickFileAndGrant((file, dir) => {
+    state.scenario.contractPath = file
+    state.scenario.contractDir = dir
+    $<HTMLInputElement>('#in-contract-path').value = file
+    updateScenarioButton()
+  }, '合同文件')
+}
+
+/**
  * ★★★ 渲染产出物预览（第三十轮新增）
  *
  * ★★★ 实现放在 `orchestrator/output-preview.ts` —— 不在这里：
@@ -1140,6 +1183,15 @@ function buildScenarioInputs(cfg: ScenarioUiConfig): ScenarioInputs | null {
     return {
       input: { file: s.paperPath },
       sourceDir: s.paperDir,
+    }
+  }
+  // ★★★ 第三十二轮：合同审查的输入组装 ★★★
+  //   contract-review 的 manifest 只用 {{input.file}} —— 不需要额外参数。
+  if (cfg.id === 'contract-review') {
+    if (!s.contractPath) return null
+    return {
+      input: { file: s.contractPath },
+      sourceDir: s.contractDir,
     }
   }
   // ── 默认：简历改写 ──
@@ -1322,6 +1374,8 @@ async function main(): Promise<void> {
   $('#btn-pick-resume').addEventListener('click', () => void pickResumeFile())
   // ★ 论文润色（第二十八轮新增）
   $('#btn-pick-paper').addEventListener('click', () => void pickPaperFile())
+  // ★ 合同审查（第三十二轮新增）
+  $('#btn-pick-contract').addEventListener('click', () => void pickContractFile())
   $('#btn-run-scenario').addEventListener('click', () => void runCurrentScenario())
   $<HTMLInputElement>('#in-target-role').addEventListener('input', () => {
     state.scenario.targetRole = $<HTMLInputElement>('#in-target-role').value

@@ -28,7 +28,7 @@
 
 import type { ValidationIssue } from './guard.ts'
 import { collectStrings, effectiveLength } from './sanity-internal.ts'
-import { exceedsCeiling, tierAtLeast, type ModelTier } from './tier.ts'
+import { exceedsCeiling, tierAtLeast, TIER_ORDER, type ModelTier } from './tier.ts'
 
 export interface CheckResult {
   ok: boolean
@@ -142,6 +142,40 @@ export function checkCapability(opts: CapabilityCheckOptions): CheckResult {
   const required = opts.minModelTier
   // 没声明最低档位 → 不限制
   if (!required) return { ok: true, issues: [] }
+
+  // ★★★ 第三十二轮修正：非法档位名必须**报错**，不能当最低档放行 ★★★
+  //
+  // ★★★ 这是一个「看起来生效、实际完全不生效」的约束 ——
+  //   `tierRank()` 对未知档位返回 0（兜底），于是
+  //   `tierAtLeast('tiny', 'samll')` = `0 >= 0` = **true** → 直接放行，
+  //   **连警告都没有**。
+  //
+  //   真实场景：场景作者把 manifest 里的
+  //     `minModelTier: small` 拼成 `samll`
+  //   → 约束**完全静默失效**，用户以为场景在保护自己，
+  //   实际上一路裸奔到 tiny 档，输出质量塌了也不知道为什么。
+  //
+  // ★ 为什么必须是 error 而不是 warning：
+  //   档位拼错是**场景配置写错了**，不是「当前设备勉强够用」。
+  //   它必须让场景作者/用户看见，而不是被当成一条普通提示淹没。
+  //   （配置错误不能靠「换个更大的模型」来解决 —— 换个模型也不解决拼写错误。）
+  const validTiers = TIER_ORDER as readonly string[]
+  if (!validTiers.includes(required)) {
+    return {
+      ok: false,
+      issues: [
+        {
+          path: '$',
+          message:
+            `场景声明的 minModelTier「${required}」不是有效的档位名。\n` +
+            `  → 有效档位只有：${validTiers.join('、')}。\n` +
+            `  → 这是场景配置写错了，约束因此完全没有生效（不会被当成「最低要求」放行）。\n` +
+            `  → 请修正场景 manifest 里的 minModelTier 拼写。`,
+          level: 'error',
+        },
+      ],
+    }
+  }
 
   // 够档 → 放行
   if (tierAtLeast(opts.currentTier, required)) return { ok: true, issues: [] }

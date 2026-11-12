@@ -166,9 +166,32 @@ export const readFileTool: ScriptTool = async (args, ctx) => {
       `原始 ${raw.length} 字`,
     )
     const truncated = raw.slice(0, maxChars)
-    // ★ 截断后必须**告知并拦截**，而不是静默继续
+
+    // ★★★ 第三十二轮修正：静默截断（原实现有个致命漏洞）★★★
+    //
+    // ★★★ 原实现：把**已经截断过的文本**交给 preflightInput 去「检测截断」——
+    //   而 preflight 的截断检测是**内容启发式**：
+    //     ① 结尾有省略号/「已截断」标记
+    //     ② 结尾停在逗号处
+    //     ③ 引号没配平
+    //
+    //   ★ 但**代码自己造的截断点不需要长得像截断** ——
+    //     一份 48000 字的合同切到 40000 字，切点恰好在句号，
+    //     三条启发式**一条都不命中** → 预检返回 ok=true →
+    //     → 模型只看到前 40000 字，流程**正常成功**，
+    //       用户拿到一份基于半份原文的审查结果，**没有任何一层报错**。
+    //
+    //   实测复现（第三十二轮）：
+    //     原文 48000 字 / maxChars 40000 → 预检 ok=true，issues=[]
+    //
+    // ★★ 修法：**显式标记截断**，让事实不依赖内容猜测。
+    //   代码已经确切知道 `raw.length > maxChars`（这就是截断的事实本身），
+    //   把这个事实写进文本末尾 → preflight 的标记检测**必定命中**。
+    //   → 无论切点长什么样，都不会再静默放行。
+    const truncatedMarked = `${truncated}\n……（内容截断：文件共 ${raw.length} 字，此处只包含前 ${maxChars} 字）`
+
     const verdict = preflightInput(
-      { text: truncated, source: `文件 ${abs}` },
+      { text: truncatedMarked, source: `文件 ${abs}` },
       { ...(ctx.preflight ?? {}), allowTruncation: false },
     )
     const truncIssue = verdict.issues.find((i) => i.message.includes('截断'))
@@ -180,7 +203,7 @@ export const readFileTool: ScriptTool = async (args, ctx) => {
         `  → 请拆分文件，或在场景里调大 maxChars。`,
       )
     }
-    return truncated
+    return truncatedMarked
   }
 
   // ★ 内容完整性预检
@@ -580,7 +603,7 @@ export const splitPaperTool: ScriptTool = async (args, ctx) => {
  *   → 这里必须**按位置**对上，而不是靠模型给的序号 ——
  *     序号是模型给的，可能错；位置是引擎给的，一定对。
  */
-export const assemblePaperTool: ScriptTool = async (args) => {
+export const assemblePaperTool: ScriptTool = async (args, ctx) => {
   const paragraphs = args['paragraphs']
   const polished = args['polished']
 
@@ -670,10 +693,22 @@ export const assemblePaperTool: ScriptTool = async (args) => {
     // ★ 注意：这里**不抛错** —— 部分段落失败已经由 foreach 的 onError 语义决定了
     //   （默认 abort，所以正常流程走到这里时 dropped 必然是 0）。
     //   → 但若场景配了 keepGoing，就要让用户看见「有 N 段没润色」。
-    ctx?.onProgress?.(
-      `有 ${dropped} 段没有取到润色结果，这些段落保留原文`,
-      `共 ${bodyParas.length} 段正文`,
-    )
+    //
+    // ★★★ 第三十二轮修正：`ctx` 之前**根本没在形参里声明** ——
+    //   函数签名是 `async (args) => {...}`，这里却写 `ctx?.onProgress?.()`。
+    //   可选链只能防「ctx 为 null/undefined」，**防不住「ctx 未声明」** ——
+    //   那会抛 `ReferenceError: ctx is not defined`，
+    //   整个论文聚合直接崩掉（keepGoing 场景必崩）。
+    //   → 形参补上 ctx；并且回调本身要兜住，
+    //     因为进度回调属于「展示层」，不该让它的异常破坏内容聚合。
+    try {
+      ctx?.onProgress?.(
+        `有 ${dropped} 段没有取到润色结果，这些段落保留原文`,
+        `共 ${bodyParas.length} 段正文`,
+      )
+    } catch {
+      // 进度回调失败不影响产出 —— 静默忽略
+    }
   }
 
   return full

@@ -170,7 +170,13 @@ export function renderScenarioBreakdown(groups: ScenarioUsage[] | undefined): st
     return (
       b.avgTokensPerSuccess - a.avgTokensPerSuccess ||
       b.runs - a.runs ||
-      a.scenarioId.localeCompare(b.scenarioId)
+      // ★★★ 第三十二轮修正：scenarioId 缺失时不能抛错 ★★★
+      //   缺字段 → undefined → `.localeCompare` 抛 TypeError
+      //   → 而这个函数是在渲染**整个用量面板**的模板字符串里被调用的
+      //   → 一旦抛错，`box.innerHTML = ...` 根本没执行
+      //   → 连本来正常的全局统计也一起消失。
+      //   用空串兜底（与本模块其它降级保持同一口径）。
+      String(a.scenarioId ?? '').localeCompare(String(b.scenarioId ?? ''))
     )
   })
 

@@ -309,6 +309,36 @@ export class LLMClient {
         return result
       }
 
+      // ★★★ 第三十二轮修正：空 content 必须**独立**判失败 ★★★
+      //
+      // ★★★ 为什么要有这条独立判定（原来没有）：
+      //   上面那条只在「有思考内容」时失败。
+      //   → `allowReasoning=true` 时它**整个被跳过**，
+      //     而此时 content 为空 + 无思考 → `ok=true, content=''`。
+      //   → 上层拿空串去 `stripCodeFence` → JSON 解析失败 →
+      //     报「JSON 语法错误: 原始输出: 」——
+      //     **诊断方向完全错**（以为是模型输出格式坏，其实是根本没输出）。
+      //
+      // ★★ 为什么 `allowReasoning=true` 也要判空：
+      //   选项注释写的是「置 true 时若 reasoningLength > 0 会判失败而非静默使用空 content」——
+      //   但真正要防的是「**空 content**」这件事本身，
+      //   不是「有没有思考」。空内容在任何模式下都是故障。
+      //
+      // ★ 判断放在「思考判定之后」：
+      //   这样「有思考」时先报「思考内容」（更具体的成因），
+      //   只有「既没思考也没内容」才报「空内容」。
+      if (!content.trim()) {
+        result.ok = false
+        result.error =
+          reasoningLength > 0
+            ? `模型只返回了思考内容（${reasoningLength} 字），实际输出为空。` +
+              `请确认 sidecar 启动参数包含 --reasoning off，且所用模型是非思考型。`
+            : `模型返回了空内容（既没有正文也没有思考内容）。\n` +
+              `  → 常见原因：模型被 max_tokens 限制得太早、或上下文已满。\n` +
+              `  → 请缩短输入内容，或调大该步骤的 maxTokens 后重试。`
+        return result
+      }
+
       // ★ 输出被截断要单独识别 —— 重试提示不同（见 chatWithRetry）
       if (result.finishReason === 'length') {
         result.ok = false

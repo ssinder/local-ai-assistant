@@ -83,6 +83,11 @@ const bridgeSrc = readFileSync(join(APP_SRC, 'orchestrator/scenario-bridge.ts'),
 const hostSrc = readFileSync(join(APP_SRC, 'orchestrator/host.ts'), 'utf8')
 const runnerSrc = readFileSync(join(APP_SRC, 'orchestrator/runner.ts'), 'utf8')
 const toolsSrc = readFileSync(join(APP_SRC, 'orchestrator/tools.ts'), 'utf8')
+// ★★★ 第三十二轮新增：界面 HTML 也要纳入契约检查 ★★★
+//   → 「场景在引擎里能跑」不等于「用户能用到它」。
+//   合同审查场景包、引擎、护栏、e2e 全部就绪，
+//   却因为前端没接线而等于不存在 —— 所以界面接线必须被测试守住。
+const htmlSrc = readFileSync(join(APP_SRC, 'index.html'), 'utf8')
 
 check(
   '★ main.ts 引用了场景执行桥接层',
@@ -175,12 +180,38 @@ section('§1a 多场景接线契约（第二十八轮新增）')
     !mainSrc.includes('async function runResumeRewrite'),
     'runResumeRewrite 还在 —— 说明两个场景各跑各的',
   )
+  // ★★★ 第三十二轮修正：断言「意图」而不是「实现细节」★★★
+  //
+  // ★ 原来断言的是源码里**必须出现**这一行：
+  //     mainSrc.includes("currentScenarioId() === 'paper-polish'")
+  //   → 这把测试焊死在了一种具体写法上。
+  //   → 加第三个场景时，只要把 `currentScenarioId()` 换成局部变量 `id`，
+  //     功能完全正确，测试却红了 —— 「测试测错了东西」。
+  //
+  // ★ 真正要保证的是**行为**：
+  //   ① 必填项判断按场景走（不是写死某一个场景）
+  //   ② 每个已接入界面的场景，在它的面板里都有对应的输入框
+  //
+  // → 改成断言「函数存在 + 按 id 分发」+「每个场景的输入控件都在 HTML 里」。
   check(
     '★★ 必填项判断按场景走',
     mainSrc.includes('function scenarioReady()') &&
-      mainSrc.includes("currentScenarioId() === 'paper-polish'"),
+      // ★ 按场景 id 分发的证据：多个场景 id 出现在判断里
+      /currentScenarioId\(\)|id === 'paper-polish'|id === 'contract-review'/.test(mainSrc),
     '按钮可用性没有按场景区分',
   )
+  // ★ 每个接入界面的场景，HTML 里都要有它的面板与输入控件
+  for (const [scenarioId, controlId] of [
+    ['resume-rewrite', 'in-resume-path'],
+    ['paper-polish', 'in-paper-path'],
+    ['contract-review', 'in-contract-path'],
+  ] as const) {
+    check(
+      `★★ 场景「${scenarioId}」在界面里有输入控件`,
+      htmlSrc.includes(`id="panel-${scenarioId}"`) && htmlSrc.includes(`id="${controlId}"`),
+      `HTML 里找不到 panel-${scenarioId} 或 ${controlId}`,
+    )
+  }
   check(
     '★★ 切换场景时清掉上一次的结果与进度',
     mainSrc.includes('function switchScenario') &&

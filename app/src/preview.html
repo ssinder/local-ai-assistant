@@ -1,0 +1,629 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>本地 AI 助手 —— 界面预览（模拟后端）</title>
+  <style>
+    /* ★★★ 样式：面向小白的极简界面 ★★★
+       规则：大字号、大按钮、对比强、每屏一件事 */
+    :root {
+      --bg: #f7f7f5;
+      --card: #ffffff;
+      --text: #1f1f1d;
+      --text-2: #6b6b66;
+      --line: #e3e1da;
+      --accent: #185fa5;
+      --accent-soft: #e6f1fb;
+      --ok: #0f6e56;
+      --ok-soft: #e1f5ee;
+      --warn: #8a5a00;
+      --warn-soft: #fdf3e0;
+      --err: #a32d2d;
+      --err-soft: #fcebeb;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      font-size: 15px;
+      line-height: 1.6;
+    }
+    .wrap { max-width: 720px; margin: 0 auto; padding: 32px 24px 48px; }
+    h1 { font-size: 24px; font-weight: 600; margin: 0 0 6px; }
+    .sub { color: var(--text-2); margin: 0 0 24px; font-size: 14px; }
+
+    .card {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      padding: 20px;
+      margin-bottom: 16px;
+    }
+    .card h2 {
+      font-size: 16px; font-weight: 600; margin: 0 0 14px;
+      display: flex; align-items: center; gap: 8px;
+    }
+    .step {
+      display: inline-flex; align-items: center; justify-content: center;
+      width: 22px; height: 22px; border-radius: 50%;
+      background: var(--accent); color: #fff;
+      font-size: 12px; font-weight: 600; flex: none;
+    }
+    .step.done { background: var(--ok); }
+    .step.wait { background: #cfcfc8; }
+
+    .hw-row {
+      display: flex; justify-content: space-between;
+      padding: 7px 0; border-bottom: 1px solid var(--line); font-size: 14px;
+    }
+    .hw-row:last-child { border-bottom: none; }
+    .hw-label { color: var(--text-2); }
+    .hw-value { font-weight: 500; text-align: right; }
+
+    /* ★★ 自动配置决策报告 —— 让「自动」不等于「黑盒」 */
+    .decision { border-left: 3px solid var(--accent); padding-left: 12px; margin-bottom: 14px; }
+    .decision-title { font-weight: 600; font-size: 15px; margin-bottom: 3px; }
+    .decision-why { color: var(--text-2); font-size: 13.5px; }
+    .decision-degraded {
+      margin-top: 8px; padding: 8px 11px; background: var(--warn-soft);
+      color: var(--warn); border-radius: 7px; font-size: 13px;
+    }
+    .decision-blocked {
+      margin-top: 8px; padding: 9px 11px; background: var(--err-soft);
+      color: var(--err); border-radius: 7px; font-size: 13px; white-space: pre-wrap;
+    }
+    /* ★★★ 上限受限 / 未实测提示 —— 可操作的建议，不是警告 */
+    .decision-hint {
+      margin-top: 8px; padding: 9px 11px; background: var(--accent-soft);
+      color: #0c447c; border-radius: 7px; font-size: 13px;
+    }
+    /* ★★★ 三档适配里的「能跑但会慢」—— 警示语气（比 hint 重） */
+    .decision-warn {
+      margin-top: 8px; padding: 9px 11px; background: var(--warn-soft);
+      color: var(--warn); border-radius: 7px; font-size: 13px;
+    }
+
+    .metrics { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 12px; }
+    .metric {
+      flex: 1 1 120px; background: var(--accent-soft); border-radius: 8px;
+      padding: 9px 11px; font-size: 13px; color: #0c447c;
+    }
+    .metric b { display: block; font-size: 17px; font-weight: 600; }
+
+    /* ★ 被排除的模型 —— 折叠显示，不喧宾夺主 */
+    details.why { margin-top: 12px; }
+    details.why summary {
+      cursor: pointer; font-size: 13px; color: var(--text-2);
+      list-style: none; padding: 5px 0; user-select: none;
+    }
+    details.why summary::-webkit-details-marker { display: none; }
+    details.why summary::before { content: '▸ '; }
+    details.why[open] summary::before { content: '▾ '; }
+    .rejected-item {
+      font-size: 12.5px; color: var(--text-2);
+      padding: 5px 0 5px 12px; border-left: 2px solid var(--line); margin-bottom: 4px;
+    }
+    .rejected-item b { color: var(--text); font-weight: 500; }
+
+    .model-item {
+      display: flex; align-items: center; gap: 10px;
+      padding: 11px 12px; border: 1px solid var(--line);
+      border-radius: 8px; margin-bottom: 8px; cursor: pointer;
+      transition: border-color .12s, background .12s;
+    }
+    .model-item:hover { border-color: var(--accent); background: var(--accent-soft); }
+    .model-item input { width: 17px; height: 17px; accent-color: var(--accent); flex: none; }
+    .model-name { flex: 1; font-size: 14px; word-break: break-all; }
+    .model-size { color: var(--text-2); font-size: 13px; flex: none; }
+    /* ★★★ 模型卡副标题 —— 「下载体积 · 运行内存 · 适配状态」 */
+    .model-sub {
+      display: block; color: var(--text-2); font-size: 12.5px;
+      margin-top: 2px; word-break: normal;
+    }
+    .badge {
+      background: var(--ok-soft); color: var(--ok);
+      font-size: 12px; padding: 1px 8px; border-radius: 10px; flex: none;
+    }
+    .badge.gray { background: #f0efeb; color: var(--text-2); }
+    /* ★★★ 三档适配徽标 —— 对标 Jan 的 Fits / May be slow / Won't fit */
+    .badge.fit-ok { background: var(--ok-soft); color: var(--ok); }
+    .badge.warn { background: var(--warn-soft); color: var(--warn); }
+    .badge.danger { background: var(--err-soft); color: var(--err); }
+    .empty { text-align: center; padding: 28px 12px; color: var(--text-2); }
+    .empty-sub { font-size: 13px; color: #9a9a94; }
+
+    /* ★★★ 隐私边界表 —— 如实列出哪些环节联网 */
+    .privacy-card { border-left: 3px solid var(--ok); }
+    .privacy-card h2 .step { background: var(--ok); }
+    .boundary-row {
+      display: flex; align-items: baseline; gap: 10px;
+      padding: 7px 0; border-bottom: 1px solid var(--line); font-size: 13.5px;
+    }
+    .boundary-row:last-child { border-bottom: none; }
+    .boundary-item { font-weight: 500; flex: none; min-width: 96px; }
+    .boundary-net {
+      font-size: 12px; padding: 1px 8px; border-radius: 10px; flex: none;
+    }
+    .boundary-net.never { background: var(--ok-soft); color: var(--ok); }
+    .boundary-net.local-only { background: var(--accent-soft); color: var(--accent); }
+    .boundary-net.yes { background: var(--warn-soft); color: var(--warn); }
+    .boundary-detail { color: var(--text-2); }
+
+    .actions { display: flex; gap: 10px; }
+    button {
+      flex: 1; padding: 13px 18px; font-size: 15px; font-weight: 500;
+      border-radius: 9px; border: 1px solid var(--line);
+      background: var(--card); color: var(--text); cursor: pointer;
+      font-family: inherit; transition: background .12s, opacity .12s;
+    }
+    button:hover:not(:disabled) { background: #f0efeb; }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    button.primary:hover:not(:disabled) { background: #12487f; }
+    button:disabled { opacity: .45; cursor: not-allowed; }
+    /* ★ 大按钮：一键自动配置 —— 面向小白，主操作必须最大 */
+    button.big { flex: none; width: 100%; padding: 17px 18px; font-size: 16.5px; font-weight: 600; }
+
+    .message {
+      display: none; padding: 12px 14px; border-radius: 9px;
+      font-size: 14px; margin-bottom: 16px; white-space: pre-wrap;
+    }
+    .message.info { background: var(--accent-soft); color: #0c447c; }
+    .message.ok { background: var(--ok-soft); color: var(--ok); }
+    .message.error { background: var(--err-soft); color: var(--err); }
+    /* ★ warn —— 「部分成功」专用（第二十六轮新增）
+       降级交付时既不是成功也不是失败，用独立的颜色区分，
+       免得用户把「拿到了部分结果」误读成「完全失败」。 */
+    .message.warn { background: var(--warn-soft, #fff4e0); color: var(--warn, #8a5a00); }
+
+    .hint { font-size: 13px; color: var(--text-2); margin-top: 10px; }
+    .tip {
+      display: none; margin: 12px 0 0; padding: 9px 12px;
+      background: var(--accent-soft); color: #0c447c;
+      border-radius: 8px; font-size: 13px;
+    }
+    /* ★ 手动覆盖入口：默认收起，不给小白增加认知负担 */
+    .manual-toggle {
+      font-size: 13px; color: var(--text-2); cursor: pointer;
+      margin-top: 14px; user-select: none; display: inline-block;
+    }
+
+    /* ══════════════════════════════════════════════════════════════
+       ★★★ 场景执行卡片（第十九轮新增）
+       ══════════════════════════════════════════════════════════════
+       样式设计原则：
+       - 进度列表要能一眼看出「现在在第几步」
+       - 校验提醒用 warn 色、拦截用 err 色 —— 必须显眼
+       - 用户选的路径可能很长，要能换行显示而不是撑破布局
+    */
+    .field { margin-bottom: 14px; }
+    .field label {
+      display: block; font-size: 13.5px; font-weight: 500; margin-bottom: 5px;
+    }
+    .field .field-hint {
+      font-size: 12.5px; color: var(--text-2); margin-top: 4px;
+    }
+    .field input[type="text"] {
+      width: 100%; padding: 11px 12px; font-size: 14px;
+      border: 1px solid var(--line); border-radius: 8px;
+      background: #fff; color: var(--text); font-family: inherit;
+    }
+    .field input[type="text"]:focus {
+      outline: none; border-color: var(--accent);
+      box-shadow: 0 0 0 3px var(--accent-soft);
+    }
+    .file-pick {
+      display: flex; gap: 8px; align-items: stretch;
+    }
+    .file-pick input[type="text"] { flex: 1; min-width: 0; }
+    .file-pick button { flex: none; padding: 11px 14px; font-size: 13.5px; }
+
+    /* ══════════════════════════════════════════════════════════════
+       ★★★ 场景切换器（第二十八轮新增）
+       ══════════════════════════════════════════════════════════════
+       ★ 设计原则：**看起来像选项，不像菜单**。
+         小白对「下拉菜单」会预期「里面还有别的」，
+         而对「并排的两个按钮」一眼就知道「就这两种，选一个」。
+       ★ 选中态用**填充 + 白字**（不是描边）——
+         描边在小屏和低对比度屏幕上容易看漏。
+    */
+    .scenario-tabs {
+      display: flex; gap: 8px; flex-wrap: wrap;
+    }
+    .scenario-tab {
+      padding: 9px 16px; font-size: 14px;
+      border: 1px solid var(--line); border-radius: 8px;
+      background: #fff; color: var(--text-2); cursor: pointer;
+      font-family: inherit;
+    }
+    .scenario-tab:hover { border-color: var(--accent); color: var(--text); }
+    .scenario-tab.active {
+      background: var(--accent); border-color: var(--accent);
+      color: #fff; font-weight: 500;
+    }
+
+    /* ★ 说明框 —— 讲清楚「会做什么、不会做什么」 */
+    .callout {
+      margin: 4px 0 16px; padding: 12px 14px; border-radius: 9px;
+      background: var(--accent-soft); color: #0c447c;
+      font-size: 13px; line-height: 1.65;
+    }
+    .callout strong { color: var(--accent); }
+
+    /* 进度列表 */
+    .progress-list {
+      margin: 14px 0 0; padding: 0; list-style: none;
+      border-top: 1px solid var(--line);
+    }
+    .progress-item {
+      display: flex; gap: 9px; align-items: flex-start;
+      padding: 8px 0; border-bottom: 1px solid var(--line);
+      font-size: 13.5px;
+    }
+    .progress-item:last-child { border-bottom: none; }
+    .progress-dot {
+      width: 8px; height: 8px; border-radius: 50%; margin-top: 7px;
+      background: var(--text-2); flex: none;
+    }
+    .progress-item.ok .progress-dot { background: var(--ok); }
+    .progress-item.warn .progress-dot { background: var(--warn); }
+    .progress-item.error .progress-dot { background: var(--err); }
+    .progress-item.info .progress-dot { background: var(--accent); }
+    .progress-text { flex: 1; min-width: 0; }
+    .progress-detail {
+      display: block; color: var(--text-2); font-size: 12.5px;
+      margin-top: 2px; white-space: pre-wrap; word-break: break-word;
+    }
+    /* ★★ 校验拦截项 —— 单独加底色，让它跳出来 */
+    .progress-item.warn .progress-text { color: var(--warn); }
+    .progress-item.error .progress-text { color: var(--err); font-weight: 500; }
+
+    .result-box {
+      margin-top: 14px; padding: 13px 15px; border-radius: 9px;
+      background: var(--ok-soft); color: var(--ok); font-size: 13.5px;
+      word-break: break-all;
+    }
+    .result-box a { color: var(--ok); font-weight: 500; }
+    /* ★★ 降级交付的结果框（第二十六轮新增）
+       「部分成功」既不是全成功也不是全失败 → 用警告色，
+       并把详细说明缩排一行，避免和主结论抢注意力。 */
+    .result-box.degraded { background: var(--warn-soft, #fff4e0); color: var(--warn, #8a5a00); }
+    .result-detail {
+      margin-top: 8px; font-size: 12.5px; line-height: 1.6;
+      opacity: 0.9; word-break: break-word;
+    }
+
+    /* ★★★ 使用统计（第二十七轮新增）★★★
+       数字要大、标签要小 —— 让用户一眼看到「跑了多少次」，
+       而不是去读一串指标。 */
+    .usage-grid {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(96px, 1fr));
+      gap: 10px;
+    }
+    .usage-cell {
+      padding: 12px 10px; border-radius: 9px;
+      background: var(--bg); border: 1px solid var(--line);
+      text-align: center;
+    }
+    .usage-num {
+      display: block; font-size: 22px; font-weight: 600;
+      line-height: 1.2; color: var(--text);
+      font-variant-numeric: tabular-nums;
+    }
+    .usage-unit { font-size: 13px; font-weight: 500; margin-left: 2px; color: var(--text-2); }
+    .usage-label {
+      display: block; margin-top: 3px; font-size: 12px; color: var(--text-2);
+    }
+    .usage-note {
+      margin: 12px 0 0; padding: 9px 11px; border-radius: 8px;
+      background: var(--warn-soft); color: var(--warn);
+      font-size: 12.5px; line-height: 1.6;
+    }
+
+    /* ★★★ 按场景分组的用量（第三十一轮新增）★★★
+       全局均值会把「便宜的简历」和「昂贵的论文」混在一起，
+       什么也说明不了 → 分开展示，用户一眼看出哪个场景最费。 */
+    .usage-scn {
+      margin-top: 14px; padding-top: 12px;
+      border-top: 1px solid var(--line);
+    }
+    .usage-scn-title {
+      font-size: 12.5px; color: var(--text-2); margin-bottom: 8px;
+    }
+    .usage-scn-row {
+      display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap;
+      padding: 6px 0; font-size: 12.5px; line-height: 1.7;
+    }
+    .usage-scn-name {
+      font-weight: 500; color: var(--text); min-width: 5.5em;
+    }
+    .usage-scn-stat { color: var(--text-2); }
+    .usage-scn-warn {
+      color: var(--warn); background: var(--warn-soft);
+      padding: 1px 7px; border-radius: 6px; font-size: 12px;
+    }
+
+    /* ★★★ 产出物预览（第三十轮新增）★★★
+       「改动报告」的价值是**方便核对**——
+       藏在文件路径后面等于白做，所以直接在界面里展开。 */
+    .preview {
+      margin-top: 12px; border: 1px solid var(--line);
+      border-radius: 9px; background: var(--bg);
+      overflow: hidden;
+    }
+    .preview > summary {
+      padding: 10px 13px; cursor: pointer; font-size: 13.5px;
+      font-weight: 500; color: var(--text);
+      background: var(--bg-2, var(--bg));
+      list-style: none;
+    }
+    .preview > summary::-webkit-details-marker { display: none; }
+    .preview > summary::before {
+      content: '▾ '; color: var(--text-2);
+    }
+    .preview:not([open]) > summary::before { content: '▸ '; }
+    .preview-body { padding: 4px 13px 12px; }
+    .preview-block {
+      margin-top: 9px; padding: 9px 11px;
+      border-left: 3px solid var(--line);
+      background: var(--panel, var(--bg));
+      border-radius: 0 7px 7px 0;
+    }
+    .preview-line {
+      font-size: 12.5px; line-height: 1.75; color: var(--text);
+      white-space: pre-wrap; word-break: break-word;
+    }
+    .preview-more {
+      color: var(--text-2); font-size: 12px; margin-top: 6px;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>本地 AI 助手</h1>
+    <p class="sub">你的简历和文档只在这台电脑上处理，不会上传到任何服务器。</p>
+
+    <div id="message" class="message"></div>
+
+    <!-- ★★★ 隐私边界 —— 如实说明哪些步骤需要联网（第 14 轮改进 E）★★★ -->
+    <!--
+      ★ 为什么放在首屏而不是文档里：
+        本地 LLM 应用几乎都在首页写一句「完全离线」，
+        却从不说明**哪些步骤需要联网**。
+        用户看到的是营销话术，不是边界。
+        这里的做法是：给一句话承诺 + 一个可展开的完整边界表。
+    -->
+    <section class="card privacy-card">
+      <h2><span class="step done">✓</span>隐私说明</h2>
+      <p class="hint" style="margin: 0 0 10px" id="privacy-promise"></p>
+      <details class="why">
+        <summary>查看完整能力边界</summary>
+        <div id="privacy-boundary"></div>
+      </details>
+    </section>
+
+    <!-- ★★★ 第 0 步：一键自动配置 —— 首屏唯一的主操作 ★★★ -->
+    <section class="card" id="card-auto">
+      <h2><span class="step" id="step-auto">0</span>自动配置</h2>
+      <p class="hint" style="margin: 0 0 14px">
+        点一下，我们会检测你的电脑配置，自动挑一个跑得动的模型，并确保整个流程能顺利完成。
+      </p>
+      <div class="actions">
+        <button id="btn-auto" class="primary big">检测我的电脑并自动配置</button>
+      </div>
+      <div id="auto-report"></div>
+    </section>
+
+    <section class="card" id="card-hw" style="display: none">
+      <h2><span class="step done">1</span>你的电脑</h2>
+      <div id="hw-info"></div>
+      <p class="tip" id="accuracy-tip"></p>
+    </section>
+
+    <section class="card" id="card-model" style="display: none">
+      <h2><span class="step done">2</span>已选模型</h2>
+      <div id="model-list"></div>
+      <span class="manual-toggle" id="toggle-manual">换一个模型？</span>
+      <div id="manual-area" style="display: none">
+        <div class="actions" style="margin-top: 10px">
+          <button id="btn-scan">选择模型文件夹</button>
+        </div>
+        <p class="hint">手动选择会跳过自动配置的结果。</p>
+      </div>
+    </section>
+
+    <section class="card" id="card-start" style="display: none">
+      <h2><span class="step done">3</span>开始</h2>
+      <div class="actions">
+        <button id="btn-start" class="primary" disabled>开始使用</button>
+      </div>
+      <p class="hint">启动后模型会常驻内存，下次打开会更快。</p>
+    </section>
+
+    <!-- ══════════════════════════════════════════════════════════════
+         ★★★ 第 4 步：场景执行（第十九轮新增）
+         ══════════════════════════════════════════════════════════════
+         ★★★ 这一段的存在意义 —— 它是「七道校验关口」唯一能被用户
+            感受到的地方。
+
+         ★ 在此之前，界面只做到「检测硬件 → 自动配置 → 启动引擎」，
+            场景执行链路从未接线 ——
+            结果是：用户点「开始使用」只会启动引擎，
+                    **永远不会触发任何一步校验**。
+
+         ★ 这一段接上之后：
+            - 用户能真正跑一个场景（简历改写）
+            - 每一步的进度可见
+            - ★★★ 校验提醒与拦截**对用户可见**
+                    （静默的校验 = 用户以为一切正常）
+    -->
+    <section class="card" id="card-scenario" style="display: none">
+      <h2><span class="step done">4</span>开始改写</h2>
+
+      <!-- ★★★ 场景选择器（第二十八轮新增）★★★
+           ★ 为什么要有它：
+             第三个场景包（paper-polish）落地了，
+             而界面此前只有「简历改写」一套表单。
+             → 如果给每个场景各写一套表单，第三次就会变成三份几乎一样的代码，
+               改一处交互要改三处 —— 而「三处里有两处忘了改」正是老问题的形态。
+             → 正确做法：**一个切换器 + 每个场景一块自己的输入区**，
+               公共部分（按钮、进度、结果）复用。
+           ★★ 而且这正好是「基础 agent 模块要可复用」这个架构主张在前端的一次兑现：
+             引擎的 foreach / 分支 / 护栏都是通用的，
+             前端也不该为每个场景重写一遍。 -->
+      <div class="field">
+        <label for="in-scenario">你想做什么？</label>
+        <div class="scenario-tabs" id="scenario-tabs">
+          <button class="scenario-tab active" data-scenario="resume-rewrite">
+            改简历
+          </button>
+          <button class="scenario-tab" data-scenario="paper-polish">润色论文</button>
+          <!-- ★★★ 第三十二轮：合同审查场景接入界面 ★★★
+               ★ 场景包、引擎、护栏、e2e 早就全部就绪，
+                 只差界面这一层 —— 结果是「使用统计里看得见合同审查，
+                 但用户找不到入口」，功能存在却等于不存在。 -->
+          <button class="scenario-tab" data-scenario="contract-review">审合同</button>
+        </div>
+      </div>
+
+      <!-- ── 场景 1：简历改写 ── -->
+      <div class="scenario-panel" id="panel-resume-rewrite">
+        <div class="field">
+          <label for="in-target-role">你想投什么岗位？</label>
+          <input
+            type="text"
+            id="in-target-role"
+            placeholder="例如：后端开发工程师"
+            autocomplete="off"
+          />
+          <p class="field-hint">AI 会按这个岗位来调整简历的措辞和重点。</p>
+        </div>
+
+        <div class="field">
+          <label for="in-resume-path">简历文件</label>
+          <div class="file-pick">
+            <input type="text" id="in-resume-path" placeholder="选择 .txt / .md 文件" readonly />
+            <button id="btn-pick-resume">选择文件</button>
+          </div>
+          <p class="field-hint" id="resume-hint">
+            选好后会需要授权这个文件所在的文件夹 —— 应用只能读你授权过的位置。
+          </p>
+        </div>
+      </div>
+
+      <!-- ── 场景 2：论文润色 ── -->
+      <div class="scenario-panel" id="panel-paper-polish" style="display: none">
+        <div class="field">
+          <label for="in-paper-path">论文文件</label>
+          <div class="file-pick">
+            <input type="text" id="in-paper-path" placeholder="选择 .docx / .txt / .md 文件" readonly />
+            <button id="btn-pick-paper">选择文件</button>
+          </div>
+          <p class="field-hint">
+            支持 Word（.docx）与纯文本（.txt / .md）。
+            逐段润色语言表达，<strong>不会改动</strong>你的论点、数据和引文。
+          </p>
+        </div>
+
+        <!-- ★★★ 把「会发生什么」讲在前面（第二十八轮新增）★★★
+             ★ 为什么这段话重要：
+               论文润色是本产品里**唯一**一个「用户会拿它去交作业」的场景。
+               用户最怕的不是「AI 写得不好」，而是「AI 偷偷改了我的数据」。
+               → 我们的护栏（长度守恒 + 数据不变）确实存在，
+                 但如果用户**不知道**，它就只是心理安慰。
+               → 明确说清楚「哪些会变、哪些不会变」，用户才敢用。 -->
+        <div class="callout">
+          <strong>这个工具会做什么：</strong>调整用词、语序、句式和标点。
+          <br />
+          <strong>不会做什么：</strong>不改你的论点、不改任何数字和公式、不改参考文献、不加任何原文没有的内容。
+          <br />
+          <strong>如果检查发现内容变化过大</strong>，这一段会被判定为不合格并重新处理，
+          实在改不成就会停下来告诉你 —— <strong>不会</strong>给你一份「看着通顺但内容被改过」的结果。
+          <br />
+          <strong>关于 Word 文件：</strong>结果会另存为 <code>.txt</code>，
+          方便你逐段核对后再贴回 Word —— 我们不会直接改写你的原文件。
+          <br />
+          <strong>会给你两份文件：</strong>一份是润色后的论文，另一份是
+          <strong>改动报告</strong> —— 逐段列出「哪一段改了什么、原文是什么、改后是什么」，
+          方便你直接对照，也能转给导师解释。
+          <br />
+          <strong>改了什么会直接显示在下面</strong>（不用你打开文件找）——
+          每处改动都写清楚了是把哪几个字改成了哪几个字。
+        </div>
+      </div>
+
+      <!-- ── 场景 3：合同审查（第三十二轮接入）── -->
+      <div class="scenario-panel" id="panel-contract-review" style="display: none">
+        <div class="field">
+          <label for="in-contract-path">合同文件</label>
+          <div class="file-pick">
+            <input type="text" id="in-contract-path" placeholder="选择 .txt / .md 文件" readonly />
+            <button id="btn-pick-contract">选择文件</button>
+          </div>
+          <p class="field-hint">
+            支持纯文本合同（.txt / .md）。合同会用「第 X 条」切开逐条看。
+          </p>
+        </div>
+
+        <!-- ★★★ 把「会发生什么」讲在前面 ★★★
+             ★ 为什么合同场景更需要这段：
+               合同审查是本产品里**唯一**涉及「替用户做判断」的场景 ——
+               论文润色改的是措辞，简历改写改的是表达，
+               而合同审查会直接告诉用户「这条对你不利」。
+               → 用户必须知道：哪些结论是**规则算出来的**（确定），
+                 哪些是**模型判的**（可能有误），以及怎么核对。 -->
+        <div class="callout">
+          <strong>这个工具会做什么：</strong>先把合同按条款切开，
+          再用固定的数值规则扫描常见风险（付款周期过长、违约金过高、竞业限制过久……），
+          然后逐条判断条款对你是否不利，最后给出谈判建议。
+          <br />
+          <strong>不会做什么：</strong>不改你的合同原文、不替你改条款、不编造原文里没有的条款。
+          <br />
+          <strong>规则命中的风险一定会出现在报告里</strong> —— 这部分是按数值算出来的，不是模型说的；
+          模型判定的部分会标注理由，<strong>你得自己核对</strong>。
+          <br />
+          <strong>这不是法律意见</strong>：重大合同请找执业律师复核。
+        </div>
+      </div>
+
+      <div class="actions">
+        <button id="btn-run-scenario" class="primary big" disabled>开始改写</button>
+      </div>
+
+      <!-- ★ 进度列表 —— 校验提醒也要出现在这里 -->
+      <ul class="progress-list" id="scenario-progress"></ul>
+
+      <div id="scenario-result"></div>
+    </section>
+
+    <!--
+      ★★★ 使用统计（第二十七轮新增）
+
+      ★ 为什么要有这个面板：
+        引擎会记录每次运行的**指标**（token / 步数 / 重试 / 耗时），
+        这些数字支撑着「预算该配多少」的调参闭环 ——
+        但如果只有开发者能看，那它对用户毫无意义。
+
+      ★★★ 为什么必须把「只存指标不存内容」写在界面上：
+        隐私承诺如果只存在于代码注释里，用户是**不知道**的。
+        → 把「我们记了什么、没记什么」直接摆出来，
+          比任何隐私政策页面都有效 —— 因为它在**用户用完之后**才出现。
+    -->
+    <section class="card" id="card-usage" style="display: none">
+      <h2><span class="step">5</span>使用统计</h2>
+
+      <div id="usage-summary"></div>
+
+      <p class="field-hint" style="margin-top: 12px">
+        我们只记录<strong>数字</strong>：跑了多少次、用了多少 token、耗时多久。
+        <strong>不会记录</strong>你的简历内容、文件路径或模型输出。
+        这些统计只存在你这台电脑上。
+      </p>
+    </section>
+  </div>
+
+  <script type="module" src="./dev/mock-preview.ts"></script>
+</body>
+</html>

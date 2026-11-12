@@ -86,19 +86,78 @@ export interface ContractRule {
 }
 
 /**
- * 抽数字 —— 支持「30%」「60 天」「2 年」「三十天」这类写法
+ * 抽数字 —— 支持「30%」「60 天」「2 年」「三十天」「九十天」这类写法
  *
  * ★ 只认阿拉伯数字 + 常见中文数字。
  *   「三个月」这种「非数词量词」写法解析不了 → 返回 null → 规则不命中。
  *   ★ 这是**故意的保守**：宁可漏报，不要把「三个月」误判成「3 天」。
+ *
+ * ★★★ 第三十二轮修正：中文数字原来只匹配**单个汉字** ★★★
+ *
+ *   原正则 `/([一二两三四五六七八九十])\s*(%|天|日|年|个月|月)/`
+ *   只能捕获一个字 → 「九十天」只匹配到「十」→ 解析成 **10**。
+ *
+ *   ★★ 后果（确定性规则漏报）：
+ *     同一份合同，写「90 天」命中「付款周期过长」，
+ *     写「九十天」**不命中** → 用户拿到完全相反的风险结论。
+ *     而这套规则库的价值主张就是「100% 确定、可复现」——
+ *     同义写法给出不同结论，直接打破了这个承诺。
+ *
+ *   → 改为捕获 1–3 个汉字，并做中文数字 → 阿拉伯数字转换。
  */
 function extractNumber(text: string): number | null {
   const m = text.match(/(\d+(?:\.\d+)?)\s*(%|天|日|年|个月|月)/)
   if (m) return Number(m[1])
-  const cn: Record<string, number> = { 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10 }
-  const cm = text.match(/([一二两三四五六七八九十])\s*(%|天|日|年|个月|月)/)
-  if (cm) return cn[cm[1]!] ?? null
+
+  // ★ 中文数字：捕获 1–3 个数词（覆盖「九十」「三十五」「一百」）
+  const cm = text.match(/([一二两三四五六七八九十百]{1,3})\s*(%|天|日|年|个月|月)/)
+  if (cm) return chineseToNumber(cm[1]!)
+
   return null
+}
+
+/**
+ * ★ 中文数字 → 阿拉伯数字
+ *
+ * 支持：一 / 十 / 十五 / 二十 / 三十 / 三十五 / 九十九 / 一百 / 一百二十
+ *
+ * ★ 规则（与中文习惯一致）：
+ *   - 「十X」= 10 + X        （十五 → 15）
+ *   - 「X十Y」= X*10 + Y    （三十五 → 35）
+ *   - 「X十」= X*10         （三十 → 30）
+ *   - 「X百」= X*100        （一百 → 100）
+ *   - 「X百Y十Z」= X*100 + Y*10 + Z
+ *
+ * ★ 解析不了就返回 null → 规则不命中（保持「宁可漏报」的保守约定）。
+ */
+function chineseToNumber(s: string): number | null {
+  const digits: Record<string, number> = {
+    一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5,
+    六: 6, 七: 7, 八: 8, 九: 9,
+  }
+  const units: Record<string, number> = { 十: 10, 百: 100 }
+
+  let total = 0      // 已完成的部分（如「一百」的 100）
+  let current = 0    // 当前正在读的数字（如「三十五」中的 5）
+  let seen = false   // 是否见过任何有效数字
+
+  for (const ch of s) {
+    if (ch in digits) {
+      current = digits[ch]!
+      seen = true
+    } else if (ch in units) {
+      const unit = units[ch]!
+      // ★ 「十」前没有数字 → 视作 1（「十五」= 15，不是「零十五」）
+      total += (current === 0 ? 1 : current) * unit
+      current = 0
+      seen = true
+    } else {
+      return null // 出现不认识的字 → 解析失败
+    }
+  }
+
+  if (!seen) return null
+  return total + current
 }
 
 /**
@@ -119,7 +178,19 @@ export const CONTRACT_RULES: ContractRule[] = [
       if (!m) return { hit: false, evidence: '' }
       const n = extractNumber(c.body)
       if (n === null) return { hit: false, evidence: '' }
-      const isDays = /天|日/.test(c.body.match(/(\d+(?:\.\d+)?)\s*(%|天|日|年|个月|月)/)?.[2] ?? '')
+      // ★★★ 第三十二轮修正：量词后缀必须**同时**认中文写法 ★★★
+      //
+      //   原来这里只从阿拉伯数字的正则里取后缀：
+      //     c.body.match(/(\d+(?:\.\d+)?)\s*(%|天|日|年|个月|月)/)?.[2]
+      //   → 中文写法（「九十天」）匹配不上 → 后缀为 undefined
+      //   → isDays = false → 规则**永远不命中**。
+      //
+      //   ★ 这就是「改了一半」的典型：数字解析修好了，
+      //     但量词判断还在用只认阿拉伯数字的正则 → 规则仍然漏报。
+      //   → 改成直接看原文里紧跟数字的量词，中英文都认。
+      const isDays = /天|日/.test(
+        c.body.match(/(\d+(?:\.\d+)?|[一二两三四五六七八九十百]{1,3})\s*(%|天|日|年|个月|月)/)?.[2] ?? '',
+      )
       if (!isDays || n <= 60) return { hit: false, evidence: '' }
       return { hit: true, evidence: c.body.slice(0, 60) }
     },
