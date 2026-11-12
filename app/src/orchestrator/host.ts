@@ -325,6 +325,59 @@ export function base64ToBytes(b64: string): Uint8Array {
 const B64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
 
 /**
+ * ★★ 场景包模块表的**类型**
+ *
+ * ★★★ 为什么这里不能写死 `{ default: string }`：
+ *
+ *   `import.meta.glob` 的返回值形态**取决于 `import` 选项**：
+ *   - 不写 `import`          → `() => Promise<ModuleNamespace>`，
+ *                              文本在 `mod.default`
+ *   - 写 `import: 'default'` → `() => Promise<string>`，
+ *                              **模块本身就是字符串**，没有 `.default`
+ *
+ *   实测（第三十三轮）：带 `import: 'default'` 时
+ *     `mod typeof: string` / `mod.default typeof: undefined`
+ *
+ *   → 之前写死 `{ default: string }` 并 `return mod.default`，
+ *     在真实 Vite 环境下拿到 **undefined**，
+ *     YAML 解析器随即报
+ *     `Cannot read properties of undefined (reading 'length')`。
+ *
+ * ★★★ 为什么这个 bug 能活到实机才暴露：
+ *   测试手写的假 glob 返回 `{ default: '...' }` ——
+ *   **测试自己造了一个与 Vite 真实行为不符的形态**，
+ *   于是永远测不到「产品跑的是 B、测试跑的是 A」。
+ *   → 所以这里既改成**兼容两种形态**，也要求测试用真实形态。
+ */
+export type BundledScenarioModules = Record<string, () => Promise<unknown>>
+
+/**
+ * ★ 从 glob 模块里取出文本 —— **兼容两种形态**
+ *
+ * ★ 为什么要兼容而不是「选一种」：
+ *   `import.meta.glob` 的形态由**调用方**的 `import` 选项决定，
+ *   而调用方与本模块是解耦的（宏必须在 Vite 处理的源文件里）。
+ *   → 边界处做归一化，比在每个调用方写 `as` 断言可靠得多。
+ *
+ * ★ 明确不接受「静默返回空串」——
+ *   空串会让 YAML 解析报出与真实原因无关的错误。
+ */
+function extractText(mod: unknown, key: string): string {
+  // 形态①：模块本身就是字符串（`import: 'default'`）
+  if (typeof mod === 'string') return mod
+  // 形态②：模块命名空间，文本在 `.default`（不写 `import` 选项）
+  if (mod && typeof mod === 'object' && 'default' in mod) {
+    const d = (mod as { default: unknown }).default
+    if (typeof d === 'string') return d
+  }
+  throw new Error(
+    `场景包模块形态不对: ${key}\n` +
+      `  → 期望字符串，或带 default 字段的对象；实际拿到 ${typeof mod}。\n` +
+      `  → 检查 import.meta.glob 的 import 选项（'default' 会直接返回字符串）。`,
+  )
+}
+
+/**
  * ★ Tauri 版场景包来源 —— 场景包在**构建时**打进前端产物
  *
  * ★★★ 为什么不用 invoke 去磁盘读：
@@ -341,7 +394,7 @@ const B64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz012345678
  *   写在 host.ts 这种通用模块里反而拿不到。
  */
 export function createTauriScenarioSource(
-  bundled: Record<string, () => Promise<{ default: string }>>,
+  bundled: BundledScenarioModules,
 ): ScenarioSource {
   return {
     async readText(scenarioId: string, relPath: string): Promise<string> {
@@ -360,7 +413,7 @@ export function createTauriScenarioSource(
         throw new Error(`场景包文件不存在: ${scenarioId}/${relPath}`)
       }
       const mod = await bundled[key]!()
-      return mod.default
+      return extractText(mod, key)
     },
     async listScenarioIds(): Promise<string[]> {
       const ids = new Set<string>()

@@ -34,8 +34,11 @@ import { assemblePaperTool } from '../app/src/orchestrator/tools.ts'
 import { checkCapability } from '../app/src/orchestrator/preflight.ts'
 import { validateBusiness } from '../app/src/orchestrator/guard.ts'
 import { renderScenarioBreakdown } from '../app/src/orchestrator/usage-scenarios.ts'
-import { compileRule } from '../app/src/orchestrator/manifest-loader.ts'
+import { compileRule, loadScenario } from '../app/src/orchestrator/manifest-loader.ts'
 import { CONTRACT_RULES } from '../app/src/orchestrator/contract-tools.ts'
+import { nodeScenarioSource } from './test_host.ts'
+
+const SCENARIOS_ROOT = resolve(import.meta.dirname, '../app/scenarios')
 
 let passed = 0
 let failed = 0
@@ -197,6 +200,120 @@ section('§4 中文数字：同一规则的两种写法必须一致命中')
       `阿拉伯：${ha.join(',') || '(无)'}｜中文：${hc.join(',') || '(无)'}`,
     )
   }
+
+  // ═══════════════════════════════════════════════════════════════
+  // ★★★ 第三十三轮新增：中文**百分数**同样漏报 ★★★
+  //
+  //   第三十二轮修好了「九十天」，但只覆盖了「数词+量词」这一种结构。
+  //   中文百分数的结构是「百分之」+ 数词（**数词在量词后面**），
+  //   → 原正则压根不匹配 → extractNumber 返回 null → 规则漏报。
+  //
+  //   ★ 后果比「九十天」更严重：中文合同里「百分之五十」比「50%」更常见，
+  //   而这套规则库的价值主张就是「100% 确定、可复现」。
+  //
+  //   ★★★ 为什么第三十二轮的测试没抓到：
+  //   那批测例**只用了天数**，没覆盖百分比这条路径 ——
+  //   「修好了一个洞，忘了旁边还有一个」。
+  const pctPairs: [string, string][] = [
+    ['支付合同总价款 50% 的违约金', '支付合同总价款百分之五十的违约金'],
+    ['支付合同总价款 35% 的违约金', '支付合同总价款百分之三十五的违约金'],
+    ['支付合同总价款 45% 的赔偿', '支付合同总价款百分之四十五的赔偿'],
+  ]
+  for (const [arab, cn] of pctPairs) {
+    const ha = hits(arab)
+    const hc = hits(cn)
+    check(
+      `★★ 「${arab}」与「${cn}」命中一致（中文百分数）`,
+      JSON.stringify(ha) === JSON.stringify(hc) && ha.length > 0,
+      `阿拉伯：${ha.join(',') || '(无)'}｜中文：${hc.join(',') || '(无)'}`,
+    )
+  }
+  // ★ 关键：中文百分数必须**真的命中**（不能两边都不命中而"一致"）
+  check(
+    '★★ 中文「百分之五十」能命中违约金比例规则',
+    hits('支付合同总价款百分之五十的违约金').includes('penalty-ratio-too-high'),
+    hits('支付合同总价款百分之五十的违约金').join(',') || '(无)',
+  )
+
+  // ★ 竞业限制：年数也要中英文一致
+  const compPairs: [string, string][] = [
+    ['竞业限制，服务期结束后 3 年内不得任职竞对', '竞业限制，服务期结束后三年内不得任职竞对'],
+    ['竞业限制，服务期结束后 5 年内不得任职竞对', '竞业限制，服务期结束后五年内不得任职竞对'],
+  ]
+  for (const [arab, cn] of compPairs) {
+    const ha = hits(arab)
+    const hc = hits(cn)
+    check(
+      `★★ 「${arab}」与「${cn}」命中一致（竞业年限）`,
+      JSON.stringify(ha) === JSON.stringify(hc) && ha.length > 0,
+      `阿拉伯：${ha.join(',') || '(无)'}｜中文：${hc.join(',') || '(无)'}`,
+    )
+  }
+
+  // ═══════════════════════════════════════════════════════════════
+  // ★★★ 第三十三轮最关键的一条：一条条款里有**多个数字**时 ★★★
+  //
+  //   缺陷：`extractNumber` 返回全文**第一个**「数字+量词」，
+  //   但阈值规则的语义是「**有没有**超过阈值的值」。
+  //
+  //   实测（自造素材）：
+  //     「…百分之三十…三十日内支付…最长不得超过九十日」
+  //   → 第一个匹配是「三十日」→ n=30 ≤ 60 → **规则漏报**
+  //   → 同一条款里的「九十天」根本没被取到
+  //
+  //   ★★ 这类条款在真实合同里极常见：
+  //     付款条款往往同时含「预付百分之三十」「验收后三十日」「最长九十日」
+  //     —— 结论完全取决于哪个数字先出现。
+  check(
+    '★★ 条款里有多个数字时，超阈值那个必须被看到（付款周期）',
+    hits('甲方应支付合同总价款的百分之三十作为预付款，验收后三十日内支付，最长不得超过九十日。').includes(
+      'payment-cycle-too-long',
+    ),
+    hits('甲方应支付合同总价款的百分之三十作为预付款，验收后三十日内支付，最长不得超过九十日。').join(',') || '(无)',
+  )
+  check(
+    '★★ 条款里有多个数字时，超阈值那个必须被看到（违约金比例）',
+    hits('乙方逾期交付的，每逾期一日按千分之五支付违约金；违约金比例为百分之五十。').includes(
+      'penalty-ratio-too-high',
+    ),
+    hits('乙方逾期交付的，每逾期一日按千分之五支付违约金；违约金比例为百分之五十。').join(',') || '(无)',
+  )
+  // ★ 反向：只有小数值时**不应**命中（阈值规则不能过度触发）
+  check(
+    '★★ 只有小数值时不应命中付款周期规则',
+    !hits('甲方应在验收后十五日内支付合同总价款的百分之三十。').includes('payment-cycle-too-long'),
+    hits('甲方应在验收后十五日内支付合同总价款的百分之三十。').join(',') || '(无)',
+  )
+  check(
+    '★★ 只有小数值时不应命中违约金比例规则',
+    !hits('乙方逾期一日按千分之五支付违约金。').includes('penalty-ratio-too-high'),
+    hits('乙方逾期一日按千分之五支付违约金。').join(',') || '(无)',
+  )
+
+  // ═══════════════════════════════════════════════════════════════
+  // ★★★ 第三十三轮：天数**含义不同**导致的误报 ★★★
+  //
+  //   「逾期超过九十日可解约」里的九十日是**解约触发期**，
+  //   「最长不得超过九十日」里的九十日是**付款周期** ——
+  //   数字一样，含义完全不同。
+  //
+  //   不区分时：违约责任条款会被误判成「付款周期过长」，
+  //   而报告里给的依据原文讲的是违约金 ——
+  //   用户看到一条**不成立的风险**，对规则库的信任直接崩掉。
+  check(
+    '★★★ 解约/违约语境的天数不应误判为付款周期',
+    !hits('乙方逾期交付的，每逾期一日按千分之五支付违约金；逾期超过九十日的，甲方有权解除本合同。').includes(
+      'payment-cycle-too-long',
+    ),
+    hits('乙方逾期交付的，每逾期一日按千分之五支付违约金；逾期超过九十日的，甲方有权解除本合同。').join(',') || '(无)',
+  )
+  check(
+    '★★★ 真正的付款周期（九十日）仍要命中',
+    hits('甲方对乙方的付款周期最长不得超过九十日，逾期付款的乙方有权停止服务。').includes(
+      'payment-cycle-too-long',
+    ),
+    hits('甲方对乙方的付款周期最长不得超过九十日，逾期付款的乙方有权停止服务。').join(',') || '(无)',
+  )
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -333,6 +450,157 @@ section('§8 界面接线：每个场景包都要有入口')
     '★ 合同审查的必填项判断已接入',
     mainSrc.includes('contractPath'),
     "main.ts 里找不到 contractPath",
+  )
+}
+
+// ═══════════════════════════════════════════════════════════════
+section('§9 合同原文引用：省略号截断不是编造，但串条款要拦下')
+
+{
+  // ★★★★ 第三十三轮新增：quote_from_source 的两个真实缺陷 ★★★★
+  //
+  // ★★ 缺陷①（主因，真机跑出来的）：
+  //   模型引用原文时末尾加了「……」表示截断，
+  //   而校验器要求整段逐字全等 → 判定「可能是编造」→
+  //   重试 2 次耗尽 → **整个合同审查场景失败**（真机上直接跑不出来）。
+  //
+  // ★★ 缺陷②：
+  //   规则描述说「能在**被判定条款**的原文中找到」，
+  //   实现却拿**所有命中条款的合并文本**比对 → 串到别的条款也放行。
+  //
+  // ★★★ 关键：这里**从真实 manifest 加载规则**，
+  //   而不是把 check 源码抄一份到测试里 ——
+  //   抄一份 = 测的是「我抄的那份」，不是产品跑的那份。
+  //   （第三十二轮的铁律：测试与产品必须用同一个实现。）
+  const scenario = await loadScenario('contract-review', {
+    source: nodeScenarioSource(SCENARIOS_ROOT),
+    scenariosRoot: SCENARIOS_ROOT,
+  })
+  const analyzeStep = scenario.steps.find((s) => s.id === 'analyze_clauses')
+  const quoteRule = (analyzeStep as any)?.businessRules?.find(
+    (r: any) => r.id === 'quote_from_source',
+  )
+  check(
+    '★ 场景包里能找到 quote_from_source 规则',
+    !!quoteRule,
+    'analyze_clauses 步骤上没有这条规则',
+  )
+
+  // ★ 模拟 collect_flagged_clauses 的输出结构（两条命中条款）
+  const flagged = {
+    flagged: [
+      {
+        clauseIndex: 4,
+        title: '合同价款及支付方式',
+        body: '合同价款及支付方式\n本合同总价款为人民币捌拾万元整（￥800,000.00）。甲方应于本合同签订后十个工作日内支付合同总价款的百分之三十作为预付款。',
+        ruleNames: ['付款周期过长'],
+        levels: ['high'],
+      },
+      {
+        clauseIndex: 6,
+        title: '违约责任',
+        body: '违约责任\n任何一方违反本合同约定，应向守约方支付合同总价款百分之五十的违约金。',
+        ruleNames: ['违约金比例过高'],
+        levels: ['high'],
+      },
+    ],
+    text: '【条款 1】（原文第 4 条 · 合同价款及支付方式）\n条款正文：\n合同价款及支付方式\n本合同总价款为人民币捌拾万元整（￥800,000.00）。\n\n【条款 2】（原文第 6 条 · 违约责任）\n条款正文：\n违约责任\n任何一方违反本合同约定，应向守约方支付合同总价款百分之五十的违约金。',
+    count: 2,
+  }
+
+  // ★★★ 注意：validateBusiness 对**数组**是逐元素校验的 ——
+  //   数组分支会自己算 arrayIndex（覆盖掉传进来的）。
+  //   → 所以要模拟「第 i 条是某个元素」，必须把**整个数组**传进去。
+  //
+  // ★★ 而且只看**目标元素**的结果，不看整体 ok ——
+  //   前面填的占位元素本来就会校验失败，
+  //   整体 ok 会把它们的失败也算进来 → 分不清是谁的问题。
+  const runQuote = (value: unknown, arrayIndex: number) => {
+    const arr: unknown[] = []
+    for (let i = 0; i < arrayIndex; i++) arr.push({ '原文引用': '占位文字' })
+    arr.push(value)
+    const r = validateBusiness(arr, [quoteRule], {
+      upstream: { flagged },
+    })
+    // 目标元素的 issue 路径是 `$[arrayIndex]`
+    const targetIssues = r.issues.filter((i) => i.path === `$[${arrayIndex}]`)
+    return targetIssues.length === 0
+  }
+
+  // ① 正常引用（无省略号）→ 放行
+  check(
+    '★ 逐字引用原文时放行',
+    runQuote({ '原文引用': '本合同总价款为人民币捌拾万元整' }, 0) === true,
+  )
+
+  // ② ★ 核心回归：末尾带「……」的截断引用 → 必须放行（原来是拦下 → 场景失败）
+  check(
+    '★ 引用末尾带省略号（截断写法）时放行',
+    runQuote(
+      { '原文引用': '本合同总价款为人民币捌拾万元整（￥800,000.00）。甲方应于本合同签订后十个工作日内支付合同总价款的百分之三十作为预付款……' },
+      0,
+    ) === true,
+    '省略号是模型表示「此处截断」的书写习惯，不是编造',
+  )
+
+  // ③ ★ 中间带省略号（跳过一段）→ 每一段都要在原文里 → 放行
+  check(
+    '★ 引用中间带省略号时放行（两段都在原文里）',
+    runQuote(
+      { '原文引用': '本合同总价款为人民币捌拾万元整……百分之三十作为预付款。' },
+      0,
+    ) === true,
+  )
+
+  // ④ 真编造（原文里根本没有的字）→ 必须拦下
+  check(
+    '★ 引用原文里不存在的字时拦下（编造防护仍在）',
+    runQuote({ '原文引用': '本合同总价款为人民币壹佰万元整' }, 0) === false,
+    '这是这条护栏的核心目的，不能被省略号容忍逻辑削弱',
+  )
+
+  // ⑤ ★ 缺陷②回归：引用抄自**别的条款** → 必须拦下
+  check(
+    '★ 引用出自另一条条款时拦下（张冠李戴）',
+    runQuote({ '原文引用': '任何一方违反本合同约定' }, 0) === false,
+    '条款 1 的引用不能抄条款 2 的原文',
+  )
+
+  // ⑥ 反向：引用抄自**自己**那条 → 放行
+  check(
+    '★ 引用出自自己那条条款时放行',
+    runQuote({ '原文引用': '任何一方违反本合同约定' }, 1) === true,
+  )
+
+  // ⑦ ★ 引擎层：arrayIndex 必须真的传进规则
+  //   （这是「声明与实现一致」的保证 —— 规则得知道自己是第几个）
+  //   ★ 用**返回值**探针而不是读闭包变量 ——
+  //     规则源码是被 new Function 编译的，访问不到测试文件的模块作用域。
+  const probeRule = compileRule(
+    'probe',
+    `(value, ctx) => {
+      const i = ctx && typeof ctx.arrayIndex === 'number' ? ctx.arrayIndex : -1;
+      const n = ctx && typeof ctx.arrayLength === 'number' ? ctx.arrayLength : -1;
+      return i + ':' + n;
+    }`,
+  )
+  const probe = validateBusiness([{ a: 1 }, { a: 2 }, { a: 3 }], [probeRule], {
+    upstream: {},
+  })
+  const probeMsg = probe.issues[0]?.message ?? ''
+  check(
+    '★ 引擎把 arrayIndex 传给了业务规则（第 0 个 → 0:3）',
+    probeMsg.includes('0:3'),
+    `探针返回：${probeMsg.slice(0, 80)}`,
+  )
+
+  // ⑧ 非数组输出时不该有 arrayIndex（避免误导规则作者）
+  const probeObj = validateBusiness({ a: 1 }, [probeRule], { upstream: {} })
+  const probeObjMsg = probeObj.issues[0]?.message ?? ''
+  check(
+    '★ 非数组输出时规则拿不到 arrayIndex（-1:-1）',
+    probeObjMsg.includes('-1:-1'),
+    `探针返回：${probeObjMsg.slice(0, 80)}`,
   )
 }
 

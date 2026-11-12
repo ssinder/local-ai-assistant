@@ -290,6 +290,11 @@
        「部分成功」既不是全成功也不是全失败 → 用警告色，
        并把详细说明缩排一行，避免和主结论抢注意力。 */
     .result-box.degraded { background: var(--warn-soft, #fff4e0); color: var(--warn, #8a5a00); }
+    /* ★★★ 场景执行失败的结果框（第三十三轮新增）
+       失败信息必须出现在**场景面板里** ——
+       场景面板在页面下半部分，而顶部消息框在页面顶部，
+       用户盯着下半部分时根本看不到顶部的错误。 */
+    .result-box.error { background: var(--err-soft); color: var(--err); font-weight: 500; }
     .result-detail {
       margin-top: 8px; font-size: 12.5px; line-height: 1.6;
       opacity: 0.9; word-break: break-word;

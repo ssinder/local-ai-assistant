@@ -86,35 +86,180 @@ export interface ContractRule {
 }
 
 /**
- * 抽数字 —— 支持「30%」「60 天」「2 年」「三十天」「九十天」这类写法
+ * ★★ 按**量词类别**提取条款里出现的**全部**数值
  *
- * ★ 只认阿拉伯数字 + 常见中文数字。
- *   「三个月」这种「非数词量词」写法解析不了 → 返回 null → 规则不命中。
- *   ★ 这是**故意的保守**：宁可漏报，不要把「三个月」误判成「3 天」。
+ * ★★★ 第三十三轮重构：从「取第一个数」改成「按类别取全部数」 ★★★
  *
- * ★★★ 第三十二轮修正：中文数字原来只匹配**单个汉字** ★★★
+ * 【原实现的结构性缺陷】
  *
- *   原正则 `/([一二两三四五六七八九十])\s*(%|天|日|年|个月|月)/`
- *   只能捕获一个字 → 「九十天」只匹配到「十」→ 解析成 **10**。
+ *   `extractNumber(text)` 返回**第一个**匹配到的「数字 + 量词」。
+ *   但规则的语义是「**有没有**超过阈值的值」，不是「第一个值是多少」。
  *
- *   ★★ 后果（确定性规则漏报）：
- *     同一份合同，写「90 天」命中「付款周期过长」，
- *     写「九十天」**不命中** → 用户拿到完全相反的风险结论。
- *     而这套规则库的价值主张就是「100% 确定、可复现」——
- *     同义写法给出不同结论，直接打破了这个承诺。
+ *   实测（第三十三轮自造素材）：
+ *     条款原文含「百分之三十」+「九十日」
+ *     → 第一个匹配是「三十日」（来自「三十」紧跟「日」）
+ *     → n = 30 ≤ 60 → **规则漏报**
+ *     → 同一条款里的「九十天」根本没被取到
  *
- *   → 改为捕获 1–3 个汉字，并做中文数字 → 阿拉伯数字转换。
+ *   ★★ 这类缺陷在真实合同里极常见：
+ *     一条付款条款往往同时含「预付百分之三十」「验收后三十日」「最长九十日」
+ *     —— 只看第一个数，规则结论完全取决于**哪个数字先出现**，
+ *     这与规则库「可复现」的承诺背道而驰。
+ *
+ * 【新语义】
+ *
+ *   返回一个「数值 → 量词类别」的清单，规则按自己关心的类别取**最大值**：
+ *   - `percent`  百分比（30% / 百分之五十）
+ *   - `days`     天数（60 天 / 九十日）
+ *   - `years`    年数（2 年 / 三年）
+ *   - `months`   月数（3 个月 / 三个月）
+ *
+ * ★ 为什么用「最大值」而不是「第一个」：
+ *   阈值规则的语义就是「存在一个超过阈值的值」→ 取最大值语义正确，
+ *   且与数字在原文中的出现顺序**无关** —— 这才是「可复现」。
+ *
+ * ★ 为什么把「量词类别」显式建模，而不是继续让每条规则自己写正则：
+ *   第三十二轮「九十天」的洞、第三十三轮「百分之五十」的洞、
+ *   这次「只看第一个数」的洞 —— **根子都是同一个**：
+ *   「数字怎么写」与「阈值怎么比」被拆散在多处，
+ *   每修一处都会漏掉另一处。
+ *   → 收敛到**一个**提取入口，规则只声明「我关心哪类量」。
  */
-function extractNumber(text: string): number | null {
-  const m = text.match(/(\d+(?:\.\d+)?)\s*(%|天|日|年|个月|月)/)
-  if (m) return Number(m[1])
-
-  // ★ 中文数字：捕获 1–3 个数词（覆盖「九十」「三十五」「一百」）
-  const cm = text.match(/([一二两三四五六七八九十百]{1,3})\s*(%|天|日|年|个月|月)/)
-  if (cm) return chineseToNumber(cm[1]!)
-
-  return null
+interface NumberFacts {
+  /** 百分比 */
+  percent: number[]
+  /** 天数 */
+  days: number[]
+  /** 年数 */
+  years: number[]
+  /** 月数 */
+  months: number[]
+  /**
+   * ★★★ 第三十三轮：带**上下文**的天数事实 ★★★
+   *
+   *   为什么需要上下文：
+   *     「逾期超过九十日可解约」里的九十日是**解约触发期**，
+   *     「最长不得超过九十日」里的九十日是**付款周期** ——
+   *     数字一样，**含义完全不同**。
+   *
+   *   ★ 不带上下文就会**误报**：
+   *     违约责任条款里的「九十日」被当成付款周期 →
+   *     报告里出现一条「付款周期过长」但依据原文讲的是违约金 ——
+   *     用户看到的是**错误的风险标签**。
+   *
+   *   ★★★ 这条规则库的核心价值是「100% 确定」——
+   *     误报和漏报一样伤信任。所以宁可**不报**也不误报。
+   */
+  dayFacts: Array<{ value: number; context: string }>
 }
+
+/**
+ * 按量词类别提取全部数值（中英文写法统一处理）
+ *
+ * ★ 中文数字解析失败时**跳过**而不是中断整段 ——
+ *   「三个月」这种写法解析不了，但它不影响同条款里其他数字。
+ */
+function extractNumberFacts(text: string): NumberFacts {
+  const facts: NumberFacts = { percent: [], days: [], years: [], months: [], dayFacts: [] }
+
+  const push = (value: number | null, unit: string): void => {
+    if (value === null) return
+    if (unit === '%') facts.percent.push(value)
+    else if (unit === '天' || unit === '日') facts.days.push(value)
+    else if (unit === '年') facts.years.push(value)
+    else if (unit === '个月') facts.months.push(value)
+    else if (unit === '月') facts.months.push(value)
+  }
+
+  // 形态①：中文百分数（百分之五十 / 千分之五）
+  //   → 数词在量词**后面**，必须单独处理。
+  for (const m of text.matchAll(/[百千]分之\s*([一二两三四五六七八九十]{1,3})/g)) {
+    push(chineseToNumber(m[1]!), '%')
+  }
+
+  // 形态②：阿拉伯数字 + 量词（30% / 60 天 / 2 年 / 3 个月）
+  for (const m of text.matchAll(/(\d+(?:\.\d+)?)\s*(%|天|日|年|个月|月)/g)) {
+    push(Number(m[1]), m[2]!)
+  }
+
+  // 形态③：中文数词 + 量词（三十天 / 九十天 / 三个月）
+  for (const m of text.matchAll(/([一二两三四五六七八九十百]{1,3})\s*(%|天|日|年|个月|月)/g)) {
+    push(chineseToNumber(m[1]!), m[2]!)
+  }
+
+  // ★★★ 天数事实带**上下文**（第三十三轮新增）★★★
+  //
+  //   目的：区分「这个天数说的是什么事」。
+  //   「逾期超过九十日」→ 解约触发期 → 不是付款周期
+  //   「最长不得超过九十日」→ 付款周期 → 是
+  //
+  //   上下文取「数字前 24 个字」——
+  //   足够覆盖「逾期超过」/「最长不得超过」这类限定语，
+  //   又不会把整条款都拉进来。
+  for (const m of text.matchAll(
+    /(\d+(?:\.\d+)?)\s*(天|日)|([一二两三四五六七八九十百]{1,3})\s*(天|日)/g,
+  )) {
+    const value = m[1] !== undefined ? Number(m[1]) : chineseToNumber(m[3]!)
+    if (value === null) continue
+    const start = Math.max(0, m.index ?? 0)
+    facts.dayFacts.push({
+      value,
+      context: text.slice(Math.max(0, start - 24), start),
+    })
+  }
+
+  return facts
+}
+
+/**
+ * 取某一类量词的**最大值**（无则 null）
+ *
+ * ★ 取最大值而非第一个 —— 见上面 NumberFacts 的长注释。
+ */
+function maxOf(facts: NumberFacts, kind: keyof NumberFacts): number | null {
+  const arr = facts[kind]
+  return arr.length ? Math.max(...arr) : null
+}
+
+/**
+ * ★ 取「**确实是付款周期**」的天数最大值
+ *
+ * ★★★ 第三十三轮新增：消解「天数含义不同」的误报 ★★★
+ *
+ *   问题：违约责任条款里的「逾期超过九十日」是**解约触发期**，
+ *   不是付款周期。但两者都是「天数 + 超过 60」→
+ *   → 规则误报「付款周期过长」，依据原文却讲的是违约金。
+ *
+ *   判据（**保守**：宁可漏报也不误报）：
+ *   - 天数前面 24 字里出现「逾期/解约/违约/赔偿/终止/解除」→ **排除**
+ *   - 出现「付款/支付/结算/对账/最长/不得超过/不迟于/之内」→ **算**
+ *   - 两者都没有 → **算**（原文本来就在付款相关条款里）
+ *
+ *   ★ 为什么保守是对的：
+ *     这套规则库卖的是「100% 确定、可复现」。
+ *     误报会让用户白紧张；漏报只是少提醒一条。
+ *     → 两者都不可接受，但**误报更伤信任**（用户发现一条不成立就再也不信了）。
+ */
+function maxPaymentCycleDays(facts: NumberFacts): number | null {
+  const candidates = facts.dayFacts.filter((d) => {
+    if (d.value <= 60) return false
+    const ctx = d.context
+    // ★ 排除「不是付款周期」的语境
+    if (/逾期|解约|违约|赔偿|终止|解除|滞纳|罚款/.test(ctx)) return false
+    return true
+  })
+  if (!candidates.length) return null
+  return Math.max(...candidates.map((d) => d.value))
+}
+
+// ★★★ 第三十三轮：删除了旧的 `extractNumber(text)` ★★★
+//
+//   它返回「全文第一个数字+量词」，语义上与阈值规则**不兼容**
+//   （规则问的是「有没有超过阈值的值」，不是「第一个值是多少」）。
+//
+//   ★ 为什么直接删掉而不是留着：
+//   留着的唯一风险就是「下一个人顺手用了它」→ 同样的 bug 再犯一次。
+//   → 阈值型规则一律走 `maxOf(extractNumberFacts(...), kind)`。
 
 /**
  * ★ 中文数字 → 阿拉伯数字
@@ -176,22 +321,20 @@ export const CONTRACT_RULES: ContractRule[] = [
     match: (c) => {
       const m = c.body.match(/付款|支付|结算|对账/)
       if (!m) return { hit: false, evidence: '' }
-      const n = extractNumber(c.body)
+      // ★★★ 第三十三轮重构：按量词类别取**最大值**，而不是「第一个数」 ★★★
+      //
+      //   原来这里取全文第一个「数字+量词」——
+      //   实测条款「百分之三十」+「九十日」时，
+      //   先匹配到的是「三十日」→ n=30 ≤ 60 → **规则漏报**。
+      //   → 现在只取「天数」这一类的最大值 → 90 → 命中。
+      //
+      //   ★ 语义更对：阈值规则问的是「**有没有**超过阈值的值」，
+      //     与数字在原文中的出现顺序无关 —— 这才是「可复现」。
+      //
+      // ★★★ 第三十三轮再修正：排除「解约/违约」语境的天数 ★★★
+      //   「逾期超过九十日」不是付款周期 → 误报会让用户白紧张。
+      const n = maxPaymentCycleDays(extractNumberFacts(c.body))
       if (n === null) return { hit: false, evidence: '' }
-      // ★★★ 第三十二轮修正：量词后缀必须**同时**认中文写法 ★★★
-      //
-      //   原来这里只从阿拉伯数字的正则里取后缀：
-      //     c.body.match(/(\d+(?:\.\d+)?)\s*(%|天|日|年|个月|月)/)?.[2]
-      //   → 中文写法（「九十天」）匹配不上 → 后缀为 undefined
-      //   → isDays = false → 规则**永远不命中**。
-      //
-      //   ★ 这就是「改了一半」的典型：数字解析修好了，
-      //     但量词判断还在用只认阿拉伯数字的正则 → 规则仍然漏报。
-      //   → 改成直接看原文里紧跟数字的量词，中英文都认。
-      const isDays = /天|日/.test(
-        c.body.match(/(\d+(?:\.\d+)?|[一二两三四五六七八九十百]{1,3})\s*(%|天|日|年|个月|月)/)?.[2] ?? '',
-      )
-      if (!isDays || n <= 60) return { hit: false, evidence: '' }
       return { hit: true, evidence: c.body.slice(0, 60) }
     },
   },
@@ -202,9 +345,10 @@ export const CONTRACT_RULES: ContractRule[] = [
     reason: '违约金超过 30% 属于明显失衡，一旦触发你将承担远超预期的损失。',
     match: (c) => {
       if (!/违约金|赔偿/.test(c.body)) return { hit: false, evidence: '' }
-      const n = extractNumber(c.body)
+      // ★★★ 第三十三轮重构：只看「百分比」这一类的最大值 ★★★
+      //   （原来取全文第一个数 → 条款里的「三十日」会抢先匹配 → 漏报）
+      const n = maxOf(extractNumberFacts(c.body), 'percent')
       if (n === null || n <= 30) return { hit: false, evidence: '' }
-      if (!/%/.test(c.body)) return { hit: false, evidence: '' }
       return { hit: true, evidence: c.body.slice(0, 60) }
     },
   },
@@ -237,9 +381,10 @@ export const CONTRACT_RULES: ContractRule[] = [
     reason: '竞业限制超过 2 年会实质性影响你换工作，法律上通常不被支持。',
     match: (c) => {
       if (!/竞业/.test(c.body)) return { hit: false, evidence: '' }
-      const n = extractNumber(c.body)
+      // ★★★ 第三十三轮重构：只看「年数」这一类的最大值 ★★★
+      //   （原来取全文第一个数 → 「五年」可能被前面的「五年内」之外的东西抢先匹配）
+      const n = maxOf(extractNumberFacts(c.body), 'years')
       if (n === null || n <= 2) return { hit: false, evidence: '' }
-      if (!/年/.test(c.body)) return { hit: false, evidence: '' }
       return { hit: true, evidence: c.body.slice(0, 60) }
     },
   },

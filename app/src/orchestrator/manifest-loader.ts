@@ -67,7 +67,16 @@ export interface LoadedLLMStep extends Omit<LLMStep, 'businessRules'> {
 
 /** 编译后的业务规则 */
 export interface CompiledRule extends Omit<BusinessRule, 'check'> {
-  check: (value: unknown, ctx?: { upstream?: Record<string, unknown> }) => string | null
+  check: (
+    value: unknown,
+    ctx?: {
+      upstream?: Record<string, unknown>
+      /** 第三十三轮新增：当前元素在数组里的下标（0 起） */
+      arrayIndex?: number
+      /** 第三十三轮新增：当前元素所属数组的长度 */
+      arrayLength?: number
+    },
+  ) => string | null
   /** 编译时的源码，出错时用于定位 */
   source: string
 }

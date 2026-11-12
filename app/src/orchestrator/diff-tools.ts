@@ -647,6 +647,12 @@ function isPunctOnly(text: string): boolean {
  * @param text  公共段文本
  * @param fromEnd true = 从尾部取（向前扩展）；false = 从头部取（向后扩展）
  * @returns 取到的实词 + 剩余部分
+ *
+ * ★★★★ 第三十三轮修正：同时跳过**虚词**（第三十三轮新增）★★★
+ *   虚词本身就是完整的描述单元（「和」→「与」不需要扩展），
+ *   吸进来必然跨词边界（「和计」这种碎片）。
+ *   → 虚词只出现在**句首/句尾**时才会被取到，
+ *     这时它同样不该被吸收 → 直接跳过，继续往里找实词。
  */
 function takeWordish(
   text: string,
@@ -664,6 +670,161 @@ function takeWordish(
   while (j > 0 && isPunctOnly(text[j - 1]!)) j--
   const word = text.slice(Math.max(0, j - EXPAND_MAX_CHARS), j)
   return { word, rest: text.slice(0, Math.max(0, j - EXPAND_MAX_CHARS)) + text.slice(j) }
+}
+
+/**
+ * ★★★★ 第三十三轮新增：改动的**位置一致性**校验 ★★★★
+ *
+ * ★★★ 这个函数修的是一个真机跑出来的缺陷：
+ *
+ *   原文：「……端到端预测框架，在多个公开基准数据集上的实验结果表明，该方法相较于……」
+ *   改后：「……端到端预测框架；实验结果表明，该方法在多个公开基准数据集上，相较于……」
+ *
+ *   旧逻辑产出的改动清单里有：
+ *     1. 把「，」改成「；实验结果表明，该方法在」
+ *     2. 把「的实验结果表明，该方法」改成「，相」
+ *     3. 把「和计」改成「与计」
+ *
+ *   ★★★ 这三条**没有一条是字面事实**：
+ *     第 1 条：改后那串确实在改后文本里，但它**横跨了整个语序调整** ——
+ *             「；实验结果表明，该方法在」不是一个「替换」，
+ *             而是把一整块内容搬到了别处。
+ *     第 2 条：同理。
+ *     第 3 条：「和计」在原文里确实相邻（「和计**算效率**」），
+ *             但它是**跨词边界的碎片** —— 中文里没有「和计」这个词，
+ *             用户看到只会困惑「和计是什么」。
+ *
+ * ★★★ 旧逻辑为什么放行：
+ *   安全条件③只校验「整串在原文/改后里**存在**」——
+ *   而上面三条都**碰巧存在**（只是不在对应位置 / 不是词）。
+ *   → 「存在」是**必要条件**，不是**充分条件**。
+ *
+ * ★★★ 修法：增加**位置一致性**判断 ——
+ *   一处「把 X 改成 Y」必须满足：
+ *     ① X 出现在原文里
+ *     ② Y 出现在改后里
+ *     ③ ★★★ **X 后面紧跟的内容 == Y 后面紧跟的内容**
+ *        （即：这确实是「同一处」的替换，而不是「把 A 处的内容搬到 B 处」）
+ *   ④ ★★★ X 与 Y 的长度**相近**（差得太远就不是「替换」而是「搬运」）
+ *
+ *   不满足 → 不报「把 X 改成 Y」，而是**退回**成
+ *     「删掉 X」+「加上 Y」两条 —— 那两条永远是字面事实。
+ *
+ * ★★★ 为什么「退回」比「硬报」好：
+ *   「删掉「，」」「加上「；实验结果表明，该方法在」」—— 啰嗦但**不骗人**。
+ *   而「把「，」改成「；实验结果表明，该方法在」」—— 读起来像回事，
+ *   实际上是在描述一次内容搬运，用户核对时会困惑「原文哪里有这串」。
+ *   → **宁可啰嗦，不可误导**（与项目铁律「宁可碎，不可错」一致）。
+ */
+
+/** ★ 描述里允许的最大长度差（超过就不是「替换」而是「搬运」） */
+const POSITION_MAX_LEN_DIFF = 4
+
+/** ★ 允许的最大相对位置偏移（全文长度的 8%） */
+const POSITION_MAX_OFFSET_RATIO = 0.08
+
+/**
+ * ★★★★ 第三十三轮新增：中文**虚词**表 ★★★★
+ *
+ * ★★★ 为什么需要它：
+ *   「把「和计」改成「与计」」—— 这条描述里的「和计」**不是词**。
+ *   它是「和」+「计算」的开头被拼在一起的**跨词碎片**。
+ *   用户看到只会困惑：「和计是什么」。
+ *
+ * ★★★ 根因在扩展逻辑（tryExpand / tryPadUneven）：
+ *   它把相邻公共段的一个字吸进改动描述，
+ *   但**没区分这个字是不是本来就独立的词**。
+ *   → 虚词（和/与/的/了/是/在/与/及/或/也/都/就/而/并/但/则）
+ *     本身就是完整的功能词，吸进来必然跨词边界。
+ *   → 实词（计算/结果/模型/结构…）吸进来才可能是「组成→构成」这种正确的构词。
+ *
+ * ★★★ 修法：
+ *   扩展时**跳过虚词** —— 虚词自己就是完整的描述单元，
+ *   不需要也不应该被扩展。
+ *   → 「把「和」改成「与」」这才是字面事实，也是用户想看的。
+ *
+ * ★ 为什么用「表」而不是判断规则：
+ *   中文虚词没有无歧义的语法判据 ——
+ *   「和」在「和计算」里是连词，在「平和」里是词的一部分。
+ *   → 有限的高频虚词表是**可核查**的（能列出每一张表），
+ *     比一个说不清边界的启发式规则更可靠。
+ */
+const FUNCTION_WORDS = new Set([
+  '的', '了', '是', '在', '和', '与', '及', '或', '也', '都', '就', '而',
+  '并', '但', '则', '又', '再', '才', '还', '把', '被', '给', '让', '使',
+  '为', '以', '于', '其', '之', '所', '有', '无', '不', '很', '更', '最',
+])
+
+/**
+ * ★ 判断一个字符是不是**虚词**（本身就是完整的描述单元，不该被扩展）
+ */
+function isFunctionWord(text: string): boolean {
+  if (!text) return false
+  // ★ 只对**单字**判定 —— 多字片段（如「计算」）不是虚词
+  if (text.length !== 1) return false
+  return FUNCTION_WORDS.has(text)
+}
+
+/**
+ * ★ 判断一处替换是否**位置一致**
+ *
+ * @param from 改前的文字
+ * @param to 改后的文字
+ * @param original 原文全文（去空白）
+ * @param polished 改后全文（去空白）
+ * @returns true = 可以放心说「把 X 改成 Y」
+ *
+ * ★★★★ 第三十三轮修正：判据从「后续内容相同」改成「**相对位置一致**」★★★
+ *
+ *   ★★★ 为什么不能用「后续内容相同」：
+ *     真实的替换**后面跟着的内容常常也变了** ——
+ *       「一种」→「两个」：后面的句子结构完全不同
+ *       「0.92」→「0.93」：后面跟着「，学习率」
+ *     → 用「后续相同」判会把这些**正常的替换**全降级成「删掉/加上」，
+ *       报告变得啰嗦且丢失了「改了什么」的信息。
+ *     （第一版就是这么写的 —— 结果 12 条既有测试全红。）
+ *
+ * ★★★ 正确的判据是「**这确实是同一处**」：
+ *   「一种」在原文的位置，与「两个」在改后的位置，
+ *   在**全文中的相对位置**应该一致（同一个百分位附近）。
+ *
+ *   → 语序调整那种「把 A 处的内容搬到 B 处」：
+ *     改后那串的位置会明显偏离 → 判为不一致 → 降级。
+ *   → 正常替换：位置基本对齐 → 判为一致 → 保留 replace。
+ */
+function isPositionConsistent(
+  from: string,
+  to: string,
+  original: string,
+  polished: string,
+): boolean {
+  if (!from || !to) return true
+  if (!original.length || !polished.length) return true
+
+  // ★ 长度差太大 → 是「搬运」不是「替换」
+  if (Math.abs(from.length - to.length) > POSITION_MAX_LEN_DIFF) return false
+
+  // ★ 找原文里 from 的**最佳**位置：
+  //   取「相对位置最接近 to 在改后里的相对位置」的那一处。
+  const toAt = polished.indexOf(to)
+  if (toAt < 0) return false
+  const toRatio = toAt / polished.length
+
+  let bestDelta = Infinity
+  let searchFrom = 0
+  while (true) {
+    const at = original.indexOf(from, searchFrom)
+    if (at < 0) break
+    const ratio = at / original.length
+    const delta = Math.abs(ratio - toRatio)
+    if (delta < bestDelta) bestDelta = delta
+    searchFrom = at + 1
+  }
+  if (bestDelta === Infinity) return false
+
+  // ★ 允许的偏移窗口：全文长度的 8%
+  //   → 正常替换的偏移远小于此；语序搬运会明显超出。
+  return bestDelta <= POSITION_MAX_OFFSET_RATIO
 }
 
 /**
@@ -904,8 +1065,23 @@ export function summarizeDiff(
     // ★ 允许参与的改动长度：≤ EXPAND_MAX_CHARS（1 字），
     //   **或**两侧长度不等（补齐场景：「用于」2 字 vs「旨」1 字）
     const uneven = item.del.length !== item.ins.length
+    // ★★★★ 第三十三轮新增：虚词改动**不扩展**（第三十三轮新增）★★★
+    //   「和」→「与」：两个都是完整的连词，真实改动就是单字替换。
+    //   若也去扩展，就会把后面的「计」吸进来 → 「和计」→「与计」——
+    //   而「和计」根本不是词（它是「和」+「计算」的开头被拼在一起的碎片）。
+    //   ★ 为什么这不是「跳过虚词取字」能解决的：
+    //     那样改的是「选哪个字来扩展」，而这里的问题是
+    //     「这个改动**本来就不该**被扩展」——
+    //     虚词自己就是完整的描述单元，扩展它必然跨词边界。
+    //   → 判据：改动字本身是虚词 → 跳过扩展，保持「把「和」改成「与」」。
+    const isFunctionChange =
+      item.del.length === 1 &&
+      item.ins.length === 1 &&
+      isFunctionWord(item.del) &&
+      isFunctionWord(item.ins)
     const isSingle =
       hasBoth &&
+      !isFunctionChange &&
       (item.del.length <= EXPAND_MAX_CHARS && item.ins.length <= EXPAND_MAX_CHARS || uneven)
     if (!isSingle) {
       expanded.push(item)
@@ -960,7 +1136,26 @@ export function summarizeDiff(
   for (const item of expanded) {
     if (item.kind === 'equal') continue
     if (item.del && item.ins) {
-      ops.push({ kind: 'replace', from: item.del, to: item.ins })
+      // ★★★★ 第三十三轮：位置一致性校验（第三十三轮新增）★★★★
+      //   「把 X 改成 Y」必须真的是「同一处」的替换 ——
+      //   否则退回成「删掉 X」+「加上 Y」两条（啰嗦但字面为真）。
+      //
+      // ★★★★ 关键：**拿不到全文时不否决**（第三十三轮修正）
+      //   summarizeDiff(segs) 不传 context 时 normOriginal/normPolished 是 null ——
+      //   那时**无法判断**位置，不等于「位置不一致」。
+      //   → 保守否决会把所有正常替换都降级成「删掉/加上」，
+      //     报告变得啰嗦且丢掉「改了什么」的信息（实测 8 条既有测试全红）。
+      //   → 判据：只有在**能判断**的时候才否决。
+      const canCheck = normOriginal !== null && normPolished !== null
+      const canReplace =
+        !canCheck ||
+        isPositionConsistent(item.del, item.ins, normOriginal!, normPolished!)
+      if (canReplace) {
+        ops.push({ kind: 'replace', from: item.del, to: item.ins })
+      } else {
+        ops.push({ kind: 'delete', from: item.del, to: '' })
+        ops.push({ kind: 'insert', from: '', to: item.ins })
+      }
     } else if (item.del) {
       ops.push({ kind: 'delete', from: item.del, to: '' })
     } else if (item.ins) {

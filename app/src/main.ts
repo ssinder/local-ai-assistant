@@ -52,7 +52,10 @@ import {
   runScenario,
   type ScenarioProgress,
 } from './orchestrator/scenario-bridge.ts'
-import { createTauriScenarioSource } from './orchestrator/host.ts'
+import {
+  createTauriScenarioSource,
+  type BundledScenarioModules,
+} from './orchestrator/host.ts'
 // ★★★ 产出物预览渲染（第三十轮新增）—— 纯函数，可独立测试
 import { renderOutputPreview as renderOutputPreviewHtml } from './orchestrator/output-preview.ts'
 // ★★★ 使用统计（第二十七轮新增）—— 只读指标，不含任何用户内容
@@ -87,8 +90,12 @@ import { renderScenarioBreakdown } from './orchestrator/usage-scenarios.ts'
 const bundledScenarios = import.meta.glob('../scenarios/**/*.{yaml,yml,json,tmpl}', {
   eager: false,
   query: '?raw',
+  // ★★★ `import: 'default'` 会让 Vite **直接返回字符串**（不是 `{default}` 对象）。
+  //   之前这里断言成 `Promise<{default: string}>`，于是 host.ts 取 `mod.default`
+  //   拿到 undefined —— 类型断言把编译期能发现的错推给了运行时。
+  //   → 断言成 `Promise<unknown>`，由 host.ts 的 extractText 做归一化。
   import: 'default',
-}) as Record<string, () => Promise<{ default: string }>>
+}) as unknown as BundledScenarioModules
 
 // ── 类型（与 Rust 侧 serde 输出对应）─────────────────────────
 
@@ -854,6 +861,42 @@ async function refreshStatus(): Promise<void> {
 // ─────────────────────────────────────────────────────────────
 
 /**
+ * ★★★ 场景执行失败 —— 错误必须出现在**用户视线所在处**
+ *
+ * ★★★ 第三十三轮实机抓到的真问题：
+ *
+ *   场景面板在页面**下半部分**，而 `#message` 消息框在页面**顶部**。
+ *   → 用户点「开始改写」后一直盯着下半部分，
+ *     错误却显示在顶部 —— **用户根本看不见**。
+ *
+ *   实测症状：进度列表停在「正在准备…」，
+ *   页面顶部有一条红色错误，但用户以为程序卡死了。
+ *
+ * ★ 为什么这不只是「不好看」：
+ *   用户不知道发生了什么 → 只能干等 / 重启 / 放弃。
+ *   「校验必须对用户可见，否则等于没有」这条铁律在这里同样成立：
+ *   **错误也必须可见**。
+ *
+ * ★ 所以失败时做两件事：
+ *   ① 在场景面板里也显示一条红色错误（视线所在处）
+ *   ② 自动滚动到那里（用户不用自己找）
+ */
+function showScenarioError(message: string): void {
+  const box = $('#scenario-result')
+  if (!box) return
+  box.innerHTML = `
+    <div class="result-box error">
+      ${esc(message)}
+    </div>`
+  // ★ 自动滚动到错误处 —— 用户不用自己往上/往下找
+  try {
+    box.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+  } catch {
+    /* 老 WebView 不支持 scrollIntoView 选项 —— 忽略 */
+  }
+}
+
+/**
  * ★★★ 渲染进度列表
  *
  * ★★★ 校验提醒与拦截**必须在这里可见** ——
@@ -1299,10 +1342,17 @@ async function runCurrentScenario(): Promise<void> {
       showMessage('部分完成：前面的结果可用。', 'warn')
     } else {
       // ★ Rust / 编排层返回的错误已经是「用户看得懂」的文本
-      showMessage(res.error?.message ?? '执行失败', 'error')
+      const errText = res.error?.message ?? '执行失败'
+      showMessage(errText, 'error')
+      // ★★★ 错误也要出现在场景面板里（用户视线所在处）★★★
+      showScenarioError(errText)
     }
   } catch (e) {
-    showMessage(String(e), 'error')
+    // ★★★ 异常同样要显示在场景面板里 ——
+    //   只写顶部消息框 = 用户看不到 = 以为程序卡死。
+    const errText = String(e)
+    showMessage(errText, 'error')
+    showScenarioError(errText)
   } finally {
     s.running = false
     updateScenarioButton()

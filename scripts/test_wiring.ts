@@ -45,6 +45,7 @@ import {
   createTauriFileIO,
   createTauriScenarioSource,
   createTauriTransport,
+  type BundledScenarioModules,
   type NodeFsLike,
 } from '../app/src/orchestrator/host.ts'
 import { isAbsolute, isWithin, normalize, resolve as pathResolve } from '../app/src/orchestrator/paths.ts'
@@ -318,7 +319,28 @@ section('§2b 行为契约：模型请求走 invoke（绕开系统代理）')
 section('§2c 行为契约：Tauri 场景源按 scenarios/<id>/<路径> 定位')
 
 {
-  const bundled: Record<string, () => Promise<{ default: string }>> = {
+  // ★★★ 形态①：**Vite 真实形态** —— 带 `import: 'default'` 时，
+  //   `import.meta.glob` 返回的模块**本身就是字符串**，没有 `.default`。
+  //   第三十三轮实机踩的就是这个：代码按 `{default: string}` 取，
+  //   真实环境拿到 undefined，YAML 解析报
+  //   `Cannot read properties of undefined (reading 'length')`。
+  //
+  //   ★★★ 之前这里写的假 glob 返回 `{ default: '...' }` ——
+  //   **测试自己造了一个与 Vite 真实行为不符的形态**，
+  //   于是永远测不到「产品跑的是 B、测试跑的是 A」。
+  //   → 现在两种形态都必须测。
+  const bundledReal: BundledScenarioModules = {
+    '../scenarios/resume-rewrite/manifest.yaml': async () => 'id: resume-rewrite',
+    '../scenarios/resume-rewrite/schemas/profile.json': async () => '{}',
+    '../scenarios/contract-review/manifest.yaml': async () => 'id: contract-review',
+  }
+  const sourceReal = createTauriScenarioSource(bundledReal)
+  const manifestReal = await sourceReal.readText('resume-rewrite', 'manifest.yaml')
+  check('★★★ Vite 真实形态（模块即字符串）能读到场景清单',
+    manifestReal.includes('resume-rewrite'), manifestReal)
+
+  // 形态②：模块命名空间（不写 `import` 选项时 Vite 的形态）
+  const bundled: BundledScenarioModules = {
     '../../scenarios/resume-rewrite/manifest.yaml': async () => ({ default: 'id: resume-rewrite' }),
     '../../scenarios/resume-rewrite/schemas/profile.json': async () => ({ default: '{}' }),
     '../../scenarios/contract-review/manifest.yaml': async () => ({ default: 'id: contract-review' }),
@@ -339,6 +361,24 @@ section('§2c 行为契约：Tauri 场景源按 scenarios/<id>/<路径> 定位')
     threw = true
   }
   check('★★ 读不存在的场景文件会报错（不静默返回空）', threw)
+
+  // ★★★ 反向：形态不对必须**报错**，不能返回 undefined。
+  //   若这里返回 undefined，下游 YAML 解析会报出与真实原因无关的错误
+  //   （实测：`Cannot read properties of undefined (reading 'length')`）。
+  const badSource = createTauriScenarioSource({
+    '../scenarios/resume-rewrite/manifest.yaml': async () => ({ nope: 'x' }),
+  })
+  let threwBad = false
+  let badMsg = ''
+  try {
+    await badSource.readText('resume-rewrite', 'manifest.yaml')
+  } catch (e) {
+    threwBad = true
+    badMsg = (e as Error).message
+  }
+  check('★★★ 模块形态不对时必须报错（而不是返回 undefined）', threwBad, badMsg)
+  check('★★ 形态错误的提示要指向 import.meta.glob 的 import 选项',
+    badMsg.includes('import'), badMsg)
 }
 
 // ─────────────────────────────────────────────────────────────

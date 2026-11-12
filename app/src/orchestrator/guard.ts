@@ -42,7 +42,44 @@ export interface BusinessRule {
   /** 人类可读描述 */
   description: string
   /** 返回 null 表示通过，返回字符串表示违规原因 */
-  check: (value: unknown, ctx?: { upstream?: Record<string, unknown> }) => string | null
+  check: (value: unknown, ctx?: BusinessRuleContext) => string | null
+}
+
+/**
+ * ★★★★ 业务规则的上下文（第三十三轮新增）
+ *
+ * ★★★ 为什么必须补 arrayIndex：
+ *   业务规则对**数组**输出逐元素校验时（validateBusiness 的数组分支），
+ *   规则只拿到「元素本身」——
+ *   → 它无法知道「我是第几个元素」，
+ *   → 于是只能拿**所有元素的合并文本**去比对，
+ *   → 结果是「张冠李戴」查不出来：
+ *     条款 2 的引用即使来自条款 3 的原文，也照样通过。
+ *
+ *   ★★★ 这不是「理论上可能」—— 这是第三十三轮真机跑出来的：
+ *     quote_from_source 的描述写的是「能在**被判定条款**的原文中找到」，
+ *     但实现里根本没有「被判定条款」这个概念，
+ *     只有一段合并的 raw 文本 → **声明与实现不一致**，
+ *     而护栏一旦「看起来在检查、实际查的不是那件事」，
+ *     它就退化成了「只会放行的自检」——比没有护栏更危险。
+ *
+ * ★★★ 修复方式：
+ *   数组分支逐元素校验时，把当前下标通过 ctx.arrayIndex 传给规则。
+ *   → 规则就能按「第 i 条」精确取到对应的原文。
+ *
+ * ★ 下标从 0 开始（与数组下标一致），避免「1-based 还是 0-based」的歧义。
+ */
+export interface BusinessRuleContext {
+  /** 上游步骤的输出（跨步骤一致性校验用） */
+  upstream?: Record<string, unknown>
+  /**
+   * ★★★ 当前元素在数组里的下标（0 起）——
+   *   只有当本次校验的是数组的某个元素时才有值；
+   *   校验对象本身不是数组元素时为 undefined。
+   */
+  arrayIndex?: number
+  /** 当前元素所属数组的长度（便于规则判断「是否最后一项」） */
+  arrayLength?: number
 }
 
 /** 兼容旧的 name 字段写法 */
@@ -337,7 +374,7 @@ function truncate(s: string, n = 40): string {
 export function validateBusiness(
   value: unknown,
   rules: RuleLike[],
-  ctx?: { upstream?: Record<string, unknown> },
+  ctx?: BusinessRuleContext,
 ): ValidationResult {
   const issues: ValidationIssue[] = []
   for (const rule of rules) {
@@ -359,7 +396,15 @@ export function validateBusiness(
       //     任一元素不通过 → 报出**具体是第几个**（带下标路径）。
       if (Array.isArray(value)) {
         value.forEach((item, idx) => {
-          const msg = rule.check(item, ctx)
+          // ★★★★ 第三十三轮：把下标传给规则（第三十三轮新增）
+          //   ★ 规则需要知道「我是第几个元素」才能做逐条对应校验 ——
+          //     否则只能拿合并文本比对 → 张冠李戴查不出来。
+          const itemCtx: BusinessRuleContext = {
+            ...(ctx ?? {}),
+            arrayIndex: idx,
+            arrayLength: value.length,
+          }
+          const msg = rule.check(item, itemCtx)
           if (msg) {
             issues.push({
               path: `$[${idx}]`,
@@ -419,7 +464,7 @@ export function guardStructured(
   rawContent: string,
   schema: JSONSchema,
   rules: RuleLike[] = [],
-  ctx?: { upstream?: Record<string, unknown> },
+  ctx?: BusinessRuleContext,
 ): { ok: boolean; value: unknown; issues: ValidationIssue[] } {
   let parsed: unknown
   try {

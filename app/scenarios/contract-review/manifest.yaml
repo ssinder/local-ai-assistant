@@ -185,6 +185,38 @@ steps:
     output: clause_finding
     businessRules:
       # ★ 原文引用必须逐字出自原文 —— 抓「模型编造原文」
+      #
+      # ★★★★ 第三十三轮修正：两个真实缺陷 ★★★★
+      #
+      # ★★ 缺陷①：**口径错** —— 声明与实现不一致 ★★
+      #   描述写的是「能在**被判定条款**的原文中找到」，
+      #   但实现里根本没有「被判定条款」这个概念 ——
+      #   它拿的是 collect_flagged_clauses 拼出来的**合并文本**
+      #   （所有命中条款 + 「【条款 N】」标记连在一起）。
+      #   → 后果：条款 2 的引用即使抄自条款 3 的原文，也照样通过。
+      #     这条护栏退化成了「只会放行的自检」——比没有护栏更危险。
+      #
+      # ★★ 缺陷②：**省略号截断被当成编造** ★★
+      #   实测（第三十三轮真机验收）：模型给出
+      #   「合同价款及支付方式本合同总价款为人民币捌拾万元整（￥800,000.00）。……」
+      #   —— 末尾的「……」是它表示「此处截断」的**书写习惯**，
+      #   不是编造。而校验器要求整段逐字全等 → 判定「可能是编造」→
+      #   重试耗尽 → **整个场景失败**（真机上合同审查直接跑不出来）。
+      #   → 修复：按省略号把引用切成多段，**每一段**都必须在原文里逐字出现。
+      #     （这样既容忍截断，又不会放过真正的编造 ——
+      #       编造的内容在任何一段里都找不到。）
+      #
+      # ★★★★ 第三十三轮：为什么用「归属判定」而不是「按 arrayIndex 硬取」★★★★
+      #   直觉做法是「用 ctx.arrayIndex 取第 i 条的原文来比」——
+      #   但那**依赖模型输出的顺序与清单顺序一致**。
+      #   模型若按「严重程度」重排（很常见），就会大面积误杀。
+      #   → 改成**归属判定**：
+      #     ① 引用在**哪几条**条款的原文中能找到？
+      #     ② 一条都找不到 → 编造，拦下（核心保护，不变）
+      #     ③ 恰好只在第 i 条里找到 → 逐条对应正确，放行
+      #     ④ 只在第 j 条（j≠i）里找到 → **张冠李戴**，拦下并告知真实出处
+      #     ⑤ 多条都能找到 → 说明是通用片段，无法区分，放行
+      #   → 这样既不依赖顺序，又能抓住「引用串到别的条款」这种真实错误。
       - id: quote_from_source
         description: 原文引用必须能在被判定条款的原文中找到
         check: |
@@ -194,12 +226,47 @@ steps:
             if (!quote) return '「原文引用」为空';
             const upstream = (ctx && ctx.upstream) || {};
             const flagged = upstream['flagged'];
-            const raw = (flagged && typeof flagged === 'object') ? flagged['text'] : undefined;
-            if (typeof raw !== 'string' || raw.length === 0) return null;
-            const flatRaw = raw.replace(/\s+/g, '');
-            const flatQuote = quote.replace(/\s+/g, '');
-            if (flatQuote.length >= 4 && flatRaw.indexOf(flatQuote) < 0) {
-              return `「原文引用」中的「${quote}」在条款原文中找不到，可能是编造`;
+            if (!flagged || typeof flagged !== 'object') return null;
+
+            const list = Array.isArray(flagged['flagged']) ? flagged['flagged'] : null;
+            if (!list || list.length === 0) return null;
+
+            const idx = (ctx && typeof ctx.arrayIndex === 'number') ? ctx.arrayIndex : undefined;
+
+            // ★ 每条条款的可引用文本 = 标题 + 正文
+            //   （模型常把「条款标题」也写进引用开头）
+            const flatTexts = list.map((c) => {
+              if (!c || typeof c !== 'object') return '';
+              const t = String(c['title'] || '');
+              const b = String(c['body'] || '');
+              return (t && b ? (t + '\n' + b) : (t || b)).replace(/\s+/g, '');
+            });
+            const flatAll = flatTexts.join('');
+
+            // ★ 第三十三轮：省略号切段 —— 每段都必须在原文里逐字出现
+            //   「……」「...」「···」「,,」等截断写法都要认。
+            const parts = quote
+              .split(/[.…]{1,2}|···|,,/g)
+              .map((s) => s.replace(/\s+/g, '').trim())
+              .filter((s) => s.length >= 4);
+            if (parts.length === 0) return null;
+
+            // 逐段判定：每一段都必须能在原文里找到
+            for (const p of parts) {
+              if (flatAll.indexOf(p) < 0) {
+                return `「原文引用」中的「${p}」在条款原文中找不到，可能是编造`;
+              }
+            }
+
+            // ★ 归属判定：所有段落合起来，能不能唯一落到第 idx 条？
+            //   只有「所有段落都出现在同一条条款里」时才算定位明确。
+            const whole = parts.join('');
+            const owners = [];
+            for (let i = 0; i < flatTexts.length; i++) {
+              if (flatTexts[i].indexOf(whole) >= 0) owners.push(i);
+            }
+            if (owners.length === 1 && idx !== undefined && owners[0] !== idx) {
+              return `第 ${idx + 1} 条的「原文引用」实际出自第 ${owners[0] + 1} 条 —— 引用与条款对不上，请按【条款 N】的顺序逐条对应`;
             }
             return null;
           }

@@ -46,10 +46,11 @@
     "test:e2e:paper": "node --experimental-strip-types ../scripts/e2e_paper.ts",
     "test:e2e:preview": "node --experimental-strip-types ../scripts/e2e_output_preview.ts",
     "test:e2e:usage-scenarios": "node --experimental-strip-types ../scripts/e2e_usage_scenarios.ts",
-    "test:e2e:all": "npm run test:e2e && npm run test:e2e:negative && npm run test:e2e:contract && npm run test:e2e:contract:negative && npm run test:e2e:paper && npm run test:e2e:preview && npm run test:e2e:usage-scenarios",
+    "test:e2e:all": "npm run test:e2e && npm run test:e2e:negative && npm run test:e2e:contract && npm run test:e2e:contract:negative && npm run test:e2e:paper && npm run test:e2e:preview && npm run test:e2e:usage-scenarios && npm run test:e2e:acceptance",
     "test:e2e:ceiling": "node --experimental-strip-types ../scripts/e2e_tier_ceiling_usage.ts",
     "probe:stability": "node --experimental-strip-types ../scripts/probe_contract_stability.ts",
-    "typecheck": "node --experimental-strip-types ../scripts/typecheck.ts"
+    "typecheck": "node --experimental-strip-types ../scripts/typecheck.ts",
+    "test:e2e:acceptance": "node --experimental-strip-types ../scripts/e2e_acceptance_materials.ts"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.12.4",

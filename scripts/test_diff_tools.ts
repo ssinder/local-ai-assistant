@@ -523,6 +523,99 @@ section('§7 中文单字碎片（真机实测发现的缺陷）')
 }
 
 // ═════════════════════════════════════════════════════════════
+section('§8 改动描述必须字面为真（第三十三轮真机验收发现的缺陷）')
+
+{
+  // ★★★★ 第三十三轮真机跑出来的缺陷 ★★★★
+  //
+  //   真机润色论文后，改动溯源报告里出现了这几条：
+  //     1. 把「，」改成「；实验结果表明，该方法在」
+  //     2. 把「的实验结果表明，该方法」改成「，相」
+  //     3. 把「和计」改成「与计」
+  //
+  //   ★★★ 没有一条是字面事实：
+  //     ①② 描述的「改后」确实在改后文本里，但**不在被替换的那个位置** ——
+  //          它横跨了整块语序调整。把「搬运」说成「替换」是误导。
+  //     ③ 「和计」在原文里确实相邻（「和计**算效率**」），
+  //        但它是**跨词碎片** —— 中文里没有「和计」这个词。
+  //        真实改动只是「和」→「与」。
+  //
+  // ★★★ 旧逻辑为什么放行：
+  //   安全条件只校验「整串在原文/改后里**存在**」——
+  //   而这三条都**碰巧存在**。「存在」是必要条件，不是充分条件。
+
+  // ── ① 语序调整：不能报成「把 A 改成 B」 ──
+  {
+    const orig =
+      '框架，在多个公开基准数据集上的实验结果表明，该方法相较于现有主流方法在预测精度上提升。'
+    const after =
+      '框架；实验结果表明，该方法在多个公开基准数据集上，相较于现有主流方法在预测精度上提升。'
+    const descs = diffSummary(orig, after).ops.map(describeDiffOp)
+
+    check(
+      '★★★ 语序调整不会报成「把 X 改成 Y」（位置不一致）',
+      !descs.some((d) => d.includes('改成「；实验结果表明')),
+      descs.join(' / '),
+    )
+    check(
+      '★★★ 语序调整仍然被如实报告（没被静默丢掉）',
+      descs.length > 0,
+      descs.join(' / '),
+    )
+    // ★ 降级后的措辞必须是「删掉/加上」——那两条永远是字面事实
+    const allLiteral = diffSummary(orig, after).ops.every((o) => {
+      if (o.kind === 'replace') return false
+      if (o.kind === 'delete') return orig.replace(/\s+/g, '').includes(o.from.replace(/\s+/g, ''))
+      return after.replace(/\s+/g, '').includes(o.to.replace(/\s+/g, ''))
+    })
+    check(
+      '★★★ 降级后的每条描述都是字面事实（原文/改后里真的有那串）',
+      allLiteral,
+      descs.join(' / '),
+    )
+  }
+
+  // ── ② 虚词改动不扩展（避免「和计」这种跨词碎片）──
+  {
+    const orig = '在预测精度和计算效率两个维度上均获得提升。'
+    const after = '在预测精度与计算效率两个维度上均获得提升。'
+    const ops = diffSummary(orig, after).ops
+    const descs = ops.map(describeDiffOp)
+
+    check(
+      '★★★ 连词改动不被扩展成跨词碎片（没有「和计」）',
+      !descs.some((d) => d.includes('和计')),
+      descs.join(' / '),
+    )
+    check(
+      '★★★ 连词改动仍然被如实报告（「和」→「与」）',
+      descs.some((d) => d.includes('「和」') && d.includes('「与」')),
+      descs.join(' / '),
+    )
+  }
+
+  // ── ③ 反向：经典扩展案例不能被这次修复破坏 ──
+  {
+    const descs = diffSummary('该模块由两部分组成。', '该模块由两部分构成。').ops.map(describeDiffOp)
+    check(
+      '★★★ 「组成」→「构成」仍然可读（扩展未被误伤）',
+      descs.some((d) => d.includes('「组成」') && d.includes('「构成」')),
+      descs.join(' / '),
+    )
+  }
+
+  // ── ④ 反向：普通词替换不受影响 ──
+  {
+    const descs = diffSummary('模型的效果显著提升。', '模型的效果明显提升。').ops.map(describeDiffOp)
+    check(
+      '★★★ 「显著」→「明显」仍然报成替换',
+      descs.some((d) => d.includes('「显著」') && d.includes('「明显」')),
+      descs.join(' / '),
+    )
+  }
+}
+
+// ═════════════════════════════════════════════════════════════
 
 console.log('\n' + '═'.repeat(62))
 console.log(`通过 ${passed} 项，失败 ${failed} 项`)

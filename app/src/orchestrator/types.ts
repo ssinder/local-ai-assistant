@@ -131,10 +131,21 @@ export interface BusinessRule {
    *
    * ctx 提供上游步骤输出，用于跨步骤一致性校验
    * （如「改写后工作经历条数 == 抽取出的条数」）。
+   *
+   * ★★★★ 第三十三轮新增：`arrayIndex`（第三十三轮新增）——
+   *   校验数组输出时，当前元素在数组里的下标（0 起）。
+   *   没有它，规则无法做「逐条对应」校验
+   *   （只能拿所有元素的合并文本比对 → 张冠李戴查不出来）。
    */
   check: (
     value: unknown,
-    ctx?: { upstream?: Record<string, unknown> },
+    ctx?: {
+      upstream?: Record<string, unknown>
+      /** 当前元素在数组里的下标（0 起）；非数组元素时为 undefined */
+      arrayIndex?: number
+      /** 当前元素所属数组的长度 */
+      arrayLength?: number
+    },
   ) => string | null
 }
 
