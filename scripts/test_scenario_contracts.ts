@@ -148,6 +148,25 @@ async function main(): Promise<void> {
   //   → 所以这不是「mock 小瑕疵」，是「预览页失去了意义」。
   section('§1.5 每个场景都有 mock 示例文件名')
   {
+    // ★★★★ 实测踩到：我在 intro 里写了 `**逐张精确读出**` ——
+    //   → intro 走的是 `esc()`（纯文本转义）→ **Markdown 标记原样显示**
+    //   → 界面上出现「金额**逐张精确读出**、汇总由程序算」→ 用户看到星号。
+    //   → ★ 而其它 9 个场景的 intro **都不用 Markdown** → 没人踩过。
+    //   → 所以要**守卫**住：intro 是纯文本。
+    const withMd: string[] = []
+    for (const sid of scenarioIds) {
+      const mf = readFileSync(join(SCENARIOS_ROOT, sid, 'manifest.yaml'), 'utf8')
+      const m = mf.match(/^\s*intro:\s*(.+)$/m)
+      if (m && /\*\*|`/.test(m[1]!)) withMd.push(sid)
+    }
+    check(
+      '★ 场景的 intro 不用 Markdown（那是纯文本，会原样显示星号）',
+      withMd.length === 0,
+      `这些场景的 intro 带了 Markdown：${withMd.join('、')}`,
+    )
+  }
+
+  {
     const mockSrc = readFileSync(join(ROOT, 'app/src/dev/mock-preview.ts'), 'utf8')
     const blockStart = mockSrc.indexOf('const SAMPLE_FILE')
     const blockEnd = mockSrc.indexOf('const sampleName')

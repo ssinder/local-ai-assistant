@@ -1,0 +1,30 @@
+{
+  "type": "object",
+  "properties": {
+    "分类": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "序号": {
+            "type": "integer",
+            "description": "这张票据的序号（与给你的编号一致）。"
+          },
+          "科目": {
+            "type": "string",
+            "description": "这张票据该记到哪个科目。用常见的会计科目，比如「差旅费」「办公用品」「餐饮」「交通」「住宿」「通讯费」「业务招待」。拿不准就用「其他」。"
+          },
+          "摘要": {
+            "type": "string",
+            "description": "一句话说明这张票据是什么，不超过 20 字。只写票据上有的内容。"
+          }
+        },
+        "required": ["序号", "科目", "摘要"],
+        "additionalProperties": false
+      },
+      "description": "每张票据一条，序号与给出的编号一致。"
+    }
+  },
+  "required": ["分类"],
+  "additionalProperties": false
+}

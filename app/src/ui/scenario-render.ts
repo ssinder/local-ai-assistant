@@ -26,7 +26,7 @@
 
 import type { CapabilityView, FieldView, ScenarioView } from './scenario-view.ts'
 import { renderSimpleMarkdown } from './scenario-view.ts'
-import { renderFileCard } from './file-card.ts'
+import { renderFileCard, renderDirCard, renderFilesCard } from './file-card.ts'
 import { buildFileCardView } from './file-state.ts'
 import { buildPermissionBadge, renderPermissionBadge } from './permission-badge.ts'
 
@@ -112,6 +112,31 @@ function renderField(f: FieldView): string {
           )
           .join('')}
       </div>`
+  } else if (f.kind === 'files') {
+    // ★★★★★ 第三十五轮：**多选文件**（票据录入场景）★★★★·
+    //
+    //   ★★ 值怎么存：
+    //     `values` 是 `Record<string, string>`（单值）→
+    //     而多文件是**数组** → 改成数组要动一大片。
+    //   → ★★ 最小侵入：**用换行分隔的路径串**存。
+    //     → `values` / `collectInput` / 必填校验全都不用改。
+    //     → 场景工具自己 split（票据场景的工具知道怎么拆）。
+    //   ★★ 换行做分隔符是安全的：文件路径里**不能有换行**（macOS/Windows 都禁止）。
+    control = renderFilesCard([], f.name)
+    control += `
+      <input type="hidden" id="${esc(f.id)}" data-input="${esc(f.name)}"
+             data-kind="files" value="" />`
+  } else if (f.kind === 'dir') {
+    // ★★★★★ 第三十五轮：**选文件夹**（纯文本场景用）★★★★★
+    //
+    //   ★★ 为什么需要：
+    //     纯文本场景（邮件润色/学习助手）**没有源文件**
+    //     → 输出目录没处放 → 连跑都跑不起来。
+    //   ★ 视觉上复用文件卡片（用户已经熟悉那套交互）。
+    control = renderDirCard('', f.name)
+    control += `
+      <input type="hidden" id="${esc(f.id)}" data-input="${esc(f.name)}"
+             data-kind="dir" value="" />`
   } else {
     control = `
       <input type="text" id="${esc(f.id)}" data-input="${esc(f.name)}" data-kind="text"

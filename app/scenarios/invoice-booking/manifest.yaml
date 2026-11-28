@@ -1,0 +1,225 @@
+id: invoice-booking
+name: 票据录入
+version: 1.0.0
+description: 读取多张票据，算出每张金额并按科目汇总成一张表，全程本地处理
+icon: invoice
+privacy: local-only
+
+triggers:
+  - 票据录入
+  - 记成表格
+  - 把这些发票记成表格
+  - 发票录入
+  - 报销表
+  - 整理发票
+  - 做个报销明细
+
+# ★ 票据录入只是「读 + 算 + 分类」→ 与翻译同档
+minRamGB: 6
+minModelTier: small
+
+# ★★ 输入预检 —— 票据最怕「拿错了文件」
+#   minChars 故意小：一张票据可能只有几十字
+preflight:
+  minChars: 10
+  expectExtensions: [".txt", ".md", ".text", ".docx", ".pdf"]
+  expectKeywords: []
+
+# ★★★★★ 场景能力声明（第四十二轮新增）★★★★★
+ui:
+  tab: 票据录入
+  title: 把这堆票据记成一张表
+  runLabel: 开始录入
+  intro: 金额逐张精确读出、汇总由程序算 —— 你只管看科目对不对。
+  detailsTitle: 详细说明：录入原则与边界
+  details: |
+    **金额是精确的** —— 从每张票据的原文里读出来，再由程序汇总，不是模型口算的。
+
+    **科目由模型建议** —— 它可能分错，所以你会看到每一张的分类，**请核对后再用**。
+
+    **识别不出的会单独列出来** —— 不会偷偷按 0 记进去（那会让汇总看起来对、实际少了一张）。
+
+    **金额和商户不会改** —— 那两项程序说了算。
+
+inputs:
+  - name: files
+    type: files
+    label: 票据文件
+    required: true
+    accept: [".txt", ".md", ".docx", ".pdf"]
+    hint: |
+      可以一次选多个文件（按住 Command 或 Shift 多选），也可以分几次加进来。
+      每张票据放一个文件里最准 —— 几张票放一个文件也能读，但金额要靠猜。
+      注意：PDF 需要是「能选中复制文字」的那种，扫描件读不出文字。
+
+outputs:
+  - name: booking
+    role: primary
+    label: 录入完成，结果已保存到：
+    file: 票据汇总.md
+    kind: text
+    preview: text
+    previewTitle: 票据汇总
+
+capabilities:
+  - kind: does
+    text: 每张票据的金额精确读出，按科目汇总成一张表
+  - kind: not
+    text: 不改金额、不改商户、不把识别不出的票按 0 记进去
+  - kind: guard
+    text: 识别不出的票据会单独列出来让你核对
+
+# ★★★★★ 会话投影声明（第五十轮新增）★★★★·
+#   ★ 可指代的单元 = **每一张票据**
+session:
+  from: invoices
+  titleField: vendor
+  unitNoun: 张票据
+
+# ★★★★★ 场景自带工具（第四十二轮新增）★★★★★
+tools:
+  - name: parse_invoices
+    module: tools/parse.ts
+    export: parseInvoicesTool
+    network: none
+  - name: summarize_invoices
+    module: tools/parse.ts
+    export: summarizeInvoicesTool
+    network: none
+  - name: render_invoice_list
+    module: tools/parse.ts
+    export: renderInvoiceListTool
+    network: none
+  - name: merge_categories
+    module: tools/parse.ts
+    export: mergeCategoriesTool
+    network: none
+
+steps:
+  # ── 1. 读所有票据文件（脚本，场景自带工具）──────────────
+  #   ★★ 为什么**工具自己读**（而不是 read_file）：
+  #     汇总需要**结构化**的票据（金额/日期/商户），
+  #     而 `read_file` 返回的是给模型看的**文本** → 结构在读的时候就丢了。
+  #   ★★ 而且**金额由程序抽**（确定性）——
+  #     2B 模型抽金额必然出错，而汇总的总额依赖它。
+  - id: parse
+    label: 读取每张票据的金额
+    type: script
+    tool: parse_invoices
+    args:
+      paths: "{{input.files}}"
+    permission: none
+    output: parsed
+
+  # ── 1b. 渲染票据清单（脚本）───────────────────────────
+  #   ★ 模型要看到**可读文本**（不是 JSON）——
+  #     引擎对数组变量会 JSON.stringify（第三十五轮在邮件场景踩过）
+  - id: render_list
+    label: 整理票据清单
+    type: script
+    tool: render_invoice_list
+    args:
+      invoices: "{{steps.parse.value.invoices}}"
+    permission: none
+    output: invoice_list
+
+  # ── 2. 分类（LLM）───────────────────────────────────
+  #   ★★★ 模型只做**判断**（分类），不做计算 ——
+  #     金额、商户、日期都已经由程序抽好了。
+  #   ★★ 这与「程序算数，模型解读」是同一条原则。
+  - id: categorize
+    label: 给每张票据分类
+    type: llm
+    # ★★★ system 把指令放在**最前面**（第四十七轮实测）★★·
+    system: 你是一个记账助手。只给票据分类和写摘要，不要改金额、不要改商户名、不要编。
+    prompt_ref: prompts/categorize.tmpl
+    schema_ref: schemas/categorize.json
+    schema_name: invoice_categories
+    temperature: 0.1
+    maxTokens: 1500
+    output: categorized
+    businessRules:
+      # ★★★★★ 核心护栏：分类**不能改金额** ★★★★★
+      #
+      # ★★★★ 为什么这条**必需**：
+      #   模型看到「金额：1200.00」有时会「顺手」改成「1200」或「1,200」
+      #   → 而汇总表里的数字是**要报账的** → 差一分钱都要被财务追。
+      #   → 判据：分类结果里**不得出现**与原票不同的金额。
+      - id: amounts_unchanged
+        description: 分类不得改动金额
+        check: |
+          (value, ctx) => {
+            const upstream = (ctx && ctx.upstream) || {};
+            const parsed = upstream['parsed'];
+            if (!parsed || typeof parsed !== 'object') return null;
+            const invoices = Array.isArray(parsed['invoices']) ? parsed['invoices'] : [];
+            if (invoices.length === 0) return null;
+            const cats = (value && value['分类']) || [];
+            if (!Array.isArray(cats)) return null;
+            // ★ 收集原始金额（程序抽的，精确）
+            const allowed = new Set();
+            for (const inv of invoices) {
+              const amt = Number(inv['amount']);
+              if (Number.isFinite(amt)) {
+                allowed.add(String(amt));
+                allowed.add(String(Math.round(amt * 100) / 100));
+              }
+            }
+            // ★ 分类结果里如果带了金额字段，必须是原值
+            const bad = [];
+            for (const c of cats) {
+              if (!c || typeof c !== 'object') continue;
+              const amt = c['金额'];
+              if (amt === undefined || amt === null || amt === '') continue;
+              const n = Number(amt);
+              if (!Number.isFinite(n)) {
+                bad.push(String(amt));
+                continue;
+              }
+              if (!allowed.has(String(n)) && !allowed.has(String(Math.round(n * 100) / 100))) {
+                bad.push(String(amt));
+              }
+            }
+            if (bad.length === 0) return null;
+            return '分类结果里出现了与原票不同的金额：' + bad.join('、') +
+              ' —— 金额由程序从票据原文读出，不该被改动。';
+          }
+
+  # ── 2b. 合并分类（脚本，★ 金额保持程序那份）──────────────
+  #   ★★ 为什么要有这一步：
+  #     模型返回的是「分类 + 摘要」，
+  #     而**金额、商户、日期必须**是程序抽的那份（不许模型碰）。
+  #   → 合并 = 程序的票据 + 模型的分类 → 金额不可能被改。
+  - id: merge
+    label: 合并分类结果
+    type: script
+    tool: merge_categories
+    args:
+      invoices: "{{steps.parse.value.invoices}}"
+      categories: "{{steps.categorize.value.分类}}"
+    permission: none
+    output: merged
+
+  # ── 3. 汇总（脚本，★ 金额全部由程序算）──────────────────
+  - id: summarize
+    label: 按科目汇总
+    type: script
+    tool: summarize_invoices
+    args:
+      invoices: "{{steps.merge.value}}"
+      problems: "{{steps.parse.value.problems}}"
+    permission: none
+    output: booking
+
+  # ── 4. 导出（脚本 + 权限确认 + 产出物验收）────────────
+  - id: export
+    label: 保存票据汇总
+    type: script
+    tool: write_file
+    args:
+      path: "{{output.path}}"
+      content: "{{steps.summarize.value.markdown}}"
+      accept:
+        minChars: 30
+    permission: write
+    requiresPermission: true

@@ -918,7 +918,14 @@ function parseScenarioDecls(
       seen.add(name)
       const type = String(raw?.['type'] ?? 'text')
       // ★ 第四十三轮：enum（从固定选项里选）也是合法的输入类型
-      if (type !== 'file' && type !== 'text' && type !== 'enum') {
+      // ★ 第三十五轮：新增 'dir'（选文件夹 —— 纯文本场景用它指定输出位置）
+      if (
+        type !== 'file' &&
+        type !== 'text' &&
+        type !== 'enum' &&
+        type !== 'dir' &&
+        type !== 'files'
+      ) {
         throw new Error(
           `场景清单的输入「${name}」的 type 无效: ${String(type)}\n` +
           `  → 只能是 file、text 或 enum。`,
@@ -1302,13 +1309,15 @@ function assertNestedFieldValues(doc: Record<string, unknown>, path: string): vo
   })
 
   // ── inputs[].type ──
-  const IN_TYPES = new Set(['file', 'text', 'enum'])
+  // ★ 第三十五轮：新增 'dir'（选文件夹 —— 纯文本场景用它指定输出位置）
+  // ★ 第三十五轮：新增 'files'（多选文件 —— 票据录入场景）
+  const IN_TYPES = new Set(['file', 'text', 'enum', 'dir', 'files'])
   const inputs = Array.isArray(doc['inputs']) ? (doc['inputs'] as Record<string, unknown>[]) : []
   inputs.forEach((inp, i) => {
     if (!inp || typeof inp !== 'object') return
     const t = inp['type']
     if (t !== undefined && !IN_TYPES.has(String(t))) {
-      problems.push(`  - inputs[${i}].type: ${String(t)} —— 只能是 file / text / enum`)
+      problems.push(`  - inputs[${i}].type: ${String(t)} —— 只能是 file / text / enum / dir / files`)
     }
   })
 

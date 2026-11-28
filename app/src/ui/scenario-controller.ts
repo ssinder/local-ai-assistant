@@ -83,6 +83,27 @@ export interface ScenarioControllerHooks {
   onRun: (scenarioId: string, input: Record<string, string>) => void
   /** 用户选了文件（返回路径，取消返回空串） */
   pickFile: (accept: string[]) => Promise<string>
+  /**
+   * ★ 用户选了文件夹（返回路径，取消返回空串）—— **第三十五轮新增**
+   *
+   * ★★ 为什么需要：
+   *   纯文本场景（邮件润色/学习助手）**没有源文件**
+   *   → 输出目录没处放 → 跑不起来。
+   *   → 让用户明确选一个「结果保存到哪」→ 符合产品的隐私承诺
+   *     （不写到自己不知道的地方）。
+   */
+  pickDir: () => Promise<string>
+  /**
+   * ★ 用户选了**多个**文件（第三十五轮新增）
+   *
+   * ★★ 返回**换行分隔**的路径串（不是数组）：
+   *   `values` 是 `Record<string, string>`（单值），
+   *   改成数组要动一大片（收集、必填校验、状态同步…）。
+   *   → ★★ 用换行分隔：**文件路径里不能有换行**（macOS/Windows 都禁止）
+   *     → 分隔是安全的 → 零改动。
+   *   → 场景工具自己 split（票据场景知道怎么拆）。
+   */
+  pickFiles: (accept: string[]) => Promise<string>
   /** 状态变化时通知外部（更新按钮等） */
   onStateChange: (ready: { ok: boolean; reason?: string }) => void
   /**
@@ -193,6 +214,70 @@ export class ScenarioController {
       input.oninput = () => {
         this.state.values[name] = input.value
         clearFieldError(this.root, name)
+        this.notifyState()
+      }
+    }
+
+    // ── 多文件选择（第三十五轮：票据录入场景）──
+    for (const btn of this.root.querySelectorAll<HTMLElement>('[data-files-pick]')) {
+      const name = btn.dataset['filesPick']
+      if (!name) continue
+      btn.onclick = async () => {
+        const picked = await this.hooks.pickFiles(
+          this.current()?.fields.find((f) => f.name === name)?.accept ?? [],
+        )
+        if (!picked) return
+        // ★★★ 追加（不覆盖）—— 用户可以「先选一批，再补几个」
+        const existing = (this.state.values[name] ?? '')
+          .split('\n')
+          .map((p) => p.trim())
+          .filter(Boolean)
+        const incoming = picked.split('\n').map((p) => p.trim()).filter(Boolean)
+        // ★ 去重（同一文件不重复算）
+        const merged = [...new Set([...existing, ...incoming])]
+        this.state.values[name] = merged.join('\n')
+        // ★ 授权每个文件所在的目录
+        for (const dir of new Set(merged.map((p) => p.replace(/[\\/][^\\/]*$/, '')))) {
+          await this.hooks.grantDir?.(dir)
+        }
+        clearFieldError(this.root, name)
+        this.notifyState()
+      }
+    }
+    for (const btn of this.root.querySelectorAll<HTMLElement>('[data-file-remove]')) {
+      const name = btn.dataset['fileRemove']
+      const idx = Number(btn.dataset['index'])
+      if (!name || Number.isNaN(idx)) continue
+      btn.onclick = () => {
+        const list = (this.state.values[name] ?? '')
+          .split('\n')
+          .map((p) => p.trim())
+          .filter(Boolean)
+        list.splice(idx, 1)
+        this.state.values[name] = list.join('\n')
+        this.notifyState()
+      }
+    }
+
+    // ── 目录选择（第三十五轮：纯文本场景用）──
+    for (const btn of this.root.querySelectorAll<HTMLElement>('[data-dir-pick]')) {
+      const name = btn.dataset['dirPick']
+      if (!name) continue
+      btn.onclick = async () => {
+        const dir = await this.hooks.pickDir()
+        if (!dir) return
+        this.state.values[name] = dir
+        // ★ 目录也要授权（读写都在那里）
+        await this.hooks.grantDir?.(dir)
+        clearFieldError(this.root, name)
+        this.notifyState()
+      }
+    }
+    for (const btn of this.root.querySelectorAll<HTMLElement>('[data-dir-clear]')) {
+      const name = btn.dataset['dirClear']
+      if (!name) continue
+      btn.onclick = () => {
+        this.state.values[name] = ''
         this.notifyState()
       }
     }

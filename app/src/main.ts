@@ -1656,15 +1656,95 @@ function buildScenarioInputs(cfg: ScenarioUiConfig): ScenarioInputs | null {
     if (v) input[f.name] = v
   }
 
-  // ★ 源文件 = 声明里**第一个 file 类型**的字段
+  // ★★★ 第三十五轮：输出目录有两个来源 ★★★
+  //
+  //   ① **有源文件** → 输出到源文件旁的「输出」子目录（既有行为）
+  //   ② **没有源文件**（纯文本场景：邮件润色/学习助手）
+  //      → 输出到用户用 `dir` 输入显式选的文件夹
+  //
+  //   ★★ 为什么原来会「跑不起来」：
+  //     原来这里直接 `if (!fileField) return null`
+  //     → 纯文本场景**连运行都做不到**（不是报错，是按钮都没用）
+  //     → 那类场景此前一个都没做，所以这个限制一直藏着。
   const fileField = view.fields.find((f) => f.kind === 'file')
-  if (!fileField) return null
-  const sourceFile = collected.input[fileField.name]
-  if (!sourceFile) return null
+  const filesField = view.fields.find((f) => f.kind === 'files')
+  const dirField = view.fields.find((f) => f.kind === 'dir')
+
+  let sourceDir = s.dirs[cfg.id] ?? ''
+  if (filesField) {
+    // ★★★★ 第三十五轮：**多文件**场景（票据录入）★★★★
+    //   → 输出目录 = **第一个文件**所在的目录
+    //   → （所有文件通常在同一个文件夹里；用户也可以混着放）
+    const paths = (collected.input[filesField.name] ?? '')
+      .split('\n')
+      .map((p) => p.trim())
+      .filter(Boolean)
+    if (paths.length === 0) return null
+    sourceDir = paths[0]!.replace(/[\\/][^\\/]*$/, '')
+  } else if (!fileField) {
+    // ★ 纯文本场景 → 必须有用户选的目录
+    if (!dirField) return null
+    const chosen = collected.input[dirField.name]
+    if (!chosen) return null
+    sourceDir = chosen
+  } else {
+    const sourceFile = collected.input[fileField.name]
+    if (!sourceFile) return null
+  }
 
   return {
     input,
-    sourceDir: s.dirs[cfg.id] ?? '',
+    sourceDir,
+  }
+}
+
+/**
+ * ★ 选一个文件夹（第三十五轮新增）
+ *
+ * ★ 用途：纯文本场景（邮件润色/学习助手）没有源文件，
+ *   而产品承诺「结果保存到你指定的地方」→ 需要用户明确选一个位置。
+ */
+async function pickDirForScenario(): Promise<string> {
+  try {
+    const dir = await invoke<string | null>('pick_directory')
+    return dir ?? ''
+  } catch (e) {
+    showMessage(`选择文件夹失败：${String(e)}`, 'error')
+    return ''
+  }
+}
+
+/**
+ * ★ 选多个文件（第三十五轮新增）
+ *
+ * ★★ 返回**换行分隔**的路径串（与控制器的存储方式一致）。
+ * ★ 授权在控制器的回调里逐个目录授权（那里拿得到钩子）。
+ */
+async function pickFilesForScenario(accept: string[]): Promise<string> {
+  try {
+    const files = await invoke<string[]>('pick_files', { extensions: accept })
+    return (files ?? []).join('\n')
+  } catch (e) {
+    showMessage(`选择文件失败：${String(e)}`, 'error')
+    return ''
+  }
+}
+
+/**
+ * ★ 授权一个文件夹（读写都在那里）
+ *
+ * ★★ 与选文件后的授权是**同一个机制**（Rust 侧 `grant_directory`）
+ *   → 目录的读写同样受授权约束（产品的安全边界不打折）。
+ */
+async function grantDirForScenario(dir: string): Promise<void> {
+  try {
+    const granted = await invoke<string[]>('grant_directory', { dir })
+    showMessage(`已授权文件夹：${dir}`, 'ok')
+    void granted
+    // ★ 记住目录 —— 输出路径要用它
+    state.scenario.dirs[currentScenarioId()] = dir
+  } catch (e) {
+    showMessage(`授权文件夹失败：${String(e)}`, 'error')
   }
 }
 
@@ -1719,6 +1799,10 @@ async function initScenarioController(): Promise<void> {
         void runCurrentScenario()
       },
       pickFile: pickFileForScenario,
+      // ★★★ 第三十五轮：选文件夹（纯文本场景用它指定输出位置）★★★·
+      pickDir: pickDirForScenario,
+      pickFiles: pickFilesForScenario,
+      grantDir: grantDirForScenario,
       onStateChange: () => updateScenarioButton(),
       // ★ 授权结果（第四十四轮）：徽标跟着变
       onGrant: (granted, message) => {

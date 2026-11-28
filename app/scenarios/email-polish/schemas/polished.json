@@ -1,0 +1,19 @@
+{
+  "type": "object",
+  "properties": {
+    "润色后正文": {
+      "type": "string",
+      "description": "润色后的正文。保留原文的全部意思与所有具体信息（数字、日期、金额、人名、承诺），只是把表达改得更清楚更礼貌。不要加称呼和落款。"
+    },
+    "改动说明": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "description": "一处具体改动说明，例如「把『尽快』改成了『本周五前』」。"
+      },
+      "description": "零到五条。没有实际改动就留空数组。"
+    }
+  },
+  "required": ["润色后正文"],
+  "additionalProperties": false
+}

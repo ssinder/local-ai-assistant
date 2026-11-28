@@ -451,6 +451,10 @@ async function renderMockScenarios(): Promise<void> {
         'summarize': '技术方案.md',
         // ★ 第五十轮：会议纪要场景的示例文件
         'meeting-notes': '会议转写.txt',
+        // ★ 第三十五轮：邮件润色场景（★ 纯文本场景，没有文件）
+        'email-polish': '（直接填在下面的输入框里）',
+        // ★ 第三十五轮：票据录入场景（★ 多文件）
+        'invoice-booking': '3 张票据',
       }
       const sampleName = SAMPLE_FILE[view?.id ?? ''] ?? '示例文件.txt'
       const card = buildFileCardView(`/Users/test/${sampleName}`, field?.accept, { state: 'ready', sizeBytes: 12_400 })

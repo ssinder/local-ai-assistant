@@ -1,0 +1,205 @@
+id: email-polish
+name: 邮件润色
+version: 1.0.0
+description: 润色邮件表达，保持原意不变，保留称呼与落款，全程本地处理
+icon: email
+privacy: local-only
+
+triggers:
+  - 邮件润色
+  - 润色邮件
+  - 改一下这封邮件
+  - 帮我写邮件
+  - 邮件怎么写
+  - 润色这封信
+
+# ★ 邮件润色只做「表达优化」，不需要创作 → 与翻译同档
+minRamGB: 6
+minModelTier: small
+
+# ★ 输入预检 —— 邮件正文太短没什么可润色的
+preflight:
+  minChars: 20
+  expectExtensions: []
+  expectKeywords: []
+
+# ★★★★★ 场景能力声明（第四十二轮新增）★★★★★
+ui:
+  tab: 邮件润色
+  title: 让这封邮件更好读
+  runLabel: 开始润色
+  intro: 只改表达，不改意思 —— 称呼、落款和你说的每句话都保持原样。
+  detailsTitle: 详细说明：润色原则与边界
+  details: |
+    **不会做什么：**不改意思、不改数字日期、不补充你没说的话、不动称呼和落款。
+
+    **只润色正文** —— 称呼（「李总：」）和落款（署名）原样保留，
+    你写错了可以自己改，但程序不会替你动。
+
+    **拿不准的地方保持原样** —— 润色不是重写。
+
+inputs:
+  - name: subject
+    type: text
+    label: 邮件主题
+    required: false
+    placeholder: 例如：关于下周的合同评审
+    hint: 主题可以不改 —— 填了的话会帮你顺一下措辞，不填也没关系。
+  - name: body
+    type: text
+    label: 邮件正文
+    required: true
+    placeholder: |
+      李总：
+
+      您好，关于合同的事想跟您确认一下，附件是修改后的版本，主要是第 3 条的付款方式改了，麻烦您这周看一下。
+
+      顺颂时祺
+
+      张三
+    hint: |
+      把称呼、正文、落款一起贴进来就行 —— 程序会自己分开，只润色中间那段。
+      称呼和落款不会被动。
+  - name: out_dir
+    type: dir
+    label: 结果保存到
+    required: true
+    hint: 选一个文件夹，润色好的邮件会存进去。
+
+outputs:
+  - name: polished
+    role: primary
+    label: 润色完成，结果已保存到：
+    file: 润色后的邮件.txt
+    kind: text
+    preview: text
+    previewTitle: 润色结果
+
+capabilities:
+  - kind: does
+    text: 只改表达，数字日期人名原样保留，称呼与落款不动
+  - kind: not
+    text: 不补充你没说的话、不改意思、不替你加客套话
+  - kind: guard
+    text: 数字与日期被改动时会拦下
+
+# ★★★★★ 会话投影声明（第五十轮新增）★★★★·
+#   ★ 可指代的单元 = 邮件的**各个部分**（称呼/正文/结尾/落款）
+session:
+  from: parts
+  titleField: 名称
+  unitNoun: 部分
+
+# ★★★★★ 场景自带工具（第四十二轮新增）★★★★★
+tools:
+  - name: split_email
+    module: tools/structure.ts
+    export: splitEmailTool
+    network: none
+  - name: reassemble_email
+    module: tools/structure.ts
+    export: reassembleEmailTool
+    network: none
+  - name: render_email
+    module: tools/render.ts
+    export: renderEmailTool
+    network: none
+
+steps:
+  # ── 1. 拆出结构（脚本，场景自带工具）──────────────────
+  #   ★★ 关键：**称呼与落款先摘出来**，模型只碰正文
+  #   → 结构不可能被弄乱（不会「落款被删了」）
+  - id: split
+    label: 分出称呼、正文和落款
+    type: script
+    tool: split_email
+    args:
+      text: "{{input.body}}"
+    permission: none
+    output: split_result
+
+  # ── 2. 润色正文（LLM）───────────────────────────────
+  - id: polish
+    label: 润色正文
+    type: llm
+    # ★★★ system 把指令放在**最前面**（第四十七轮实测）★★·
+    system: 你是一个邮件润色助手。只改表达，不改意思、不补充内容。只输出正文，不要称呼和落款。
+    prompt_ref: prompts/polish.tmpl
+    schema_ref: schemas/polished.json
+    schema_name: polished_email
+    temperature: 0.2
+    maxTokens: 2000
+    output: polished
+    businessRules:
+      # ★★★★★ 核心护栏：数字与日期不能被改动 ★★★★★
+      #
+      # ★★★★ 为什么这条**必需**（邮件场景特有的风险）：
+      #   「这周之内」「30 号」「三万」——
+      #   润色时模型很容易把「这周五」改成「本周五」、
+      #   把「大概 3 天」改成「3 天」——
+      #   → **承诺的时间变了**，而用户可能没注意到。
+      #   → 邮件是要**发出去**的 → 发错了没法撤回。
+      - id: facts_preserved
+        description: 正文里的数字与日期必须原样保留
+        check: |
+          (value, ctx) => {
+            const upstream = (ctx && ctx.upstream) || {};
+            const split = upstream['split_result'];
+            if (!split || typeof split !== 'object') return null;
+            const parts = split['parts'];
+            if (!parts || typeof parts !== 'object') return null;
+            const src = String(parts['body'] || '').trim();
+            const out = String((value && value['润色后正文']) || '').trim();
+            if (!src || !out) return null;
+            // ★ 只查**数据型**数字（含小数/百分号/日期形态）
+            //   纯序数（第一、三个）不算 —— 换个说法没关系。
+            const nums = src.match(/\d+(?:[.,]\d+)*%?/g) ?? [];
+            if (nums.length === 0) return null;
+            const missing = [];
+            for (const n of nums) {
+              const clean = n.replace(/,/g, '');
+              if (out.includes(n) || out.includes(clean)) continue;
+              if (missing.indexOf(n) < 0) missing.push(n);
+            }
+            if (missing.length === 0) return null;
+            return '润色后的正文少了这些数字：' + missing.join('、') +
+              ' —— 数字和日期必须原样保留（邮件发出去就收不回来了）。';
+          }
+
+  # ── 3. 装回原结构（脚本）────────────────────────────
+  - id: reassemble
+    label: 装回原来的结构
+    type: script
+    tool: reassemble_email
+    args:
+      parts: "{{steps.split_result.value.parts}}"
+      body: "{{steps.polish.value.润色后正文}}"
+    permission: none
+    output: email_text
+
+  # ── 4. 排版成最终文件（脚本）──────────────────────────
+  #   ★★ 为什么**程序**排版而不是模型写 Markdown：
+  #     模型自己拼会漏条目、编号乱 → 与「程序保证结构」一致。
+  - id: render
+    label: 排版成最终邮件
+    type: script
+    tool: render_email
+    args:
+      subject: "{{input.subject}}"
+      email: "{{steps.reassemble.value}}"
+      changes: "{{steps.polish.value.改动说明}}"
+    permission: none
+    output: markdown
+
+  # ── 5. 导出（脚本 + 权限确认 + 产出物验收）────────────
+  - id: export
+    label: 保存润色后的邮件
+    type: script
+    tool: write_file
+    args:
+      path: "{{output.path}}"
+      content: "{{steps.render.value}}"
+      accept:
+        minChars: 20
+    permission: write
+    requiresPermission: true

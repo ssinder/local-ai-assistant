@@ -60,7 +60,7 @@ export interface FieldView {
   /** 输入名（对应 `input.<name>`） */
   name: string
   /** 控件类型 */
-  kind: 'file' | 'text' | 'enum'
+  kind: 'file' | 'text' | 'enum' | 'dir' | 'files'
   /** 标签文本 */
   label: string
   /** 是否必填 */
@@ -159,7 +159,15 @@ export function buildScenarioView(manifest: ScenarioManifest): ScenarioView {
 
   const fields: FieldView[] = decls.map((d, i) => {
     const kind: FieldView['kind'] =
-      d?.type === 'file' ? 'file' : d?.type === 'enum' ? 'enum' : 'text'
+      d?.type === 'file'
+        ? 'file'
+        : d?.type === 'enum'
+          ? 'enum'
+          : d?.type === 'dir'
+            ? 'dir'
+            : d?.type === 'files'
+              ? 'files'
+              : 'text'
     const choices = Array.isArray(d?.choices)
       ? d.choices
           .filter((c) => c && typeof c.value === 'string')

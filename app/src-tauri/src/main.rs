@@ -30,6 +30,8 @@ fn main() {
             local_ai_assistant_lib::commands::pick_directory,
             // ★★ 选单个文件（第十九轮新增）—— 场景执行要用
             local_ai_assistant_lib::commands::pick_file,
+            // ★ 第三十五轮：多选文件（票据录入场景）
+            local_ai_assistant_lib::commands::pick_files,
             local_ai_assistant_lib::commands::read_authorized_file,
             local_ai_assistant_lib::commands::write_authorized_file,
             // ★★ 读二进制文件（第二十九轮新增）—— .docx（ZIP）必须走这条

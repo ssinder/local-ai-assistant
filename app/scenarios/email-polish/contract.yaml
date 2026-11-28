@@ -1,0 +1,44 @@
+# ★ 场景契约 —— 「我期望什么」的声明
+#
+# ★ 这个场景是**框架通用性的第五个靶子**（第三十五轮）：
+#   code-explain   → 「代码输入 + 纯文本产出」
+#   table-analyze  → 「工具自己读文件 + 程序算数」
+#   summarize      → 「多块产出的分级合并」
+#   meeting-notes  → 「结构化列表(带子字段) + 口语输入」
+#   email-polish   → ★★「输入不是文件」+「没有源文件时的输出位置」
+#
+# ★★ 撞出的**框架级**新边界（不是场景语义）：
+#   ① 现有 8 个场景的输入**全是文件** → 输出目录 = 源文件旁的「输出」子目录
+#      → 纯文本场景**没有源文件** → 没有目录可写
+#      → 实测：原来的 `buildScenarioInputs` 里「没有 file 字段就 return null」
+#        → 纯文本场景**连运行都做不到**
+#   ② → 所以框架要新增 **`dir` 输入类型**（选文件夹 = 输出位置）
+#      → 这不是「某个场景的需求」，是**一类场景的需求**
+#      → 长文摘要、会议纪要、邮件润色、学习助手都受益
+#
+# ★ 另撞一条场景语义：**邮件的结构**（称呼/正文/结尾/落款）
+#   → 结构由程序拆出并原样装回 → 模型只碰正文
+
+expect:
+  # 5 个步骤：拆结构 → 润色正文 → 装回 → 排版 → 导出
+  steps: 5
+
+  outputs:
+    - name: polished
+      kind: text
+      preview: true
+      file: true
+
+  inputs:
+    - name: body
+      type: text
+      required: true
+    - name: out_dir
+      type: dir
+      required: true
+
+  usesForeach: false
+  hasBusinessRules: true
+  # ★ 本场景**不需要** guardMode ——
+  #   内容守恒护栏住在 foreach 里，而本场景是单个 LLM 步骤 → 压根不走。
+  #   ★ 声明一个不存在的模式 = 空承诺（第四十七轮的教训）。

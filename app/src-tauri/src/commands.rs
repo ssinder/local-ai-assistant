@@ -1192,6 +1192,103 @@ fn shared_verdict_table() -> Vec<(String, bool)> {
 ///   过滤得太窄会让用户以为「不支持我的文件」——
 ///   而他可能只是想选个别的东西看看。
 ///   → 过滤器做成**两个选项**：符合本场景的格式 / 所有文件。
+/// 选**多个**文件（返回路径数组；用户取消则空数组）
+///
+/// ★★★★★ 第三十五轮新增：多文件输入（票据录入场景） ★★★★★
+///
+/// ★★ 为什么需要：
+///   「票据录入」的场景语义是「**把这一叠发票整理成一张表**」——
+///   一个文件对应不了一个场景。
+///   → 之前 `inputs[].type` 只有 `file`（单文件）→ 这类场景**做不了**。
+///
+/// ★★ macOS 的实现要点：
+///   `choose file` **不支持多选**，必须用
+///   `choose file with multiple selections allowed`，
+///   而且结果要**逐行**取（POSIX path of 每行一个）。
+///
+/// ★★ Windows 的实现要点：
+///   `OpenFileDialog.Multiselect = true`，
+///   结果用 `FileNames`（不是 `FileName`）。
+#[tauri::command]
+pub fn pick_files(extensions: Option<Vec<String>>) -> Result<Vec<String>, String> {
+    let exts: Vec<String> = extensions
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|e| {
+            let t = e.trim().trim_start_matches('.').to_lowercase();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t)
+            }
+        })
+        .collect();
+
+    #[cfg(target_os = "macos")]
+    {
+        let script = r#"POSIX path of (choose file with prompt "选择要处理的多个文件" with multiple selections allowed)"#;
+        let out = std::process::Command::new("osascript")
+            .args(["-e", script])
+            .output()
+            .map_err(|e| format!("调用系统对话框失败: {e}"))?;
+        if !out.status.success() {
+            return Ok(Vec::new());
+        }
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        let files: Vec<String> = text
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+        return Ok(files);
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let pattern = if exts.is_empty() {
+            "*.*".to_string()
+        } else {
+            exts.iter().map(|e| format!("*.{e}")).collect::<Vec<_>>().join(";")
+        };
+        let label = if exts.is_empty() {
+            "所有文件".to_string()
+        } else {
+            "支持的文件".to_string()
+        };
+        let script = format!(
+            r#"
+Add-Type -AssemblyName System.Windows.Forms;
+$d = New-Object System.Windows.Forms.OpenFileDialog;
+$d.Multiselect = $true;
+$d.Filter = "{label} ({pattern})|{pattern}|所有文件 (*.*)|*.*";
+if ($d.ShowDialog() -eq 'OK') {{ $d.FileNames -join "`n" }}
+"#
+        );
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .output()
+            .map_err(|e| format!("调用系统对话框失败: {e}"))?;
+        if !out.status.success() {
+            return Ok(Vec::new());
+        }
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        let files: Vec<String> = text
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+        return Ok(files);
+    }
+
+    #[allow(unreachable_code)]
+    Ok(Vec::new())
+}
+
+/// 选一个文件（返回绝对路径；用户取消则 None）
+///
+/// ★★★★★ 第五十轮新增：`extensions` —— **按场景声明过滤** ★★★★★
+///
+/// ★★★ 第六十二行往下是 `pick_file` 的实现（原样保留）。
 #[tauri::command]
 pub fn pick_file(extensions: Option<Vec<String>>) -> Result<Option<String>, String> {
     // ★ 规范化扩展名：去掉点、只留小写、过滤空值

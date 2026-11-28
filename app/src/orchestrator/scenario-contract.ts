@@ -104,7 +104,7 @@ export interface ScenarioContract {
     /** 期望的输入（名字 + 类型 + 是否必填） */
     inputs?: Array<{
       name: string
-      type: 'file' | 'text' | 'enum'
+      type: 'file' | 'text' | 'enum' | 'dir' | 'files'
       required?: boolean
     }>
     /** 是否期望走 foreach（分块处理） */
@@ -249,14 +249,15 @@ export function parseScenarioContract(raw: string, path: string): ScenarioContra
       if (typeof o['name'] !== 'string' || !o['name']) {
         throw new Error(`契约的 inputs[${idx}] 缺少 name: ${path}`)
       }
-      if (!['file', 'text', 'enum'].includes(String(o['type']))) {
+      // ★ 第三十五轮：新增 'dir'
+      if (!['file', 'text', 'enum', 'dir', 'files'].includes(String(o['type']))) {
         throw new Error(
-          `契约的 inputs[${idx}].type 必须是 file/text/enum 之一: ${path}`,
+          `契约的 inputs[${idx}].type 必须是 file/text/enum/dir/files 之一: ${path}`,
         )
       }
       return {
         name: o['name'],
-        type: o['type'] as 'file' | 'text' | 'enum',
+        type: o['type'] as 'file' | 'text' | 'enum' | 'dir' | 'files',
         required: o['required'] === undefined ? undefined : Boolean(o['required']),
       }
     })

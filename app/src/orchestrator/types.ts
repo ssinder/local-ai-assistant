@@ -695,8 +695,10 @@ export interface ScenarioInputDecl {
    * - `file` —— 选文件
    * - `text` —— 填文本
    * - `enum` —— 从固定选项里选（第四十二轮新增）
+   * - `dir` —— 选文件夹（**纯文本场景用来指定输出位置**，第三十五轮新增）
+   * - `files` —— 选**多个**文件（票据录入场景，第三十五轮新增）
    */
-  type: 'file' | 'text' | 'enum'
+  type: 'file' | 'text' | 'enum' | 'dir' | 'files'
   /** 界面上的标签（面向小白） */
   label: string
   /** 是否必填（缺了就跑不了） */
