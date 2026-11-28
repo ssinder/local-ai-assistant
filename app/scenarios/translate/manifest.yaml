@@ -40,7 +40,7 @@ ui:
 inputs:
   - name: file
     type: file
-    label: 要翻译的文档
+    label: 文档文件
     required: true
     accept: [".txt", ".md", ".docx", ".pdf"]
     hint: 可以用 Word 文件，也可以用文本文件。会按段落逐段翻译，段落结构保持不变。
@@ -220,31 +220,16 @@ steps:
                 const src = String(chunk['text'] || '').trim();
                 const out = String((value && value['译文']) || '').trim();
                 if (!src || !out) return null;
-                // ★ 只查**数据型**数字：带小数点 / 百分号的
-                //   纯年份（1900-2100 的四位整数）放行 ——
-                //   否则「2023 年」写成「2023」或「二〇二三」会被误伤。
+                // ★★★ 第三十七轮：改用**共享的数字规则库** ★★★
+                //   → 提取、判「值得校验」、比对全在一处
+                //   → 与 summarize / email-polish / invoice-booking 共用同一份实现
+                //   → 判据不再各写一遍（实测：这四处原本判据各不相同）
                 //
-                // ★★★★ 第四十七轮修正：带**中文数量单位**的数字也要放行 ★★★★
-                //
-                //   ★★★ 为什么：
-                //     原文「达到 1200 万元」→ 正确译文是「reaching 12 million yuan」
-                //     → 数字**必然被转换**（1200万 = 12 million），
-                //       而规则要求「1200 原样出现」→ **误报**！
-                //     → 症状：明明译对了，规则却把它当失败 → 整个流程中止。
-                //     → 真机 e2e 实测踩到（第四十七轮）。
-                //
-                //   ★ 判据：数字**后面跟着中文数量单位**（万/亿/千/百）→
-                //     它是「数量」不是「数据」，翻译时会换算 → 放行。
-                const nums = src.match(/\d+(?:\.\d+)?%?/g) ?? [];
-                const meaningful = nums.filter((n) => {
-                  if (!/[.%]|\d{4,}/.test(n)) return false;
-                  // ★ 数字后面紧跟中文数量单位 → 放行（会被换算）
-                  const after = src.slice(src.indexOf(n) + n.length);
-                  if (/^[\s]*[万亿千百]/.test(after)) return false;
-                  return true;
-                });
-                if (meaningful.length === 0) return null;
-                const missing = meaningful.filter((n) => !out.includes(n));
+                // ★★ 共享函数里已经包含了第四十七轮踩出来的两条特殊规则：
+                //   ① 带小数点/百分号/四位以上的才算「值得校验」
+                //   ② 数字后接中文数量单位（万/亿/千/百）→ 放行
+                //      （原文「1200 万元」→ 译文「12 million yuan」是**对的**）
+                const missing = findMissingNumbers(src, out);
                 if (missing.length === 0) return null;
                 return '译文里少了这些数字：' + missing.join('、') +
                   ' —— 数字必须原样保留，翻译时最容易被「顺手改掉」。';

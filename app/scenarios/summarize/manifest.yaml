@@ -46,7 +46,7 @@ ui:
 inputs:
   - name: file
     type: file
-    label: 要总结的文档
+    label: 文档文件
     required: true
     accept: [".txt", ".md", ".docx", ".pdf"]
     hint: 可以用 Word 文件、PDF 或文本文件。长文档也没问题，会自动分块。
@@ -200,18 +200,12 @@ steps:
                 if (!out) return null;
                 // ★ 只查**数据型**数字（含小数/百分号/千分位）
                 //   纯整数（如「三项」「第一」）在摘要里很常见 → 放行
-                const nums = out.match(/\d+(?:[.,]\d+)*%?/g) ?? [];
-                if (nums.length === 0) return null;
-                const missing = [];
-                for (const n of nums) {
-                  const clean = n.replace(/,/g, '');
-                  if (!/[.%]/.test(n) && !/\d{4,}/.test(n)) continue;
-                  // ★ 原文里有（含带千分位的写法）→ 放行
-                  if (src.includes(n) || src.includes(clean)) continue;
-                  if (missing.indexOf(n) < 0) missing.push(n);
-                }
-                if (missing.length === 0) return null;
-                return '摘要里出现了原文没有的数字：' + missing.join('、') +
+                // ★★★ 第三十七轮：改用**共享的数字规则库** ★★★
+                //   → 提取、判「值得校验」、比对全在一处
+                //   → 与 translate / email-polish 共用同一份实现
+                const extra = findExtraNumbers(src, out);
+                if (extra.length === 0) return null;
+                return '摘要里出现了原文没有的数字：' + extra.join('、') +
                   ' —— 摘要只能引用原文里真实出现过的数字。';
               }
 
@@ -270,17 +264,11 @@ steps:
                 const out = String((value && value['摘要']) || '') + ' ' +
                   (((value && value['关键事实']) || []).join(' '));
                 if (!allowed || !out) return null;
-                const nums = out.match(/\d+(?:[.,]\d+)*%?/g) ?? [];
-                if (nums.length === 0) return null;
-                const missing = [];
-                for (const n of nums) {
-                  const clean = n.replace(/,/g, '');
-                  if (!/[.%]/.test(n) && !/\d{4,}/.test(n)) continue;
-                  if (allowed.includes(n) || allowed.includes(clean)) continue;
-                  if (missing.indexOf(n) < 0) missing.push(n);
-                }
-                if (missing.length === 0) return null;
-                return '合并后的概要里出现了原文没有的数字：' + missing.join('、') +
+                // ★★★ 第三十七轮：改用**共享的数字规则库** ★★★
+                //   → `allowed` 是「允许出现的数字来源」→ 直接当 src 传入
+                const extra = findExtraNumbers(allowed, out);
+                if (extra.length === 0) return null;
+                return '合并后的概要里出现了原文没有的数字：' + extra.join('、') +
                   ' —— 只能引用原文里真实出现过的数字。';
               }
 
@@ -344,17 +332,10 @@ steps:
               (((value && value['要点']) || []).join(' ')) + ' ' +
               (((value && value['提到的事实']) || []).join(' '));
             if (!allowed || !out) return null;
-            const nums = out.match(/\d+(?:[.,]\d+)*%?/g) ?? [];
-            if (nums.length === 0) return null;
-            const missing = [];
-            for (const n of nums) {
-              const clean = n.replace(/,/g, '');
-              if (!/[.%]/.test(n) && !/\d{4,}/.test(n)) continue;
-              if (allowed.includes(n) || allowed.includes(clean)) continue;
-              if (missing.indexOf(n) < 0) missing.push(n);
-            }
-            if (missing.length === 0) return null;
-            return '总纲里出现了原文没有的数字：' + missing.join('、') +
+            // ★★★ 第三十七轮：改用**共享的数字规则库** ★★★
+            const extra = findExtraNumbers(allowed, out);
+            if (extra.length === 0) return null;
+            return '总纲里出现了原文没有的数字：' + extra.join('、') +
               ' —— 只能引用原文里真实出现过的数字。';
           }
 

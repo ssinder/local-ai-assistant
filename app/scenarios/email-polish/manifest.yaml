@@ -151,14 +151,18 @@ steps:
             const src = String(parts['body'] || '').trim();
             const out = String((value && value['润色后正文']) || '').trim();
             if (!src || !out) return null;
-            // ★ 只查**数据型**数字（含小数/百分号/日期形态）
-            //   纯序数（第一、三个）不算 —— 换个说法没关系。
-            const nums = src.match(/\d+(?:[.,]\d+)*%?/g) ?? [];
-            if (nums.length === 0) return null;
+            // ★★★ 第三十七轮：改用**共享的数字规则库** ★★★
+            //   → 提取与比对共用同一份实现（与 translate / summarize 一致）
+            //
+            // ★★ 注意：邮件场景**不筛「值得校验」** ——
+            //   别的场景只校验「数据型数字」（含小数/四位以上），
+            //   而邮件里**连「3 段」「2 项」都可能是承诺的一部分**
+            //   （「分 3 步上线」改成「分 2 步」也是错）
+            //   → 所以这里用 `extractNumbers` 提取全部数字，再逐个比对。
+            //   ★ 这体现「共享底层、方向与严格度由场景定」。
             const missing = [];
-            for (const n of nums) {
-              const clean = n.replace(/,/g, '');
-              if (out.includes(n) || out.includes(clean)) continue;
+            for (const n of extractNumbers(src)) {
+              if (out.includes(n) || out.includes(withThousands(n))) continue;
               if (missing.indexOf(n) < 0) missing.push(n);
             }
             if (missing.length === 0) return null;

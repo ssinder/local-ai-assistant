@@ -43,7 +43,7 @@ ui:
 inputs:
   - name: file
     type: file
-    label: CSV 表格
+    label: 表格文件
     required: true
     accept: [".csv"]
     hint: 选一个 CSV 文件（Excel 里「另存为 → CSV UTF-8」就行）。第一行要是列名。
@@ -130,46 +130,23 @@ steps:
               + ' ' + (((value && value['注意']) || []).join(' '));
             if (!allowed || !out) return null;
 
-            // ★★ 抽出所有数字（带千分位/小数）
-            const raw = out.match(/\d[\d,]*(?:\.\d+)?/g) || [];
-            if (raw.length === 0) return null;
-
-            const missing = [];
-            for (const n0 of raw) {
-              const n = n0.replace(/,/g, '');
-              const num = Number(n);
-              if (!Number.isFinite(num)) continue;
-
-              // ★★★★ 判据分层：小整数**不是数据**，是编号/序号/月份 ★★★★
-              //
-              //   ★★★ 为什么（真机 e2e 抓到的误伤）：
-              //     模型在结论里写「缺失了 6 月、7 月、8 月…」——
-              //     这里的 6/7/8 是**月份编号**，不是「表格里的数据」。
-              //     → 一刀切校验 → 把合法的描述判成「编造数字」→ 流程中止。
-              //
-              //   ★★ 判据：**数值 < 100 且是整数** → 当作编号/序号/月份，放过。
-              //     → 理由：真实的数据（金额、销量）几乎总是 ≥ 100；
-              //       而编号、序号、月份、条数都在 1~99。
-              //     → 精确的数字（如平均值 279.17）**含小数** → 仍然严格校验。
-              const isSmallIndex = Number.isInteger(num) && Math.abs(num) < 100;
-              if (isSmallIndex) continue;
-
-              // ★ 在允许来源里找（去掉千分位后比较）
-              const variants = [n, n0, n.replace(/\.0+$/, ''), n0.replace(/\.0+$/, '')];
-              if (variants.some((v) => allowed.indexOf(v) >= 0)) continue;
-
-              // ★★ 也允许「精确匹配」：允许来源里的数字集合
-              const allowedNums = allowed.match(/\d[\d,]*(?:\.\d+)?/g) || [];
-              const hit = allowedNums.some((a) => {
-                const an = Number(a.replace(/,/g, ''));
-                return Number.isFinite(an) && Math.abs(an - num) < 1e-9;
-              });
-              if (hit) continue;
-
-              if (missing.indexOf(n0) < 0) missing.push(n0);
-            }
-            if (missing.length === 0) return null;
-            return '结论里出现了表格里没有的数字：' + missing.join('、') +
+            // ★★★ 第三十七轮：改用**共享的数字规则库**（宽松档 + 数值精确匹配）★★★
+            //   → 提取、判「值得校验」、判「是不是编号」、比对全在一处
+            //   → 与 translate / summarize / email-polish / invoice-booking 共用实现
+            //
+            // ★★ 为什么表格场景要用**宽松档**：
+            //   实测（真机 e2e 抓到的误伤）：
+            //   模型在结论里写「缺失了 6 月、7 月、8 月…」——
+            //   这里的 6/7/8 是**月份编号**，不是「表格里的数据」
+            //   → 一刀切校验 → 把合法的描述判成「编造数字」→ **流程中止**。
+            //   → 宽松档：小于 100 的整数 → 当编号/月份/序号，放过。
+            //
+            // ★★ 为什么还要「数值精确匹配」层：
+            //   原文写 `1280.00`、输出写 `1280` → 字符串不同但**数值相同**
+            //   → 不该报「编造数字」。只有字符串包含会**误报**。
+            const extra = findExtraNumbersLooseNumeric(allowed, out);
+            if (extra.length === 0) return null;
+            return '结论里出现了表格里没有的数字：' + extra.join('、') +
               ' —— 请只引用表格和统计里真实存在的数字。';
           }
 
@@ -194,5 +171,9 @@ steps:
         ## 原始表格
 
         {{steps.analyze.value.tableText}}
+      # ★ 产出物验收（minChars）—— 防「写成功但内容是垃圾」
+      #   ★ 与其它 13 个导出步骤保持一致（实测发现只有这个漏了）
+      accept:
+        minChars: 30
     permission: write
     requiresPermission: true

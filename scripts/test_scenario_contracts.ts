@@ -148,6 +148,46 @@ async function main(): Promise<void> {
   //   → 所以这不是「mock 小瑕疵」，是「预览页失去了意义」。
   section('§1.5 每个场景都有 mock 示例文件名')
   {
+    // ★★ 实测发现的**界面不一致**（第三十七轮审计）：
+    //   各场景的「文件输入框标签」原本各说各话：
+    //     代码文件 / 合同文件 / 论文文件 / 简历文件 / 会议转写
+    //     要翻译的文档 / 要总结的文档 / CSV 表格
+    //   → 用户在场景之间切换时，同一个控件**换了三种叫法**
+    //     → 界面的一致性被破坏（第四十九轮的纪律）。
+    //   → 统一成「**XX文件**」（文件是用户操作的对象，「文档」不如「文件」直观）。
+    //
+    // ★★ 判据：文件类输入的标签以「文件」结尾，或明确是**内容类型**（会议转写）。
+    // ★ 用**正则**而不是 yaml 解析 ——
+    //   这个脚本在 `scripts/` 下，而 `yaml` 包装在 `app/` 的 node_modules
+    //   → 动态 import 解析不到（ERR_MODULE_NOT_FOUND）。
+    //   → 而这里只需要「type 与 label 的配对」，正则足够。
+    const inconsistent: string[] = []
+    for (const sid of scenarioIds) {
+      const mf = readFileSync(join(SCENARIOS_ROOT, sid, 'manifest.yaml'), 'utf8')
+      const inputsBlock = mf.slice(
+        mf.indexOf('\ninputs:'),
+        mf.indexOf('\noutputs:') > 0 ? mf.indexOf('\noutputs:') : undefined,
+      )
+      // ★ 匹配「- name: … / type: file|files / label: …」
+      const re = /-\s+name:[^\n]*\n(?:[^\n]*\n)*?\s+type:\s*(file|files)\s*\n(?:[^\n]*\n)*?\s+label:\s*(.+)/g
+      let m: RegExpExecArray | null
+      while ((m = re.exec(inputsBlock)) !== null) {
+        const label = m[2]!.trim().replace(/^["']|["']$/g, '')
+        if (label.length === 0) continue
+        // ★ 允许两种：「XX文件」与明确的内容类型（会议转写）
+        const ok = label.endsWith('文件') || label === '会议转写'
+        if (!ok) inconsistent.push(`${sid}: ${label}`)
+      }
+    }
+    check(
+      '★ 文件输入框的标签统一（「XX文件」或明确的内容类型）',
+      inconsistent.length === 0,
+      `不一致的：${inconsistent.join('、')}\n` +
+        `  → 用户在场景间切换时，同一个控件换了叫法 → 界面不一致。`,
+    )
+  }
+
+  {
     // ★★★★ 实测踩到：我在 intro 里写了 `**逐张精确读出**` ——
     //   → intro 走的是 `esc()`（纯文本转义）→ **Markdown 标记原样显示**
     //   → 界面上出现「金额**逐张精确读出**、汇总由程序算」→ 用户看到星号。
@@ -193,6 +233,43 @@ async function main(): Promise<void> {
   // ══════════════════════════════════════════════════════
   // §2 套件自身的元保证
   // ══════════════════════════════════════════════════════
+  section('§1.8 数字规则不许各场景各写一遍')
+  {
+    // ★★★★ 第三十七轮：审计发现「数字必须原样保留」这条规则在
+    //   **4 个场景各写一遍**（translate / email-polish / summarize ×3 /
+    //   invoice-booking）→ 而且**每个的判据都略有不同**。
+    //   → 同一份语义**多个真相源** → 必然漂移（第四十七轮的审计结论）。
+    //
+    // ★★ 收敛后的形态：
+    //   共享库 `app/src/orchestrator/numbers.ts` 提供
+    //     extractNumbers / isMeaningfulNumber / findMissingNumbers / findExtraNumbers
+    //   → 通过 `RULE_SCOPE` 注入给业务规则（规则是 `new Function` 编译的，不能 import）
+    //   → 场景工具可直接 import 同一份实现
+    //
+    // ★★ 判据：场景的 YAML 里**不许再出现**手写的数字提取正则
+    //   → 有人再写一份 → 立刻被抓到。
+    const offenders: string[] = []
+    for (const sid of scenarioIds) {
+      const mf = readFileSync(join(SCENARIOS_ROOT, sid, 'manifest.yaml'), 'utf8')
+      // ★ 只看**规则代码**部分（`check: |` 之后）
+      const ruleBlocks = mf.split('check: |').slice(1)
+      for (const blk of ruleBlocks) {
+        // ★ 手写数字提取的特征：`.match(/...数字正则...)`
+        if (/\.match\(\/[^)]*\\d/.test(blk)) {
+          offenders.push(sid)
+          break
+        }
+      }
+    }
+    check(
+      '★ 场景规则不手写数字提取（用共享的数字规则库）',
+      offenders.length === 0,
+      `这些场景手写了数字提取：${[...new Set(offenders)].join('、')}\n` +
+        `  → 同一份语义多个真相源 → 必然漂移。\n` +
+        `  → 用共享库：findMissingNumbers / findExtraNumbers / extractNumbers。`,
+    )
+  }
+
   section('§2 套件自身的元保证')
 
   check(

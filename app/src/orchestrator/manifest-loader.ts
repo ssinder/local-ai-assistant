@@ -49,6 +49,8 @@ import type {
   Step,
 } from './types'
 import type { PreflightOptions } from './preflight.ts'
+// ★ 共享的数字规则库（第三十七轮）—— 业务规则通过 RULE_SCOPE 注入使用
+import * as numbersModule from './numbers.ts'
 import type { BudgetOptions } from './budget.ts'
 import {
   assertScenarioOffline,
@@ -209,6 +211,48 @@ const RULE_SCOPE: Record<string, unknown> = {
     (text ?? '').match(
       /(?:\d+\.\d+|\d+%|\d+e-?\d+|\d+\s*(?:层|倍|万|亿|个|次|人|元|天|小时|分钟|秒|张|轮|批))/gi,
     ) ?? [],
+  // ★★★★★ 第三十七轮：共享的数字规则库 ★★★★★
+  //
+  //   ★★★★ 为什么要有（审计实测的重复）：
+  //     「数字必须原样保留」这条规则在 **4 个场景各写一遍**
+  //     （translate / email-polish / summarize ×3 / invoice-booking）
+  //     → 而且**每个的判据都略有不同**：
+  //       translate 的正则不匹配千分位，summarize 的匹配
+  //       translate 还有「中文数量单位要放行」的特殊逻辑，别的场景没有
+  //     → 同一份语义**多个真相源** → 必然漂移（第四十七轮的审计结论）。
+  //
+  //   ★★ 共享的是「**事实性**的底层能力」，不是「方向」：
+  //     · extractNumbers      —— 提取数字（千分位规范化）
+  //     · isMeaningfulNumber  —— 「这个数字值得校验吗」
+  //     · findMissingNumbers  —— 输出**少了**原文哪些数字（防漏译/防改动）
+  //     · findExtraNumbers    —— 输出**多了**原文哪些数字（防编造）
+  //   → 方向（少了 vs 多了）是**场景语义**，各场景自己选，不强行统一。
+  //
+  //   ★★ 为什么放引擎的 RULE_SCOPE 而不是只放 `_shared/`：
+  //     业务规则是用 `new Function` 编译的 → **不能 import**（见上面的注释）
+  //     → 共享函数必须**注入**进来。
+  //     而 `numbers.ts` 本身放在**引擎层** → 场景工具也能直接 import 它
+  //     → 两处共用**一份真相源**，不存在第二份实现。
+  // ★★★ 必须用**具名导入的直接引用**，不能写 `sharedNumbers.xxx` ★★★
+  //   → 因为这些函数会被**绑定到规则的作用域**执行（`new Function`），
+  //     而那个作用域**没有** `sharedNumbers` 这个变量 →
+  //     → ReferenceError: sharedNumbers is not defined
+  //   → ★★★ 这是「闭包跨执行上下文」的经典坑：
+  //     箭头函数捕获的是**定义处**的模块作用域，
+  //     但执行时那个作用域**不在栈上**。
+  extractNumbers: numbersModule.extractNumbers,
+  isMeaningfulNumber: numbersModule.isMeaningfulNumber,
+  findMissingNumbers: numbersModule.findMissingNumbers,
+  findExtraNumbers: numbersModule.findExtraNumbers,
+  // ★ 给数字加千分位（`1280` → `1,280`）——
+  //   用户看到的原文可能是「1,280」，而提取时规范化成了「1280」
+  //   → 比对时要**两个形态都试** → 否则误报。
+  withThousands: numbersModule.withThousands,
+  // ★ 宽松档（第三十七轮）：「小于 100 的整数」当编号/月份/序号 → 不校验
+  //   → table-analyze 场景实测踩到的误伤（「缺失了 6 月、7 月」被当成编造数字）
+  isLooseNumber: numbersModule.isLooseNumber,
+  findExtraNumbersLoose: numbersModule.findExtraNumbersLoose,
+  findExtraNumbersLooseNumeric: numbersModule.findExtraNumbersLooseNumeric,
 }
 
 export function compileRule(ruleId: string, src: string): CompiledRule {
@@ -234,9 +278,24 @@ export function compileRule(ruleId: string, src: string): CompiledRule {
     //     而 `new Function` 创建的函数是否严格取决于函数体 ——
     //     → 一旦有人给这里加了 `'use strict'`，所有规则会**集体失效**。
     //     → 解构没有这个坑。
+    //
+    // ★★★★ 第三十七轮：改成**自动注入全部**（不再手写名字列表）★★★·
+    //
+    //   ★★★★ 为什么（实测踩到的）：
+    //     我往 `RULE_SCOPE` 加了 4 个共享函数（数字规则库），
+    //     但这里的解构列表**只写了 `extractDataNumbers`** →
+    //     → 规则里调 `findMissingNumbers` → **ReferenceError**
+    //     → 而这个错误发生在**运行时**（编译期不报错，因为它是自由变量）
+    //     → 场景直接失败，报错信息是「xxx is not defined」——
+    //       **完全不指向真正的原因**（共享函数没注入）。
+    //
+    //   ★★ 这与「Runner 新增字段忘了接线」是**同一族**（第四十七轮）：
+    //     **新增能力必须同时验证「声明了」与「消费了」**。
+    //   → 修法：**自动从 RULE_SCOPE 生成解构列表** → 以后加函数不用再改这里。
+    const sharedNames = Object.keys(RULE_SCOPE).join(', ')
     factory = new Function(
       '__shared__',
-      `const { extractDataNumbers } = __shared__; return (${src})`,
+      `const { ${sharedNames} } = __shared__; return (${src})`,
     ).bind(undefined, RULE_SCOPE) as () => CompiledRule['check']
   } catch (e) {
     // ★ 把源码一起带上去 → 错误信息能指出**哪一行**（第五十轮新增）

@@ -157,12 +157,16 @@ steps:
             const cats = (value && value['分类']) || [];
             if (!Array.isArray(cats)) return null;
             // ★ 收集原始金额（程序抽的，精确）
+            // ★★★ 第三十七轮：用**共享的千分位格式化**统一金额形态 ★★★
+            //   → 「1,280」与「1280」是同一个金额（模型可能加千分位）
+            //   → 共享库提供 `withThousands` → 与其它场景同一份实现
             const allowed = new Set();
             for (const inv of invoices) {
               const amt = Number(inv['amount']);
               if (Number.isFinite(amt)) {
-                allowed.add(String(amt));
-                allowed.add(String(Math.round(amt * 100) / 100));
+                const norm = String(Math.round(amt * 100) / 100);
+                allowed.add(norm);
+                allowed.add(withThousands(norm));
               }
             }
             // ★ 分类结果里如果带了金额字段，必须是原值
@@ -176,7 +180,8 @@ steps:
                 bad.push(String(amt));
                 continue;
               }
-              if (!allowed.has(String(n)) && !allowed.has(String(Math.round(n * 100) / 100))) {
+              const norm = String(Math.round(n * 100) / 100);
+              if (!allowed.has(norm) && !allowed.has(withThousands(norm))) {
                 bad.push(String(amt));
               }
             }
