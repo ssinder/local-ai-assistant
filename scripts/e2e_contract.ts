@@ -23,6 +23,7 @@
  */
 
 import { readFileSync, writeFileSync, mkdtempSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
@@ -102,6 +103,7 @@ const SAFE_CONTRACT = `技术服务合同
 async function runOne(
   contractText: string,
   label: string,
+  opts?: { asPdf?: boolean },
 ): Promise<{
   ok: boolean
   executed: string[]
@@ -111,8 +113,23 @@ async function runOne(
   error?: string
 }> {
   const workdir = mkdtempSync(join(tmpdir(), `e2e-contract-${label}-`))
-  const contractPath = join(workdir, 'contract.txt')
-  writeFileSync(contractPath, contractText, 'utf8')
+  // ★★★★★ 第五十轮：支持喂 **PDF**（不只是 txt）★★★★★
+  //
+  //   ★ 为什么加这个：
+  //     判决性实验 —— **同一份内容**，走 txt 与 pdf 两条路径，
+  //     结论应当一致。若 PDF 路径的结论不同 → PDF 提取有信息损失。
+  //   ★ PDF 用 macOS 自带的 `cupsfilter` 生成（有文字对象的真 PDF）。
+  const asPdf = opts?.asPdf ?? false
+  const contractPath = join(workdir, asPdf ? 'contract.pdf' : 'contract.txt')
+  if (asPdf) {
+    const srcPath = join(workdir, 'src.txt')
+    writeFileSync(srcPath, contractText, 'utf8')
+    execFileSync('sh', ['-c', `cupsfilter "${srcPath}" > "${contractPath}"`], {
+      stdio: 'ignore',
+    })
+  } else {
+    writeFileSync(contractPath, contractText, 'utf8')
+  }
   const outPath = join(workdir, '审查结果.json')
 
   const scenario = await loadScenario('contract-review', {
@@ -262,6 +279,41 @@ async function main(): Promise<void> {
     const checkFails = risky.events.filter((e) => e.type === 'check_fail')
     console.log(`  · 致命校验失败: ${checkFails.length} 次`)
     console.log(`  · 重试次数: ${risky.events.filter((e) => e.type === 'step_retry').length} 次`)
+  }
+
+  section('7. ★ PDF 输入：同一份内容，两条路径结论一致（判决性实验）')
+  {
+    // ★★★ 为什么这是判决性实验：
+    //   同一份合同，一次喂 .txt，一次喂 .pdf（真 PDF，有文字对象）。
+    //   → 若结论不同 → PDF 提取**有信息损失**（那才是真问题）。
+    //   → 只断言「PDF 也跑通了」证明不了**内容等价**。
+    let pdfResult: { ok: boolean; error?: string; executed: string[]; report: any } | null = null
+    let pdfErr: string | undefined
+    try {
+      pdfResult = await runOne(RISKY_CONTRACT, 'pdf', { asPdf: true })
+    } catch (e) {
+      pdfErr = (e as Error).message
+    }
+
+    check('★ PDF 输入的流程成功', !!pdfResult?.ok, `错误：${pdfErr ?? pdfResult?.error}`)
+    check(
+      '★ 走了同样的路径（规则扫描 + 精查）',
+      !!pdfResult?.executed.includes('scan_rules') &&
+        !!pdfResult?.executed.includes('deep_review'),
+      `实际: ${pdfResult?.executed.join(', ')}`,
+    )
+
+    if (pdfResult?.report) {
+      // ★★★ 内容等价的判据：**两边都检出了风险**，且数量相当
+      // ★ 字段名是中文的「风险点」（场景产出用中文键）
+      const txtRisk = (risky.report?.['风险点'] ?? []).length
+      const pdfRisk = (pdfResult.report?.['风险点'] ?? []).length
+      check(
+        '★★ 两条路径检出的风险数量一致（PDF 提取无信息损失）',
+        pdfRisk === txtRisk && pdfRisk > 0,
+        `txt ${txtRisk} 条｜pdf ${pdfRisk} 条`,
+      )
+    }
   }
 
   console.log('\n====================================================')

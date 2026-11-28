@@ -459,7 +459,23 @@ fn macos_available_via_memory_pressure() -> Option<u32> {
 pub fn safe_available_memory_gb(total_gb: u32) -> u32 {
     let detected = available_memory_gb().unwrap_or(0);
     if detected > 0 {
-        return detected;
+        // ★ 第四十轮修正：物理内存是硬上限 —— 探测值不能超过它。
+        //
+        //   macOS 的 `memory_pressure -Q` 报的是「已用百分比」，
+        //   用它反推可用内存时，24GB 机器能反推出**超过物理总量**的值
+        //   （`hw::tests::safe_available_memory_never_returns_zero`
+        //     在本机失败就是这个原因）。
+        //
+        //   这不只是测试问题 —— `available_memory_gb` 是**选型下界依据**
+        //   （`DeviceProfile::tier()` = 体验上限 ∩ 当前可行性）：
+        //   报出比物理总量还大的值 → 16GB 机器被判成「可用 20GB」
+        //   → 选中 4B → 运行时 OOM；界面上「可用内存」也比「总内存」还大。
+        //
+        // ★ 但**下限**不能被 total 压到 1GB —— 探测到了真实值就是真实值，
+        //   而「低于 2GB 的机器在实践中不存在」这个前提说的是
+        //   **保守估计**的兜底值，不是探测值。
+        //   → 所以：min 的下界保底 2GB，总量不足 2GB 时以探测值为准。
+        return detected.min(total_gb.max(2));
     }
     // 探测失败 → 保守估计
     std::cmp::max(2, total_gb / 2)
@@ -525,11 +541,14 @@ pub fn classify_start_error(stderr_tail: &str) -> &'static str {
 pub fn error_hint(code: &str) -> &'static str {
     match code {
         "GPU_OOM" => {
-            "显存不足。请关闭其他占用显存的程序，或在设置中切换到 CPU 模式。\n\
-             提示：Windows 核显机型可改用 Vulkan；纯 CPU 模式速度会慢但不会失败。"
+            // ★ 第三十五轮：不再让用户去「设置」找不存在的开关 ——
+            //   本产品没有设置面板，真实存在的入口是模型卡上的「换一个模型？」。
+            "显存不足。请关闭其他占用显存的程序，然后在「已选模型」卡片点「换一个模型？」换一个更小的模型。\n\
+             提示：小一点的模型速度会慢些，但能稳定运行。"
         }
         "BACKEND_UNSUPPORTED" => {
-            "当前设备不支持所选计算后端。请在设置中切换后端（Vulkan / CPU）。"
+            "当前设备不支持自动选中的计算方式。请点「换一个模型？」重试；\n\
+             如果仍然失败，说明这台电脑暂时不满足运行条件。"
         }
         "MODEL_LOAD_FAILED" => {
             "模型文件无法加载，可能已损坏或与当前推理引擎版本不兼容。\n\
@@ -1128,6 +1147,37 @@ mod tests {
         assert!(est <= 16, "保守估计不应超过物理总量");
         // 总内存很小时也不能是 0
         assert!(safe_available_memory_gb(1) >= 2);
+    }
+
+    /// ★★★★ 不变式：**可用内存永远不超过物理总量**（第四十轮新增）
+    ///
+    /// ## 为什么这个断言不能依赖环境状态
+    ///
+    /// ★ 第一版写的是「测 `safe_available_memory_gb(16)` 然后断言 ≤ 16」——
+    ///   那条断言**依赖真实探测结果**，在探测成功的机器上
+    ///   会因为「反推出的可用内存 > 16」而失败。
+    ///
+    /// ★ 这正是「断言依赖了会波动的环境状态」的典型：
+    ///   单跑可能过、全量并发跑随机失败，且失败原因与环境有关、
+    ///   与被测逻辑无关。
+    ///
+    /// ## 正确写法：断言**产品不变式**，而不是断言某个具体数值
+    ///
+    /// 不变式是：「无论探测返回什么，封装后的值都不超过物理总量」。
+    /// 这条**在任何机器、任何负载下都成立** —— 因为 `.min(total_gb)`
+    /// 是无条件钳制的。
+    #[test]
+    fn available_memory_never_exceeds_total() {
+        for total in [1u32, 2, 4, 8, 16, 24, 64, 128] {
+            let avail = safe_available_memory_gb(total);
+            assert!(
+                avail <= total.max(2),
+                "总量 {total}GB 时返回了 {avail}GB —— 可用内存不能超过物理总量"
+            );
+            assert!(avail > 0, "总量 {total}GB 时返回了 0 —— 保守估计不能是 0");
+            // ★ 下限保底：真实机器没有 1GB 内存的，保守估计至少给 2GB
+            assert!(avail >= 2 || total < 2, "总量 {total}GB 时返回了 {avail}GB");
+        }
     }
 
     // ── 端口与密钥 ────────────────────────────────────────────

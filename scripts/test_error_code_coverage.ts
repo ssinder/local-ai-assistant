@@ -106,7 +106,48 @@ const BARE_CODE = /'([A-Z][A-Z0-9_]{2,})'/g
  */
 const NOT_ERROR_CODES = new Set([
   'POST', 'GET', 'PUT', 'DELETE', 'PATCH', 'HEAD', 'OPTIONS',
+  // ★★★★★ 第五十轮新增：'NFKC'（Unicode 规范化形式名）★★★★★
+  //
+  //   ★★ 为什么它会进来：
+  //     扫描器扫的是「所有大写字符串字面量」（宁可多扫也不漏扫），
+  //     而 `pdf-tools.ts` 里有 `ch.normalize('NFKC')` ——
+  //     'NFKC' 是 Unicode 规范化形式名，**不是错误码**。
+  //   → 它被误判成「错误码产出点」→ 守卫变红。
+  //
+  //   ★★ 为什么加进排除表而不是改代码：
+  //     「多扫的代价」就是这个 —— 排除表正是为它准备的。
+  //     （把代码改成 `'NF' + 'KC'` 只会让代码更丑，
+  //       而且下一个 Unicode 规范化名又会撞上。）
+  //
+  //   ★★ 更一般的教训：
+  //     「大写字符串字面量 ≈ 错误码」是**启发式**，
+  //     任何新的大写常量都会撞上 → 排除表要**持续维护**。
+  'NFKC',
+  // ★ Unicode 的其它规范化形式名（同一类，防未来撞上）
+  'NFC', 'NFD', 'NFKD',
 ])
+
+// ★★★★ 第五十轮新增：把「技术术语黑名单」接进排除表 ★★★★
+//
+// ★★★ 为什么（实测踩到）：
+//   `scenario-contract.ts` 的技术术语黑名单里有
+//   `TOKEN` / `Q4_K_M` / `GGUF` —— 它们是**全大写字符串字面量**，
+//   于是被这个扫描器捞出来当成「疑似错误码」→ 守卫变红。
+//   → 而它们根本不是错误码，是**要禁止出现在界面上的词**。
+//
+// ★★ 修法的关键：**从唯一真相源读**，而不是在这里再抄一份 ——
+//   抄一份 = 又一处会漂移的地方（改了术语黑名单，忘了这里 → 假警回来）。
+//   → 动态 import 那个列表。
+//
+// ★★★ 更一般的教训：**同一个字符串在不同语义下不是同一件事** ——
+//   「TOKEN」在错误码语境是码，在术语语境是词。
+//   → 两边都要知道对方的存在。
+{
+  const { BANNED_TERMS } = await import(
+    '../app/src/orchestrator/scenario-contract.ts'
+  )
+  for (const t of BANNED_TERMS) NOT_ERROR_CODES.add(t)
+}
 
 /** 产出点 → 该码出现在哪些文件 */
 const produced = new Map<string, Set<string>>()
@@ -202,8 +243,31 @@ console.log('')
 console.log('── §3 反向检查：白名单里的码不能是「僵尸码」 ──')
 
 // 白名单里的码如果没有任何产出点，说明它要么是历史残留，要么写错了名字。
-// 僵尸码不会造成功能故障，但会让「白名单 = 实际产出集合」这个不变式失效，
-// 让人误以为白名单就是完整的错误目录。
+//
+// ★★★★ 第四十轮：**从「只报告」改成「硬失败」** ★★★★
+//
+// ★★★ 为什么这一条必须硬失败（这是审计报告 B9/D6 项）：
+//   原来的实现只 `console.log` 僵尸码数量，**不判定失败** ——
+//   → 于是「白名单里有 6 个永远不会被产出的码」这件事
+//     在 CI 里是**绿的**，连续好几轮都没人发现。
+//   → 后果：诊断面板备好的「工具执行失败」「模型调用出错」「超时了」
+//     中文文案**永远不会出现** —— 用户看到的失败原因被归一成
+//     `STEP_EXCEPTION`（「某一步执行出错」），
+//     而「能自诊断」变成了「不能自诊断」。
+//
+// ★★★ 为什么僵尸码是**真问题**而不是「白名单允许多留」：
+//   白名单的语义是「**这批码会被真实产出**」。
+//   一个僵尸码意味着：
+//     ① 它在白名单里占位 → usage 统计里永远不会有这一类
+//     ② 诊断面板为它准备了文案 → 但永远不会被用到
+//     ③ 更糟：某个**本该**产出它的代码路径没产出它
+//        （比如工具抛错被压成 STEP_EXCEPTION）——
+//        这才是真正要修的东西，僵尸码只是它的**症状**。
+//
+// ★★ 所以这里的判定是：**僵尸码必须为 0**。
+//   新增一个码却忘了接线 → 立刻红。
+//   这比「写一份基线数字」强 —— 基线需要人来记得更新，
+//   而「新增即红」不需要任何人记得任何事。
 const allProduced = new Set(produced.keys())
 const zombies = ERROR_CODES.filter(
   (c) => c !== '' && c !== 'OTHER' && !allProduced.has(c),
@@ -213,7 +277,70 @@ console.log(`  僵尸码（白名单里有但没有产出点）：${zombies.leng
 if (zombies.length > 0) {
   console.log(`    ${zombies.join(', ')}`)
 }
-console.log('  ℹ 僵尸码本身不致故障（白名单允许多留），此处只报告不判定失败。')
+console.log('  ★ 僵尸码必须为 0 —— 白名单的语义是「这批码会被真实产出」。')
+console.log('  ★ 僵尸码的存在通常意味着某个该产出它的代码路径没产出它。')
+
+check(
+  '白名单里没有僵尸码（每个码都有真实产出点）',
+  zombies.length === 0,
+  zombies.length > 0
+    ? `以下码在白名单里但没有任何产出点：\n      - ${zombies.join('\n      - ')}\n` +
+      `      → 要么把产出点接上（推荐），要么从 error-codes.json 里删掉。\n` +
+      `      → 注意：diagnostic-view.ts 里为它们准备的中文文案也会变成死代码。`
+    : '',
+)
+
+// ─────────────────────────────────────────────────────────────
+console.log('')
+console.log('── §3.5 反向检查：诊断文案不能有孤儿 ──')
+
+// ★★★★ 第四十轮新增：diagnostic-view.ts 的 ERROR_LABELS 与白名单必须**双向覆盖** ★★★★
+//
+// ★★★ 为什么这是**另一个**方向的漂移：
+//   §3 查的是「白名单里的码有没有产出点」；
+//   这里查的是「诊断文案里的码有没有在白名单里」。
+//   两边各自漏一个方向，就会出现：
+//     - 白名单有码、文案没有 → 用户看到裸英文码（小白看不懂）
+//     - 文案有码、白名单没有 → 归一成 OTHER，但面板显示中文 → 口径不一致
+//
+// ★★★ 为什么这个方向此前**完全没人查**：
+//   因为「文案表」与「白名单」是两份独立维护的清单，
+//   而项目铁律说「白名单是一份表，两边读同一份字节」——
+//   但**诊断文案**从来没有被纳入那份表的约束。
+const diagSrc = readFileSync(
+  resolve(ORCHESTRATOR_DIR, 'diagnostic-view.ts'),
+  'utf8',
+)
+// 提取 ERROR_LABELS 块里的键
+const labelsBlock = diagSrc.match(/const ERROR_LABELS[^=]*=\s*\{([\s\S]*?)\n\}/)
+const labelCodes = new Set<string>()
+if (labelsBlock?.[1]) {
+  for (const m of labelsBlock[1].matchAll(/^\s*([A-Z][A-Z0-9_]{2,})\s*:/gm)) {
+    labelCodes.add(m[1]!)
+  }
+}
+
+const labelNotInWhitelist = [...labelCodes].filter((c) => !whitelist.has(c))
+check(
+  `诊断文案里的码都在白名单内（${labelCodes.size} 条文案）`,
+  labelNotInWhitelist.length === 0,
+  labelNotInWhitelist.length > 0
+    ? `以下文案对应的码不在白名单里：${labelNotInWhitelist.join('、')}\n` +
+      `      → 归一化时它们会被压成 OTHER，但面板显示的是具体中文 —— 口径不一致。`
+    : '',
+)
+
+const whitelistNoLabel = ERROR_CODES.filter(
+  (c) => c !== '' && c !== 'OTHER' && !labelCodes.has(c),
+)
+check(
+  '白名单里的码都有中文文案（小白不能看到裸英文码）',
+  whitelistNoLabel.length === 0,
+  whitelistNoLabel.length > 0
+    ? `以下码没有中文文案：${whitelistNoLabel.join('、')}\n` +
+      `      → 用户会看到裸英文错误码。`
+    : '',
+)
 
 // ─────────────────────────────────────────────────────────────
 console.log('')

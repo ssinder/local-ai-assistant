@@ -36,6 +36,8 @@ import { BUILTIN_TOOLS } from '../app/src/orchestrator/tools.ts'
 import { loadScenario } from '../app/src/orchestrator/manifest-loader.ts'
 import { nodeFileIO, nodeScenarioSource } from './test_host.ts'
 import type { RunnerEvent } from '../app/src/orchestrator/runner.ts'
+// ★★★ 第三十五轮：真机验证 trace 收集（此前只有静态接线断言，运行时没验过）
+import { TraceCollector, traceToJSONL } from '../app/src/orchestrator/trace.ts'
 
 const PORT = Number(process.env.E2E_PORT ?? 8399)
 const BASE_URL = `http://127.0.0.1:${PORT}`
@@ -139,6 +141,7 @@ async function main(): Promise<void> {
   const io = nodeFileIO()
   const events: RunnerEvent[] = []
   const seen: string[] = []
+  const collector = new TraceCollector('resume-rewrite')
 
   const runner = new Runner({
     llm,
@@ -156,6 +159,7 @@ async function main(): Promise<void> {
     result = await runner.run(scenario, (e) => {
       events.push(e)
       seen.push(e.type)
+      collector.push(e) // ★ 真实运行时同时收集轨迹
     })
   } catch (e) {
     console.log(`  ✗ 执行抛错: ${String(e)}`)
@@ -196,6 +200,23 @@ async function main(): Promise<void> {
     `check_fail=${checkFails}`,
   )
   console.log(`  · 警告级提示: ${checkWarns}`)
+
+  // ── 第三十五轮：真机轨迹采集验证 ──
+  // ★ 此前只在 test_wiring 里静态断言「接线存在」，运行时从没验过
+  //   trace 在真实模型 + 真实场景下是否真的产出合法数据。
+  section('4.5 真机运行轨迹（trace）')
+  const trace = collector.finish(result)
+  const traceLine = traceToJSONL(trace)
+  check('★ 轨迹事件数与真实事件一致', trace.events.length === events.length,
+    `trace=${trace.events.length} events=${events.length}`)
+  check('★ 轨迹步骤数与结果一致', trace.summary.steps === result.steps.length,
+    `实际 ${trace.summary.steps}`)
+  check('★ 轨迹可序列化为单行 JSONL', !traceLine.includes('\n') && traceLine.length > 0)
+  // ★ 隐私红线（真机数据上验一次，不能只信单测）：
+  //   简历原文、文件路径都不得进轨迹
+  check('★ 真机轨迹不含简历原文', !traceLine.includes(RESUME.slice(0, 20)))
+  check('★ 真机轨迹不含输出文件绝对路径', !traceLine.includes(outPath))
+  console.log(`  · 轨迹摘要: 步骤 ${trace.summary.steps} / 重试 ${trace.summary.retries} / 检查拦下 ${trace.summary.checksFailed}`)
 
   // ── 关口 ⑤：输入预检 + 抽取阶段不得是空壳 ──
   // ★ 结果结构：RunResult.steps[] 里每步有 { stepId, value }

@@ -1,0 +1,11 @@
+{
+  "type": "object",
+  "properties": {
+    "译文": {
+      "type": "string",
+      "description": "这一段原文翻译成的译文。必须用目标语言（English / Japanese）写成，不能保留原文。"
+    }
+  },
+  "required": ["译文"],
+  "additionalProperties": false
+}

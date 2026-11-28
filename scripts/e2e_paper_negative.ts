@@ -181,7 +181,7 @@ async function runPaper(
     tools: BUILTIN_TOOLS,
     io: nodeFileIO(),
     input: { file: paperPath },
-    output: { path: outPath, reportPath },
+    output: { path: outPath, reportPath, docxPath: outPath },
     grantedPaths: [workdir],
     modelTier: 'small',
     onProgress: (m) => {

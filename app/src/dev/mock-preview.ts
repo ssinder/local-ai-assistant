@@ -29,13 +29,16 @@
  *   → 假数据必须照抄真实类型，不能凭印象写。
  */
 
+import { esc } from '../orchestrator/html.ts'
+import { buildVerdict } from '../ui/plain-language.ts'
 import {
   buildOfflineBoundary,
   buildPrivacyPromise,
 } from '../orchestrator/offline.ts'
 import {
+  buildAutoModelSubtitle,
+  plainModelName,
   buildFitBadge,
-  buildMemoryHint,
   buildModelCardSubtitle,
   buildSpeedHint,
   buildUnmeasuredNote,
@@ -195,15 +198,6 @@ const RESPONSES: Record<string, unknown> = {
 const $ = <T extends HTMLElement = HTMLElement>(sel: string): T =>
   document.querySelector(sel) as T
 
-/** ★ 转义（与 main.ts 同一份逻辑） */
-function esc(s: string): string {
-  return String(s ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-}
-
 /**
  * ★ 与产品 `main.ts` 的 `renderPrivacyBoundary` **完全一致**的渲染逻辑
  *   —— 照搬真实实现，而不是另写一份。
@@ -240,11 +234,31 @@ function renderHw(): void {
   const d = FAKE_DEVICE
   const box = $('#hw-info')
   if (!box) return
+  // ★★★★★ 第四十九轮：mock 与产品**用同一套结论渲染** ★★★★★
+  //
+  //   ★★★ 为什么：
+  //     原来 mock 自己手写了 4 行硬件信息 → 与产品**各写一份** →
+  //     产品改了、mock 没改 → **预览页看到的不是产品的样子**
+  //     → 而预览页存在的意义**恰恰是**这个。
+  //   → 现在两边都调 `buildVerdict` → 不可能分叉。
+  const verdict = buildVerdict(
+    d.totalMemoryGb,
+    d.availableMemoryGb,
+    d.backend === 'metal' ? '苹果芯片显卡加速' : d.backend,
+  )
   box.innerHTML = `
-    <div class="hw-row"><span class="hw-k">内存</span><span class="hw-v">${d.totalMemoryGb} GB（当前可用 ${d.availableMemoryGb} GB）</span></div>
-    <div class="hw-row"><span class="hw-k">处理器</span><span class="hw-v">${d.cpuCores} 核</span></div>
-    <div class="hw-row"><span class="hw-k">磁盘剩余</span><span class="hw-v">${d.freeDiskGb} GB</span></div>
-    <div class="hw-row"><span class="hw-k">计算方式</span><span class="hw-v">${d.backend === 'metal' ? '显卡加速（Metal）' : d.backend}</span></div>
+    <div class="verdict ${verdict.level === 'ok' ? 'verdict-ok' : 'verdict-warn'}">
+      <span class="verdict-mark">${verdict.level === 'ok' ? '✓' : '!'}</span>
+      <span class="verdict-text">${verdict.text}</span>
+    </div>
+    <details class="hw-detail">
+      <summary>看详细配置</summary>
+      <div class="hw-rows">
+        <div class="hw-row"><span class="hw-k">内存</span><span class="hw-v">${d.totalMemoryGb} GB（当前可用 ${d.availableMemoryGb} GB）</span></div>
+        <div class="hw-row"><span class="hw-k">处理器</span><span class="hw-v">${d.cpuCores} 核</span></div>
+        <div class="hw-row"><span class="hw-k">磁盘剩余</span><span class="hw-v">${d.freeDiskGb} GB</span></div>
+      </div>
+    </details>
   `
   const tip = $('#accuracy-tip')
   if (tip) {
@@ -256,13 +270,17 @@ function renderHw(): void {
 function renderModelList(): void {
   const box = $('#model-list')
   if (!box) return
+  // ★ 第四十九轮：自动选中的那个**不显示文件名**（用户不需要知道 .gguf 是什么）
   box.innerHTML = FAKE_MODELS.map(
-    (m) => `
-      <div class="model-item ${m.path === FAKE_AUTOCONF.modelPath ? 'sel' : ''}">
-        <div class="model-name">${m.name}</div>
-        <div class="model-sub">${buildModelCardSubtitle(m)}</div>
-        <div class="model-badges">${buildFitBadge(m.fitLevel)}${buildMemoryHint(m.requiredMemoryGb)}${buildUnmeasuredNote(true)}</div>
-      </div>`,
+    (m) => {
+      const isAuto = m.path === FAKE_AUTOCONF.modelPath
+      return `
+      <div class="model-item ${isAuto ? 'sel' : ''}">
+        <div class="model-name">${isAuto ? '已为你选好 · 速度与质量均衡' : plainModelName(m.sizeBytes, m.fitLevel)}</div>
+        <div class="model-sub">${isAuto ? buildAutoModelSubtitle(m.sizeBytes) : buildModelCardSubtitle(m)}</div>
+        ${isAuto ? '' : `<div class="model-badges">${buildFitBadge(m.fitLevel)}${buildUnmeasuredNote(true)}</div>`}
+      </div>`
+    },
   ).join('')
 }
 
@@ -286,9 +304,9 @@ function renderUsage(): void {
     }
     <div class="usage-scn">
       <div class="usage-scn-title">各场景分别花了多少</div>
-      <div class="usage-scn-row"><span class="usage-scn-name">论文润色</span><span class="usage-scn-stat">10 次 · 成功 90%</span><span class="usage-scn-stat">平均 2.5 万 token</span><span class="usage-scn-stat">平均 9 秒</span><span class="usage-scn-warn">撞预算 2 次</span></div>
-      <div class="usage-scn-row"><span class="usage-scn-name">合同审查</span><span class="usage-scn-stat">3 次 · 成功 33%</span><span class="usage-scn-stat">平均 5000 token</span><span class="usage-scn-stat">平均 2.1 分</span></div>
-      <div class="usage-scn-row"><span class="usage-scn-name">简历改写</span><span class="usage-scn-stat">25 次 · 成功 96%</span><span class="usage-scn-stat">平均 1000 token</span><span class="usage-scn-stat">平均 3.4 秒</span></div>
+      <div class="usage-scn-row"><span class="usage-scn-name">论文润色</span><span class="usage-scn-stat">10 次 · 成功 90%</span><span class="usage-scn-stat">平均 2.5 万字</span><span class="usage-scn-stat">平均 9 秒</span><span class="usage-scn-warn">有 2 次处理量太大，被自动缩短了</span></div>
+      <div class="usage-scn-row"><span class="usage-scn-name">合同审查</span><span class="usage-scn-stat">3 次 · 成功 33%</span><span class="usage-scn-stat">平均 5000 字</span><span class="usage-scn-stat">平均 2.1 分</span></div>
+      <div class="usage-scn-row"><span class="usage-scn-name">简历改写</span><span class="usage-scn-stat">25 次 · 成功 96%</span><span class="usage-scn-stat">平均 1000 字</span><span class="usage-scn-stat">平均 3.4 秒</span></div>
     </div>`
 }
 
@@ -302,31 +320,275 @@ function renderAll(): void {
     const el = document.getElementById(id)
     if (el) el.style.display = 'block'
   }
-  // ★ 场景面板也显示出来（默认只显示第一个）
-  const paperPanel = document.getElementById('panel-paper-polish')
-  if (paperPanel) paperPanel.style.display = 'block'
+  // ★ 第四十八轮：「开始使用」按钮也要启用 ——
+  //   它在 index.html 里是 `disabled`（因为产品里要等模型选好），
+  //   而 mock 已经渲染了「已选模型」卡片 → 语义上就是「可以开始」。
+  const startBtn = document.getElementById('btn-start') as HTMLButtonElement | null
+  if (startBtn) startBtn.disabled = false
+  // ★★★ 第四十二轮：mock 也走**声明驱动**的渲染 ★★★
+  //
+  //   ★★★ 为什么 mock 也要跟着改：
+  //     mock 的意义是「不启动桌面端也能看界面长什么样」——
+  //     如果 mock 用的是旧的手写面板，而产品用新的声明渲染，
+  //     **两者会慢慢分叉** → 预览页看到的就不再是产品的样子。
+  //   → mock 与产品共用 `scenario-view.ts` / `scenario-render.ts`。
+  void renderMockScenarios()
+}
 
-  // ★★★ 第三十二轮：mock 也支持场景切换 ★★★
-  //   否则预览页点了「审合同」没反应 ——
-  //   而预览页存在的意义就是「不启动桌面端也能看界面长什么样」。
-  const panels = ['resume-rewrite', 'paper-polish', 'contract-review']
-  for (const tab of document.querySelectorAll<HTMLElement>('.scenario-tab')) {
-    tab.addEventListener('click', () => {
-      const id = tab.dataset['scenario']
-      if (!id) return
-      for (const p of panels) {
-        const el = document.getElementById(`panel-${p}`)
-        if (el) el.style.display = p === id ? 'block' : 'none'
+/**
+ * ★ 用**真实 manifest + 真实渲染器**渲染 mock 的场景界面
+ *
+ * ★ manifest 从打包产物里取不到（mock 页没有 glob），
+ *   所以这里用一份**内联**的声明 —— 但结构与真实 manifest 完全一致。
+ *   → 形状漂移会被渲染器的降级逻辑兜住。
+ */
+async function renderMockScenarios(): Promise<void> {
+  const { buildScenarioView } = await import('../ui/scenario-view.ts')
+  const { renderScenarioPanel, renderScenarioTab } = await import('../ui/scenario-render.ts')
+  const { buildFileCardView } = await import('../ui/file-state.ts')
+  const { renderFileCard } = await import('../ui/file-card.ts')
+  const { buildPermissionBadge, renderPermissionBadge } = await import('../ui/permission-badge.ts')
+
+  // ★★★★★ 第四十五轮：mock 改用**真实的 manifest** ★★★★★
+  //
+  //   ★★★ 为什么：
+  //     原来 mock 里**内联**了 3 个场景的声明副本。
+  //     → 每加一个场景都要记得同步 mock —— 而「忘了同步」就是**分叉**：
+  //       预览页看到的不是产品的样子，而预览页的意义正是这个。
+  //   → 现在 mock 直接**加载场景包目录里的真实 manifest**，
+  //     与产品走**同一条路径** → 永远不可能分叉。
+  //
+  //   ★ 实现：用 Vite 的 `import.meta.glob` 直接读场景包（构建期展开）。
+  const rawManifests = import.meta.glob('../../scenarios/*/manifest.yaml', {
+    eager: true,
+    query: '?raw',
+    import: 'default',
+  }) as unknown as Record<string, string>
+
+  const { parse: parseYaml } = await import('yaml')
+
+  const manifests = Object.entries(rawManifests).map(([path, raw]) => {
+    const id = path.match(/scenarios\/([^/]+)\//)?.[1] ?? 'unknown'
+    const doc = parseYaml(raw) as Record<string, unknown>
+    // ★ 只留界面需要的字段 —— 引擎字段（steps 等）对 mock 无意义
+    return {
+      id: doc['id'] ?? id,
+      name: doc['name'] ?? id,
+      ui: doc['ui'] ?? {},
+      inputs: doc['inputs'] ?? [],
+      outputs: doc['outputs'] ?? [],
+      capabilities: doc['capabilities'] ?? [],
+    }
+  }).filter((m) => {
+    // ★ 与产品**同一个判据**：`ScenarioSource.listScenarioIds` 过滤 `_` 前缀
+    //   （`_shared` / `_templates` / `_demo-*` 都是基础设施，不是场景）。
+    //   → mock 与产品用同一判据，才不会一个显示一个不显示。
+    if (m.id === 'unknown') return false
+    return !m.id.startsWith('_')
+  })
+
+  const views = manifests.map((m) => buildScenarioView(m as never))
+  const tabs = document.getElementById('scenario-tabs')
+  const host = document.getElementById('scenario-panel-host')
+  const titleEl = document.getElementById('scenario-card-title')
+  const btn = document.getElementById('btn-run-scenario')
+  if (!tabs || !host) return
+
+  let active = views[0]?.id ?? ''
+
+  const render = (): void => {
+    tabs.innerHTML = views.map((v) => renderScenarioTab(v, v.id === active)).join('')
+    const view = views.find((v) => v.id === active)
+    host.innerHTML = view ? renderScenarioPanel(view) : ''
+    if (titleEl && view) titleEl.textContent = view.title
+    if (btn && view) {
+      btn.textContent = view.runLabel
+      // ★★★★ 第四十八轮：mock 里把按钮**启用** ★★★★
+      //
+      //   ★★★ 为什么这是必须修的：
+      //     预览页的**全部意义**是「让人看到产品长什么样、怎么用」。
+      //     而一个**永远灰着**的按钮会让看到的人以为「这个功能没做完」。
+      //     → 实际只是 mock 没模拟 `state.selectedModel` / `state.engineRunning`。
+      //   → 产品里的判定是 `selectedModel.length > 0 && !engineRunning`，
+      //     而 mock 已经渲染出了「已选模型」卡片 → 语义上就是「可运行」。
+      btn.disabled = false
+    }
+
+    for (const t of tabs.querySelectorAll<HTMLElement>('.scenario-tab')) {
+      t.onclick = () => {
+        const id = t.dataset['scenario']
+        if (id) { active = id; render() }
       }
-      for (const t of document.querySelectorAll<HTMLElement>('.scenario-tab')) {
-        t.classList.toggle('active', t.dataset['scenario'] === id)
+    }
+
+    // ★ 第四十四轮：mock 里演示「文件已选 + 已授权」的卡片状态
+    //   （真实界面由用户点「选择文件」触发）
+    const fileCard = host.querySelector('[data-file-card]') as HTMLElement | null
+    if (fileCard) {
+      const name = fileCard.dataset['fileCard'] ?? ''
+      const field = view?.fields.find((f) => f.name === name)
+      // ★★★★ 第四十八轮：文件名**按场景给**（原来所有场景都显示「简历.txt」）★★★
+      //
+      //   ★★★ 为什么这是必须修的：
+      //     预览页的场景 tab 有 4 个，但每个场景的文件卡片都写死「简历.txt」
+      //     → 切到「审合同」看到的是「简历.txt」→ **与场景不符**，
+      //       看的人会以为产品把文件搞混了。
+      //     → 而预览页的意义就是「让人看到产品长什么样」，
+      //       **看到的东西必须是对的**。
+      const SAMPLE_FILE: Record<string, string> = {
+        'resume-rewrite': '简历.txt',
+        'paper-polish': '论文.txt',
+        'contract-review': '合同.txt',
+        translate: '待翻译文档.txt',
+        // ★★★★★ 第五十轮：新增场景也要有对应文件名 ★★★★★
+        //   ★ 为什么必须加：预览页的**全部意义**是「让人看到产品长什么样」，
+        //   而缺了它会显示「示例文件.txt」—— 与场景不符，
+        //   看的人会以为产品把文件搞混了。
+        'code-explain': '示例代码.py',
+        // ★ 第五十轮：表格分析场景的示例文件
+        'table-analyze': '销售数据.csv',
+      }
+      const sampleName = SAMPLE_FILE[view?.id ?? ''] ?? '示例文件.txt'
+      const card = buildFileCardView(`/Users/test/${sampleName}`, field?.accept, { state: 'ready', sizeBytes: 12_400 })
+      const holder = document.createElement('div')
+      holder.innerHTML = renderFileCard(card, name)
+      const fresh = holder.firstElementChild
+      if (fresh) fileCard.replaceWith(fresh)
+      // ★ 授权徽标 → 已授权
+      const badge = host.querySelector('.scope-badge') as HTMLElement | null
+      if (badge) badge.outerHTML = renderPermissionBadge(buildPermissionBadge('granted'))
+    }
+  }
+  render()
+}
+
+/**
+ * ★★★★★ 第五十轮：mock 也要初始化**意图入口** ★★★★★
+ *
+ * ★★★★ 为什么 mock 必须有它：
+ *   预览页的价值是「让人看到产品长什么样、怎么用」。
+ *   而意图入口是本轮新增的**主入口**——
+ *   → mock 里没有它 = 预览页展示的是一个**已经不存在的界面**。
+ *   → 而这正是第四十七轮「mock 必须与产品同源」的延伸：
+ *     不只是「读真实 manifest」，还要**用真实交互**。
+ *
+ * ★★ mock 里用的是**真实路由模块**（`intent-router.ts`）——
+ *   → 预览页看到的路由行为就是产品的路由行为。
+ */
+async function initMockIntentEntry(): Promise<void> {
+  const { routeByKeywords } = await import('../orchestrator/intent-router.ts')
+  const { buildIntentEntryView } = await import('../ui/intent-entry.ts')
+
+  const input = document.getElementById('intent-input') as HTMLInputElement | null
+  const btn = document.getElementById('intent-btn')
+  const hint = document.getElementById('intent-hint')
+  const msg = document.getElementById('intent-msg')
+  const cands = document.getElementById('intent-candidates')
+  if (!input || !btn || !hint || !msg || !cands) return
+
+  // ★ mock 的场景清单（用真实的 manifest）
+  const rawManifests = import.meta.glob('../../scenarios/*/manifest.yaml', {
+    query: '?raw',
+    import: 'default',
+    eager: true,
+  }) as unknown as Record<string, string>
+  const { parse: parseYaml } = await import('yaml')
+  const manifests = Object.entries(rawManifests)
+    .map(([path, raw]) => {
+      try {
+        return parseYaml(raw) as { id: string; name: string; ui?: { tab?: string; intro?: string } }
+      } catch {
+        return null
       }
     })
+    .filter((m): m is NonNullable<typeof m> => !!m && !m.id.startsWith('_'))
+
+  const scenarioList = manifests.map((m) => ({
+    id: m.id,
+    label: m.ui?.tab ?? m.name,
+    description: m.ui?.intro ?? '',
+  }))
+
+  const render = (route: ReturnType<typeof routeByKeywords> | null): void => {
+    const view = buildIntentEntryView(route, scenarioList)
+    hint.textContent = view.hint
+    if (view.message) {
+      msg.textContent = view.message
+      msg.style.display = ''
+    } else {
+      msg.style.display = 'none'
+    }
+    if (view.candidates.length > 0) {
+      cands.innerHTML = view.candidates
+        .map((c) => {
+          const el = document.createElement('button')
+          el.className = 'intent-candidate'
+          el.type = 'button'
+          const l = document.createElement('span')
+          l.className = 'intent-candidate-label'
+          l.textContent = c.label
+          el.appendChild(l)
+          const d = document.createElement('span')
+          d.className = 'intent-candidate-desc'
+          d.textContent = c.description
+          el.appendChild(d)
+          const w = document.createElement('span')
+          w.className = 'intent-candidate-why'
+          w.textContent = `因为你说的是「${c.matched.join('、')}」`
+          el.appendChild(w)
+          el.onclick = () => {
+            // ★ mock：点候选 = 切到那个 tab（与产品一致）
+            const tab = document.querySelector<HTMLElement>(
+              `.scenario-tab[data-scenario="${c.scenarioId}"]`,
+            )
+            tab?.click()
+          }
+          return el.outerHTML
+        })
+        .join('')
+      cands.style.display = ''
+    } else {
+      cands.innerHTML = ''
+      cands.style.display = 'none'
+    }
   }
+
+  const handle = (): void => {
+    const text = input.value
+    if (!text.trim()) {
+      render(null)
+      return
+    }
+    const route = routeByKeywords(
+      manifests.map((m) => ({ manifest: m as never })),
+      text,
+    )
+    render(route)
+    // ★ 确定 → 直接切到那个场景的 tab（与产品行为一致）
+    if (route.scenarioId) {
+      const tab = document.querySelector<HTMLElement>(
+        `.scenario-tab[data-scenario="${route.scenarioId}"]`,
+      )
+      tab?.click()
+    }
+  }
+
+  btn.addEventListener('click', handle)
+  input.addEventListener('keydown', (e) => {
+    const ev = e as KeyboardEvent
+    if (ev.key === 'Enter') {
+      ev.preventDefault()
+      handle()
+    }
+  })
+  render(null)
 }
 
 console.log('[mock] 渲染完成')
 renderAll()
+
+// ★★★★★ 第五十轮：初始化意图入口（mock 与产品用同一套路由）★★★★★
+void initMockIntentEntry()
 
 // 供外部检查用
 ;(globalThis as Record<string, unknown>)['__mockReady'] = true

@@ -1,0 +1,11 @@
+{
+  "type": "object",
+  "properties": {
+    "风险点": { "type": "string", "description": "一句话说清这条有什么问题" },
+    "严重程度": { "type": "string", "enum": ["高", "中", "低"] },
+    "依据原文": { "type": "string", "description": "原文里对应的片段（必须能在原文里找到）" },
+    "建议": { "type": "string", "description": "对用户可执行的建议" }
+  },
+  "required": ["风险点", "严重程度", "依据原文", "建议"],
+  "additionalProperties": false
+}

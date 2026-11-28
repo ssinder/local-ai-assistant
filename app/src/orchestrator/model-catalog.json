@@ -1,0 +1,11 @@
+{
+  "_comment": "推荐模型目录 —— TS 前端与 Rust 下载命令读同一份字节，防漂移（第三十六轮）",
+  "_why": "repo/file 在两处各写一份必然漂移：前端显示 A、Rust 下载 B，用户下载完发现选不中。共享表让两边无法不一致。",
+  "_rule": "改推荐模型必须只改本文件；Rust 侧 include_str! 读取，TS 侧 import ... with { type: 'json' }。",
+  "recommended": {
+    "repo": "Qwen/Qwen3.5-2B-GGUF",
+    "file": "qwen3.5-2b-q4km.gguf",
+    "sizeGB": 1.28,
+    "label": "2B 模型（推荐，适合 8GB 内存）"
+  }
+}

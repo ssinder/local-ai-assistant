@@ -500,7 +500,11 @@ export function buildSpeedHint(
  */
 export function buildMemoryHint(requiredMemoryGb: number | undefined): string {
   if (requiredMemoryGb === undefined || !Number.isFinite(requiredMemoryGb)) return ''
-  return `运行约需 ${requiredMemoryGb.toFixed(1)} GB 内存`
+  // ★★★★ 第四十九轮：措辞去掉「运行约需…内存」的技术味 ★★★★
+  //   「运行约需 4.5 GB 内存」→ 保留**数字**（安全提示不能丢），
+  //   但去掉「运行约需」这个**术语** → 「要留 4.5 GB 内存给它」。
+  //   ★ 用户要判断的是「我这电脑够不够」→ 数字必须留着。
+  return `要留 ${requiredMemoryGb.toFixed(1)} GB 内存给它`
 }
 
 /**
@@ -541,6 +545,21 @@ export function buildModelCardSubtitle(m: {
   requiredMemoryGb?: number
   fitLevel?: FitLevel
 }): string {
+  // ★★★★ 第四十九轮：副标题**保持完整**（这里不能简化！）★★★★
+  //
+  //   ★★★ 为什么这里**不能**简化（我试过，被第十四轮的竞品调研打回）：
+  //     原来显示「2.74 GB · 运行约需 4.5 GB 内存 · 流畅」——
+  //     用户看到「2.74 GB」会自然推断「跑起来就吃 2.74GB 内存」，
+  //     于是下载 8GB 模型到 8GB 电脑上 → **直接卡死**。
+  //     → 所以「下载体积」与「运行内存」**必须**是两个独立数字。
+  //
+  //   ★★ 而第四十九轮要解决的是**另一个问题**：
+  //     「自动选中的那个」根本不需要用户做这个判断 ——
+  //     系统已经替他选好了能跑的。
+  //     → **简化放在调用方**（main.ts / mock），
+  //       而不是改这个函数 —— 否则所有场景都丢了安全提示。
+  //
+  //   ★ 判据：**函数保持完整语义，简化只针对「不需要用户判断」的那一个**。
   const parts: string[] = [formatDownloadSize(m.sizeBytes)]
 
   const mem = buildMemoryHint(m.requiredMemoryGb)
@@ -553,15 +572,56 @@ export function buildModelCardSubtitle(m: {
 }
 
 /**
+ * ★★★★★ 自动选中模型的**简化**副标题（第四十九轮新增）★★★★★
+ *
+ * ★★★ 为什么需要单独一个函数：
+ *   `buildModelCardSubtitle` 保留完整语义（下载体积 + 运行内存 + 适配状态），
+ *   因为**第十四轮竞品调研**的结论不能丢：
+ *   用户看到「2.74 GB」会推断「跑起来就吃 2.74GB 内存」→ 下载大模型 → 卡死。
+ *
+ * ★★ 但**自动选中的那个**不需要用户做这个判断 ——
+ *   系统已经替他选好了能跑的 → 展示这些只会增加认知负担。
+ *   → 所以：**同一个模型，显示的内容按「用户要不要做判断」决定**。
+ *
+ * @param sizeBytes 模型文件大小
+ */
+export function buildAutoModelSubtitle(sizeBytes: number): string {
+  return `占 ${formatDownloadSize(sizeBytes)}`
+}
+
+/**
+ * ★★★★★ 备选模型的**友好名**（第四十九轮新增）★★★★★
+ *
+ * ★★★ 为什么备选模型也不显示文件名：
+ *   `qwen3.5-2b-q4km.gguf` 对普通用户**没有任何意义** ——
+ *   他不知道 .gguf 是什么、不知道 2b 是哪一档、不知道 q4km 是什么。
+ *   → 换成**用途描述**：用户要判断的是「这个跑得快还是慢、准不准」。
+ *
+ * ★★ 判据：用户能比较的维度只有两个 —— **速度** 与 **质量**。
+ *   → 按模型大小给出定性描述（小 = 快但糙，大 = 慢但准）。
+ *
+ * @param sizeBytes 模型大小
+ * @param fitLevel  适配等级
+ */
+export function plainModelName(sizeBytes: number, fitLevel?: FitLevel): string {
+  const gb = sizeBytes / 1_000_000_000
+  if (gb < 1) return '最小巧 · 速度最快'
+  if (gb < 2) return '轻巧 · 速度较快'
+  if (gb < 3) return '均衡 · 速度与质量兼顾'
+  return '细致 · 质量最好（会慢一些）'
+}
+
+/**
  * ★★★ 下载体积格式化 —— 与内存需求**分开**显示
  *
- * ★★ 注意这里刻意**不用** `main.ts` 的 `fmtSize`：
- *   那个函数是渲染层的私有工具，测试模块引不到。
- *   与其把渲染细节复制两份，不如给业务文案一份独立的实现，
- *   并由测试保证它和前端一致。
+ * ★★★ 第四十七轮：改为**共享实现**（`orchestrator/format.ts`）——
+ *   原来这里是 `main.ts::fmtSize` 的**逐字符复制**，
+ *   注释说「由测试保证它和前端一致」，
+ *   但两个函数各测各的 → **防不住漂移**。
+ *   → 现在只有一份实现，测试保证的是「它等于它自己」这件事不再成立，
+ *     因为**根本只有一份**。
  */
-export function formatDownloadSize(bytes: number): string {
-  if (bytes >= 1_000_000_000) return `${(bytes / 1_000_000_000).toFixed(2)} GB`
-  if (bytes >= 1_000_000) return `${(bytes / 1_000_000).toFixed(0)} MB`
-  return `${bytes} B`
-}
+// ★ 同时建立**本地绑定** —— `export { x as y } from '...'` 只导出、不引入本地名，
+//   而本文件内部也在用 `formatDownloadSize` → 必须是 import + 再导出。
+import { formatBytes as formatDownloadSize } from './format.ts'
+export { formatDownloadSize }

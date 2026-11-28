@@ -17,6 +17,7 @@
 
 pub mod autopilot;
 pub mod commands;
+pub mod downloader;
 pub mod hw;
 pub mod permission;
 pub mod sidecar;

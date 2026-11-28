@@ -432,24 +432,45 @@ section('§8 界面接线：每个场景包都要有入口')
   const mainSrc = readFileSync(resolve(import.meta.dirname, '../app/src/main.ts'), 'utf8')
   const htmlSrc = readFileSync(resolve(import.meta.dirname, '../app/src/index.html'), 'utf8')
 
+  // ★★★★★ 第四十三轮：入口机制从「前端硬编码表」变成「场景包声明」 ★★★★★
+  //
+  // ★★★ 这里的**意图**依然完全成立：
+  //   「每个场景包都要有入口」——
+  //   contract-review 的包、引擎、护栏、e2e 全就绪，
+  //   但前端没有入口 → 用户看到统计里有合同审查，却找不到入口
+  //   → 功能存在但等于不存在。
+  //
+  //   → 断言的**机制**要跟着新架构走：
+  //     ① 场景清单来自 manifest（前端不再手写场景表）
+  //     ② 场景有 ui.tab（tab 的文案由声明给出）
+  //     ③ 场景有 inputs 声明（面板由声明渲染）
   const scenarioIds = ['resume-rewrite', 'paper-polish', 'contract-review']
   for (const id of scenarioIds) {
-    check(
-      `★ 场景「${id}」在前端场景表里`,
-      mainSrc.includes(`id: '${id}'`),
-      `main.ts 里找不到 id: '${id}'`,
+    const manifestSrc = readFileSync(
+      resolve(import.meta.dirname, `../app/scenarios/${id}/manifest.yaml`),
+      'utf8',
     )
     check(
-      `★ 场景「${id}」在界面里有标签与面板`,
-      htmlSrc.includes(`data-scenario="${id}"`) && htmlSrc.includes(`id="panel-${id}"`),
-      `index.html 里找不到 ${id} 的标签或面板`,
+      `★ 场景「${id}」声明了 ui.tab（界面入口由声明给出）`,
+      /ui:\s*\n/.test(manifestSrc) && /tab:\s*\S/.test(manifestSrc),
+      `${id}/manifest.yaml 里没有 ui.tab`,
+    )
+    check(
+      `★ 场景「${id}」声明了 inputs（面板由声明渲染）`,
+      /inputs:\s*\n/.test(manifestSrc),
+      `${id}/manifest.yaml 里没有 inputs 段`,
     )
   }
 
   check(
-    '★ 合同审查的必填项判断已接入',
-    mainSrc.includes('contractPath'),
-    "main.ts 里找不到 contractPath",
+    '★ 前端从 manifest 读场景清单（不是手写场景表）',
+    mainSrc.includes('listScenarios') && mainSrc.includes('applyScenarioManifests'),
+    'main.ts 里没有「从 manifest 读场景清单」的逻辑',
+  )
+  check(
+    '★ 界面有动态的 tab 容器与面板容器',
+    htmlSrc.includes('id="scenario-tabs"') && htmlSrc.includes('id="scenario-panel-host"'),
+    'index.html 里没有动态容器 —— 界面会什么都不显示',
   )
 }
 

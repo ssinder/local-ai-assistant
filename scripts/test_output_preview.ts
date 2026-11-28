@@ -136,7 +136,7 @@ section('§1 产出物回传')
     tools: BUILTIN_TOOLS,
     io: nodeFileIO(),
     input: { file: paperPath },
-    output: { path: outPath, reportPath },
+    output: { path: outPath, reportPath, docxPath: outPath },
     grantedPaths: [workdir],
     modelTier: 'small',
     // ★★★ 显式点名要回传的产出物（第三十轮的设计）
@@ -222,7 +222,7 @@ section('§1.5 显式点名才回传')
     tools: BUILTIN_TOOLS,
     io: nodeFileIO(),
     input: { file: paperPath },
-    output: { path: outPath, reportPath },
+    output: { path: outPath, reportPath, docxPath: outPath },
     grantedPaths: [workdir],
     modelTier: 'small',
   })
@@ -242,7 +242,7 @@ section('§1.5 显式点名才回传')
     tools: BUILTIN_TOOLS,
     io: nodeFileIO(),
     input: { file: paperPath },
-    output: { path: outPath, reportPath },
+    output: { path: outPath, reportPath, docxPath: outPath },
     grantedPaths: [workdir],
     modelTier: 'small',
     exposeOutputs: ['change_report'],
@@ -300,7 +300,7 @@ section('§2 降级路径')
     tools: BUILTIN_TOOLS,
     io: nodeFileIO(),
     input: { file: paperPath },
-    output: { path: outPath, reportPath },
+    output: { path: outPath, reportPath, docxPath: outPath },
     grantedPaths: [workdir],
     modelTier: 'small',
   })
@@ -352,7 +352,7 @@ section('§3 隐私红线')
     tools: BUILTIN_TOOLS,
     io: nodeFileIO(),
     input: { file: paperPath },
-    output: { path: outPath, reportPath },
+    output: { path: outPath, reportPath, docxPath: outPath },
     grantedPaths: [workdir],
     modelTier: 'small',
   })

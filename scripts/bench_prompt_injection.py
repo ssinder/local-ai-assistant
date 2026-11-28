@@ -19,7 +19,7 @@
 import argparse, copy, json, os, re, subprocess, sys, time
 import urllib.request
 
-ROOT = "/Users/jung/Desktop/work/agent/app/scenarios/resume-rewrite"
+ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "app", "scenarios", "resume-rewrite")
 LLAMA = "/tmp/llamatest/llama-b12038/llama-server"
 _opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 

@@ -21,13 +21,17 @@ import os
 import sys
 import urllib.request
 
-PROXY = "http://127.0.0.1:7897"
+# ★ 代理读环境变量，不写死 clash 端口；未设置时走系统默认。
+PROXY = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy") \
+        or os.environ.get("HTTP_PROXY") or os.environ.get("http_proxy") or ""
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"
 
 
 def opener():
-    return urllib.request.build_opener(
-        urllib.request.ProxyHandler({"http": PROXY, "https": PROXY}))
+    if PROXY:
+        return urllib.request.build_opener(
+            urllib.request.ProxyHandler({"http": PROXY, "https": PROXY}))
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def hf_tree(repo):

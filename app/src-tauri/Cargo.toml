@@ -3,6 +3,7 @@ name = "local-ai-assistant"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.77"
+license = "MIT"
 
 [lib]
 name = "local_ai_assistant_lib"
@@ -12,11 +13,22 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+# ★ 不开 `devtools` feature（第四十八轮实测后的决定）
+#   —— 我曾为了「驱动真实 WebView 做自动化测试」临时开过它，
+#      ★ 但 **WKWebView 不暴露 CDP 端口**（不像 Chromium）→
+#        自动化根本连不上 → 这个 feature 对测试**没用**。
+#   —— 而它会让 release 二进制变大、给 WebView 开放完整的检查器能力。
+#   → 实机可视化验证改走**浏览器**（`npm run shot`），
+#     那条路既能截图也能抓控制台错误，**不需要开 devtools**。
 tauri = { version = "2", features = [] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
-reqwest = { version = "0.12", features = ["json"], default-features = false }
+# ★ 应用内模型下载（第三十六轮）：stream 用于流式接收，rustls-tls 提供 HTTPS 后端
+#   （原 default-features=false + json 没有任何 TLS 后端，无法下载 https 模型）
+reqwest = { version = "0.12", features = ["json", "stream", "blocking", "rustls-tls"], default-features = false }
+futures-util = "0.3"
+sha2 = "0.10"
 # ★ 二进制传输（第二十九轮新增）—— .docx 支持
 #   Rust → 前端传字节用 base64：Uint8Array 走 Tauri IPC 会被
 #   序列化成「对象 + 键名」，十万字节的文档 → 几十万字符的数字数组。

@@ -1,0 +1,31 @@
+# ★ 场景契约 —— 「我期望什么」的声明
+#
+# ★★★ 为什么要让场景包自己声明：
+#   通用契约套件（scripts/test_scenario_contracts.ts）会自动遍历
+#   所有场景包并验证这些声明。
+#   → 框架负责「自洽性」，场景负责「期望值」。
+#   → 加一个新场景的测试成本 = 写这一个文件（而不是三个手写测试文件）。
+#
+# ★ 声明的是**期望值**，不是**实现细节** ——
+#   改了实现但期望没变 → 套件仍应通过（这才是好测试）。
+
+expect:
+  # 步骤数（不含 foreach body 里的步骤）
+  steps: 4
+
+  outputs:
+    - name: rewritten
+      kind: json
+      preview: false
+      file: true
+
+  inputs:
+    - name: file
+      type: file
+      required: true
+    - name: target_role
+      type: text
+      required: true
+
+  usesForeach: false
+  hasBusinessRules: true

@@ -16,7 +16,7 @@ import urllib.request
 
 PORT = int(os.environ.get("BENCH_PORT", "8211"))
 HOST = f"http://127.0.0.1:{PORT}"
-MODEL = sys.argv[1] if len(sys.argv) > 1 else "/Users/jung/Desktop/work/agent/qwen3.5-0.8b-q4km.gguf"
+MODEL = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "qwen3.5-0.8b-q4km.gguf")
 LLAMA = "/tmp/llamatest/llama-b12038/llama-server"
 
 _opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))

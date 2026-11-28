@@ -1,0 +1,43 @@
+# NOTICE
+
+**本项目自身代码采用 MIT 许可**（见 `LICENSE`）。以下列出随产品使用的第三方组件；
+它们各自保留原许可证，未因打包进本产品而改变其授权条款。
+
+## 推理运行时
+
+| 组件 | 版本 | 许可 | 来源 |
+|---|---|---|---|
+| llama.cpp / llama-server | b12038 | MIT | https://github.com/ggml-org/llama.cpp |
+| ggml（随 llama.cpp 二进制分发） | 0.28.0 | MIT | 同上 |
+
+完整 MIT 许可证文本见 `app/src-tauri/binaries/LICENSE`。
+
+## 模型
+
+| 模型 | 许可 | 来源 |
+|---|---|---|
+| Qwen3.5 系列（0.8B / 2B / 4B / 9B） | Apache-2.0 | https://huggingface.co/Qwen |
+
+**模型文件不随本仓库分发**，由用户自行下载。请遵守所下载模型自身的许可与使用条款。
+
+> 注：项目根目录下的 `minicpm5-*.gguf` 是开发期用于验证「选型器不会误选塌陷模型」的测试资产，**不是推荐模型，不应用于实际任务**。
+
+## Node.js 依赖
+
+| 组件 | 许可 |
+|---|---|
+| @tauri-apps/api | Apache-2.0 OR MIT |
+| @tauri-apps/cli | Apache-2.0 OR MIT |
+| fflate | MIT |
+| yaml | ISC |
+| vite | MIT |
+
+完整依赖树及其许可证以 `app/package-lock.json` / `app/node_modules/*/package.json` 为准。
+
+## Rust 依赖
+
+tauri、serde、serde_json、tokio、reqwest、base64 等，各 crate 许可证以其在 crates.io 上的声明为准（多为 MIT / Apache-2.0 双许可）。
+
+## 致谢
+
+本项目站在 llama.cpp 与 Qwen 团队的肩上 —— 没有他们的开源工作，普通设备上跑得动的本地助手是不可能的。

@@ -13,7 +13,7 @@ import urllib.request
 
 PORT = 8213
 HOST = f"http://127.0.0.1:{PORT}"
-MODEL = "/Users/jung/Desktop/work/agent/qwen3.5-0.8b-q4km.gguf"
+MODEL = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "qwen3.5-0.8b-q4km.gguf")
 LLAMA = "/tmp/llamatest/llama-b12038/llama-server"
 _opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 

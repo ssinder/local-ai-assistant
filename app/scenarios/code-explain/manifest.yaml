@@ -1,0 +1,274 @@
+id: code-explain
+name: 代码解释
+version: 1.0.0
+description: 读取代码文件，按函数/模块逐块解释，说明这段代码在做什么，全程本地处理
+icon: code
+privacy: local-only
+
+triggers:
+  - 解释代码
+  - 看代码
+  - 代码讲解
+  - 这段代码
+  - 代码在干嘛
+  - 解释这个函数
+  - 这个函数
+  - 讲讲代码
+  - 代码什么意思
+  - explain code
+  # ★★★★★ 歧义句式 —— 必须带**代码语境**才算命中（第五十轮）★★★★★
+  #   ★ 根因：「解释一下」可以指代码、概念、合同条款 ——
+  #     命中后独占性 = 1 → 置信度**满格 1.00** → 没有任何回落机会。
+  #     实测：「解释一下闭包」被误送到代码解释。
+  #   ★ 修法：命中它还必须同时出现代码语境的词。
+  #   → 用户说「解释一下这个函数」→ ✓ 命中
+  #   → 用户说「解释一下闭包」  → ✗ 不命中 → 正常回落
+  - 解释一下
+  - 讲讲这个
+
+# ★ 语境约束：每个键是一个触发词，值是它需要的语境词（任一命中即可）
+triggerContext:
+  解释一下: [代码, 函数, 脚本, 类, 方法, 这段, 这个文件]
+  讲讲这个: [代码, 函数, 脚本, 类, 方法, 这段, 这个文件]
+
+# ★ 代码解释是**纯读**任务，内存需求最低
+minRamGB: 4
+minModelTier: small
+
+# ★ 输入预检 —— 代码文件最怕「选错了文件」
+#   选一个 .md 进来 → 模型会把它当代码解释 → 结果是废话
+preflight:
+  minChars: 20
+  expectExtensions:
+    [".py", ".js", ".ts", ".tsx", ".jsx", ".java", ".c", ".cpp", ".h",
+     ".go", ".rs", ".rb", ".php", ".sh", ".sql", ".kt", ".swift", ".scala"]
+  # ★ 代码里可能一个关键词都没有（hello world 也是代码）
+  #   → **不设** expectKeywords，否则会误杀合法文件
+  expectKeywords: []
+
+# ★★★★★ 场景能力声明（第四十二轮新增）★★★★★
+ui:
+  tab: 看代码
+  title: 解释这段代码
+  runLabel: 开始解释
+  intro: 按函数或模块逐块解释 —— 说清楚它在做什么、为什么这么写。
+  detailsTitle: 详细说明：解释原则与边界
+  details: |
+    **不会做什么：**不修改你的代码、不执行你的代码、不上传任何内容。
+
+    **只讲文件里有的东西** —— 不猜没给出的上下文，
+    也不提代码里不存在的函数名。
+
+    **逐块解释** —— 每个函数或模块单独一段，
+    长文件也不会被压缩成一句话。
+
+inputs:
+  - name: file
+    type: file
+    label: 代码文件
+    required: true
+    accept:
+      [".py", ".js", ".ts", ".tsx", ".jsx", ".java", ".c", ".cpp", ".h",
+       ".go", ".rs", ".rb", ".php", ".sh", ".sql", ".kt", ".swift", ".scala"]
+    hint: 选一个代码文件。会按函数或模块逐块解释，不会改动或运行你的代码。
+
+outputs:
+  - name: explanation
+    role: primary
+    label: 解释完成，结果已保存到：
+    file: 代码解释结果.txt
+    kind: text
+    # ★ 用**纯文本**渲染器（第五十轮新增）——
+    #   契约套件在加载期抓到了我最初写的 `preview: text`（当时还是非法取值），
+    #   并给出了合法清单 → 这正是「声明拼错必须当场报错」的价值。
+    #   随后引擎补上了 `text` 渲染器（纯文本场景的通用能力）。
+    preview: text
+    previewTitle: 解释全文
+
+capabilities:
+  - kind: does
+    text: 按函数或模块逐块解释，说明它在做什么
+  - kind: not
+    text: 不改你的代码、不运行它、不提代码里没有的函数名
+  - kind: guard
+    text: 提到代码里不存在的名字时会被拦下重做
+
+# ★★★★★ 场景自带工具（第四十二轮新增）★★★★★
+#   ★ 「按代码结构切块」是**代码解释特有**的语义 ——
+#     翻译场景按空行切，代码场景按顶层定义切，两者不能共用。
+tools:
+  - name: split_code
+    module: tools/split.ts
+    export: splitCodeTool
+    network: none
+  - name: assemble_explanations
+    module: tools/split.ts
+    export: assembleExplanationsTool
+    network: none
+
+# ★★★★★ 会话投影声明（第五十轮新增）★★★★★
+#   ★ 可指代的单元 = **每一块的解释**（foreach 的中间产出），
+#     而给用户看的是**拼好的全文**（outputs[].explanation）。
+#   → 两者是**不同的集合**：「界面显示什么」与「能被指代什么」互不绑架。
+#   ★ 用户跑完会说「第三块解释得不对」——
+#     指向的就是 `chunk_explanations` 里的第三项。
+session:
+  from: chunk_explanations
+  # ★ 每个单元的标题取它的「解释」字段（截断到 40 字）
+  titleField: 解释
+  # ★★★★★ 「按单元重跑」的入口（第五十轮新增）★★★★★
+  #   → 让「再改一下第二块」**真的能执行**（而不只是「定位到」）
+  #   → 引擎只重跑那一块，其余沿用上次结果 → 省 token、省时间
+  replayStep: explain_chunks
+  # ★ 量词用「块」而不是默认的「段」——
+  #   用户的说法是「第三块」，界面回「第 3 块」才符合心智。
+  unitNoun: 块
+
+steps:
+  # ── 1. 读文件（脚本，平台工具）────────────────────────
+  #   ★ 代码文件是**纯文本** → 直接用平台的 read_file，
+  #     不需要新工具（平台工具复用）。
+  - id: read_code
+    label: 读取代码文件
+    type: script
+    tool: read_file
+    args:
+      path: "{{input.file}}"
+      maxChars: 60000
+    output: raw_code
+
+  # ── 2. 按顶层定义切块（脚本，场景自带工具）────────────
+  - id: split_code
+    label: 按函数或模块切开
+    type: script
+    tool: split_code
+    args:
+      text: "{{steps.read_code.value}}"
+      maxChars: 1500
+    output: code_chunks
+
+  # ── 3. 逐块解释（foreach —— 每块一次模型调用）────────
+  - id: explain_chunks
+    label: 逐块解释
+    type: foreach
+    items: code_chunks.value.chunks
+    itemVar: chunk
+    onError: abort
+    maxItemRetries: 2
+    output: chunk_explanations
+    # ★★★★★ 护栏**显式关闭**（第四十一轮下沉机制）★★★★★
+    #
+    #   ★★★ 为什么代码解释必须关掉「内容守恒」：
+    #     那条护栏的判据是「产出长度应与原文接近」（±40%）——
+    #     而**解释的产出天然短于代码**：
+    #       30 行代码的解释通常只有 3~5 行
+    #     → 用默认阈值必然被拦，而护栏在引擎层、场景包没有开关
+    #     → 场景作者唯一出路是改引擎源码。
+    #
+    #   ★★ 这与 translate 是**同一个机制的第二次验证** ——
+    #     证明「护栏下沉」不是翻译场景的特例，而是通用能力。
+    guard:
+      mode: none
+    body:
+      - id: explain_one
+        label: 解释这一块
+        type: llm
+        # ★★★★★ system 把关键指令放在**最前面**（第四十七轮实测）★★★
+        #
+        #   ★★★ 为什么位置这么重要：
+        #     第四十七轮真机 e2e 实测：模板把关键要求放在**末尾**
+        #     → **2B 模型直接忽略**（照抄原文）。
+        #     → 把「先说结论」「不编造」**前置**到第一句 → 立刻正常。
+        #
+        #   ★ 教训：**2B 模型对位置靠后的指令注意力弱** ——
+        #     关键指令要放在**最显眼**的位置（开头或结尾）。
+        system: 你是一个代码讲解助手。只解释给定的代码，不编造代码里没有的名字。
+        prompt_ref: prompts/explain.tmpl
+        schema_ref: schemas/explanation.json
+        schema_name: code_explanation
+        temperature: 0.1
+        maxTokens: 1200
+        output: explanation
+        # ★ 解释的护栏：**不许提到代码里没有的函数名/变量名**
+        #
+        #   ★★ 规则的契约（`BusinessRule.check`）：
+        #     返回 `null` = 通过；返回**字符串** = 错误原因。
+        #     `ctx.upstream` 里放的是**上游步骤输出 + 原始输入 + 循环变量**。
+        #   → 原文在循环变量 `chunk` 里 → `ctx.upstream.chunk.text`。
+        businessRules:
+          - id: no_invented_names
+            description: 解释里提到的标识符必须在代码里真实存在
+            check: |
+              (value, ctx) => {
+                const upstream = (ctx && ctx.upstream) || {};
+                const chunk = upstream['chunk'];
+                if (!chunk || typeof chunk !== 'object') return null;
+                // ★★★★ 查**整个文件**的代码，而不是只查当前块 ★★★★
+                //
+                //   ★★★ 这是真机 e2e 抓到的误伤（第五十轮）：
+                //     模型在解释第一块（`import time` + `RETRY_LIMIT`）时
+                //     提到了 `sleep` —— 而 `sleep` 出现在**另一个块**里
+                //     （`retry_with_backoff` 的函数体）。
+                //     → 只查当前块 → 误判「编造」→ **整个流程中止**。
+                //     → 症状：明明解释得对，却被拦下重试 2 次后失败。
+                //
+                //   ★★ 判据的形态：**标识符必须在整个文件里存在**。
+                //     「这个文件里有没有这个函数」才是用户关心的问题，
+                //     不是「这一块里有没有」。
+                //     → `ctx.upstream` 里放的是**所有上游步骤的输出**，
+                //       所以 `raw_code` 就是全文。
+                //
+                //   ★★ 退化：拿不到全文时（没有 raw_code 输出）才退回当前块。
+                const fullSrc = typeof upstream['raw_code'] === 'string'
+                  ? upstream['raw_code']
+                  : String(chunk['text'] || '');
+                const src = fullSrc;
+                const out = String((value && value['解释']) || '')
+                  + ' ' + (((value && value['关键点']) || []).join(' '));
+                if (!src || !out) return null;
+                // ★ 抽出解释里像标识符的词（带下划线 / 驼峰 / 括号调用）
+                const words = out.match(/[A-Za-z_][A-Za-z0-9_]{2,}/g) || [];
+                if (words.length === 0) return null;
+                const missing = [];
+                for (const w of words) {
+                  // ★ 常见英文词与通用术语放过（不是代码里的标识符）
+                  if (/^(the|and|for|this|that|with|from|into|not|you|are|was|one|two|get|set|new|old|use|add|run|let|var|fun|its|has|can|all|any|out|way|now|end|key|value|type|name|code|data|file|line|list|true|false|null|void|self|args|init|main|test|note|more|less|only|also|each|when|then|them|they|will|does|must|have|error|exception|log|print|read|write|open|close|load|save|parse|check|return|yield|await|async|true|false)$/i.test(w)) continue;
+                  // ★★ 判据：**作为标识符**出现在代码里（而不是子串命中）★★
+                  //   `sleep` 在 `time.sleep(2 ** i)` 里是**方法名的一部分**，
+                  //   子串匹配能命中，但反过来：
+                  //   代码里写 `mysleep` 而解释里说 `sleep` → 子串也命中 → 漏判。
+                  //   → 用「标识符边界」匹配才准确。
+                  const re = new RegExp('(^|[^A-Za-z0-9_])' + w + '([^A-Za-z0-9_]|$)');
+                  if (re.test(src)) continue;
+                  if (missing.indexOf(w) < 0) missing.push(w);
+                }
+                if (missing.length === 0) return null;
+                return '解释里提到了代码里不存在的名字：' + missing.join('、') +
+                  ' —— 请只解释代码里真实存在的东西，不要编造。';
+              }
+
+  # ── 4. 拼成完整解释（脚本，确定性）────────────────────
+  #   ★★★ 为什么聚合是**脚本**做的，不是模型做的：
+  #     所以「块顺序没变」「每块都在」是**结构性保证**，
+  #     而不是「指望模型听话」。
+  - id: assemble
+    label: 拼成完整解释
+    type: script
+    tool: assemble_explanations
+    args:
+      items: "{{steps.explain_chunks.value}}"
+    permission: none
+    output: explanation
+
+  # ── 5. 导出（脚本 + 权限确认 + 产出物验收）────────────
+  - id: export
+    label: 保存解释结果
+    type: script
+    tool: write_file
+    args:
+      path: "{{output.path}}"
+      content: "{{steps.assemble.value}}"
+      accept:
+        minChars: 20
+    permission: write
+    requiresPermission: true

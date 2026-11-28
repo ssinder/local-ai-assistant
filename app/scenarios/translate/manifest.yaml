@@ -1,0 +1,342 @@
+id: translate
+name: 中英翻译
+version: 1.0.0
+description: 读取文档，按段落翻译成英文，逐段对照原文，全程本地处理
+icon: translate
+privacy: local-only
+
+triggers:
+  - 翻译
+  - 翻成英文
+  - 英文翻译
+  - 译成英文
+  - translate
+
+# ★ 翻译与润色同档 —— 2B 模型够用（只做逐段直译，不做创作）
+minRamGB: 6
+minModelTier: small
+
+# ★★ 输入预检 —— 翻译最怕「原文被截断」
+#   截断 = 漏译一段 = 用户以为全文都译了
+preflight:
+  minChars: 30
+  expectExtensions: [".txt", ".md", ".text", ".docx", ".pdf"]
+  expectKeywords: []
+
+# ★★★★★ 场景能力声明（第四十二轮新增）★★★★★
+ui:
+  tab: 翻译
+  title: 翻译成英文
+  runLabel: 开始翻译
+  intro: 按段落逐段翻译 —— 保留原文的段落结构，每段都能对照。
+  detailsTitle: 详细说明：翻译原则与护栏
+  details: |
+    **不会做什么：**不删减原文内容、不加原文没有的解释、不合并或拆分你的段落。
+
+    **专有名词与数字**会原样保留 —— 翻译最容易出的错就是「顺手改一下」。
+
+    **每一段都单独翻译**，所以长文不会被模型「压缩」成一段摘要。
+
+inputs:
+  - name: file
+    type: file
+    label: 要翻译的文档
+    required: true
+    accept: [".txt", ".md", ".docx", ".pdf"]
+    hint: 可以用 Word 文件，也可以用文本文件。会按段落逐段翻译，段落结构保持不变。
+        注意：PDF 需要是「能选中复制文字」的那种 —— 扫描件和设计软件导出的图片版 PDF 读不出文字。
+  - name: target_lang
+    type: enum
+    label: 译成什么语言
+    required: true
+    default: English
+    choices:
+      - value: English
+        label: 英文
+      - value: Japanese
+        label: 日文
+
+outputs:
+  - name: translated
+    role: primary
+    label: 翻译完成，结果已保存到：
+    file: 翻译结果.txt
+    kind: text
+  - name: segments
+    role: extra
+    label: 逐段对照：
+    file: 翻译对照表.json
+    kind: json
+    preview: translate
+    previewTitle: 逐段对照
+
+capabilities:
+  - kind: does
+    text: 按段落逐段翻译，段落结构保持不变
+  - kind: not
+    text: 不删减原文、不加解释、不动专有名词与数字
+  - kind: guard
+    text: 段落被压缩或漏译时会被拦下，不会拿残缺结果交给你
+
+# ★★★★★ 会话投影声明（第五十轮新增）★★★★★
+#   ★ 场景的产出里哪些东西可以被用户「指代」——
+#     用户跑完后会说「再改一下第二段」，
+#     而「第二段」指的是**这个场景自己的**产出单元。
+#   ★ 引擎不可能知道「翻译的段落」在哪个字段 → 场景自己说。
+#   ★ 这里：对照表里的 segments 数组 = 可寻址单元，
+#     每一项的「原文」字段 = 界面显示的标题。
+session:
+  from: segments
+  path: segments
+  titleField: 原文
+
+# ★★★★★ 场景自带工具（第四十二轮新增）★★★★★
+#   ★ 翻译场景特有的「切段」逻辑 —— 不进平台工具表，改引擎源码。
+tools:
+  - name: split_for_translate
+    module: tools/split.ts
+    export: splitForTranslateTool
+    network: none
+  - name: assemble_translation
+    module: tools/assemble.ts
+    export: assembleTranslationTool
+    network: none
+  - name: build_comparison
+    module: tools/assemble.ts
+    export: buildComparisonTool
+    network: none
+
+steps:
+  # ── 1. 读文件 + 按段落切开（脚本，确定性）────────────────
+  - id: read_doc
+    label: 读取文档
+    type: script
+    tool: read_file
+    args:
+      path: "{{input.file}}"
+      maxChars: 60000
+    output: raw_text
+
+  - id: split_chunks
+    label: 按段落切开
+    type: script
+    tool: split_for_translate
+    args:
+      text: "{{steps.read_doc.value}}"
+      maxChars: 1200
+      minChars: 20
+    output: chunks
+
+  # ── 2. 逐段翻译（foreach —— 每段一次模型调用）────────────
+  #   ★★★★ 为什么必须逐段（而不是一次译全文）：
+  #     ① 2B 模型一次处理不了长文本 → 5000 字会「看着通顺但漏译」
+  #     ② 逐段才能**逐段对照**（用户要核对）
+  #     ③ 逐段 = 单次上下文小 → 轻量设备友好
+  - id: translate_segments
+    label: 逐段翻译
+    type: foreach
+    items: chunks.value.chunks
+    itemVar: chunk
+    onError: abort
+    maxItemRetries: 2
+    output: translated_segments
+    # ★★★★★ 护栏**显式关闭**（第四十一轮下沉机制）★★★★★
+    #
+    #   ★★★ 为什么翻译场景必须关掉「内容守恒」：
+    #     那条护栏的判据是「产出长度应与原文接近」（±40%）——
+    #     而**翻译的产出天然短于或长于原文**：
+    #       中译英通常**变短**（中文更紧凑）
+    #       英译中通常**变长**
+    #     → 用默认阈值必然被拦，而护栏在引擎层、场景包没有开关
+    #     → 场景作者唯一出路是改引擎源码。
+    #
+    #   ★★ 这正是本场景存在的**首要目的**：
+    #     验证第四十一轮「护栏下沉为场景声明」这套机制
+    #     **真的能按场景关掉**，而不只是一段注释。
+    #
+    #   ★★ 判据：问「这个护栏拦的是**通用不变式**，还是**某个场景的语义**？」
+    #     长度守恒对「润色」是不变式，对「翻译」不是 → 必须能按场景关。
+    guard:
+      mode: none
+    body:
+      - id: translate_one
+        label: 翻译这一段
+        type: llm
+        # ★★★★★ system 也要用声明的输入（第四十五轮修复）★★★★★
+        #
+        #   ★★★ 为什么原来写死「英文」是个**静默失效**：
+        #     user prompt 写了「翻译成 {{input.target_lang}}」，
+        #     而 **system 的优先级高于 user** → 模型服从 system →
+        #     用户选「日文」，出来的还是**英文**。
+        #     → 症状与「输入根本没被消费」完全一样，但根因在**另一个地方**，
+        #       只查 prompt 模板**查不出来**。
+        #
+        #   ★ 引擎侧已支持 system 模板渲染（runner.ts 第四十五轮新增）。
+        # ★★★ system 与 prompt 都把「译成什么语言」放在**最前面**（第四十七轮实测）
+        #
+        #   ★★★ 为什么位置这么重要：
+        #     第四十七轮真机 e2e 抓到：模板把「翻译成 English」放在**末尾**
+        #     （前面有一堆「翻译要求」）→ **2B 模型直接原样返回中文**！
+        #     → 症状是「译文全是中文原文」，而界面看不出任何异常。
+        #     → 把指令**前置**到第一句 → 立刻正常。
+        #
+        #   ★ 教训：**2B 模型对位置靠后的指令注意力弱** ——
+        #     写 prompt 时，关键指令要放在**最显眼**的位置（开头或结尾），
+        #     不要夹在一堆要求中间。
+        # ★★★★ 第四十七轮实测：加「不要照抄原文」是**必需的** ★★★★
+        #
+        #   ★★★ 不加会怎样（真机 e2e 抓到的）：
+        #     2B 模型对含**中文词 + 数字**的段落（如「营收增长了 25.4%」）
+        #     **稳定原样返回中文** —— 而第 2、3 段却正常翻译。
+        #     → 症状：**产出里混着未翻译的原文**，而界面看不出任何异常。
+        #     → 加了这句禁令 → 9/9 全部成功。
+        #
+        #   ★ 判决性实验（同一段原文，只改措辞）：
+        #     不加禁令              → ✗ 原样返回中文
+        #     system 加「不要照抄原文」 → ✓ 正确翻译
+        #     user 加「不要照抄原文」   → ✓ 正确翻译（信号更强，靠原文更近）
+        system: 你是一个专业译者。把用户给的中文段落翻译成 {{input.target_lang}}。只输出译文，不要加任何解释。
+        prompt_ref: prompts/translate.tmpl
+        schema_ref: schemas/translated.json
+        schema_name: translated_segment
+        temperature: 0.1
+        maxTokens: 2000
+        output: translation
+        # ★ 翻译的护栏：**不允许漏译**
+        #   —— 判据是「原文里的数字必须出现在译文里」（数字最容易在翻译中被抹掉）
+        #
+        #   ★★★ 规则的契约（`BusinessRule.check`）：
+        #     返回 `null` = 通过；返回**字符串** = 错误原因。
+        #     `ctx.upstream` 里放的是**上游步骤输出 + 原始输入 + 循环变量**。
+        #   → 原文在循环变量 `chunk` 里 → `ctx.upstream.chunk.text`。
+        businessRules:
+          - id: numbers_preserved
+            description: 原文里的数字必须出现在译文里
+            check: |
+              (value, ctx) => {
+                const upstream = (ctx && ctx.upstream) || {};
+                const chunk = upstream['chunk'];
+                if (!chunk || typeof chunk !== 'object') return null;
+                const src = String(chunk['text'] || '').trim();
+                const out = String((value && value['译文']) || '').trim();
+                if (!src || !out) return null;
+                // ★ 只查**数据型**数字：带小数点 / 百分号的
+                //   纯年份（1900-2100 的四位整数）放行 ——
+                //   否则「2023 年」写成「2023」或「二〇二三」会被误伤。
+                //
+                // ★★★★ 第四十七轮修正：带**中文数量单位**的数字也要放行 ★★★★
+                //
+                //   ★★★ 为什么：
+                //     原文「达到 1200 万元」→ 正确译文是「reaching 12 million yuan」
+                //     → 数字**必然被转换**（1200万 = 12 million），
+                //       而规则要求「1200 原样出现」→ **误报**！
+                //     → 症状：明明译对了，规则却把它当失败 → 整个流程中止。
+                //     → 真机 e2e 实测踩到（第四十七轮）。
+                //
+                //   ★ 判据：数字**后面跟着中文数量单位**（万/亿/千/百）→
+                //     它是「数量」不是「数据」，翻译时会换算 → 放行。
+                const nums = src.match(/\d+(?:\.\d+)?%?/g) ?? [];
+                const meaningful = nums.filter((n) => {
+                  if (!/[.%]|\d{4,}/.test(n)) return false;
+                  // ★ 数字后面紧跟中文数量单位 → 放行（会被换算）
+                  const after = src.slice(src.indexOf(n) + n.length);
+                  if (/^[\s]*[万亿千百]/.test(after)) return false;
+                  return true;
+                });
+                if (meaningful.length === 0) return null;
+                const missing = meaningful.filter((n) => !out.includes(n));
+                if (missing.length === 0) return null;
+                return '译文里少了这些数字：' + missing.join('、') +
+                  ' —— 数字必须原样保留，翻译时最容易被「顺手改掉」。';
+              }
+          # ★★★★ 第四十七轮新增：拦「照抄原文没翻译」 ★★★★
+          #
+          #   ★★★ 为什么这条规则是**必需的**（真机 e2e 实测）：
+          #     2B 模型**会偶发**把中文原文原样返回（实测 9 次里 1 次）——
+          #     而**数字规则查不出来**（照抄原文时数字当然都在！）
+          #     → 症状：产出里混着**未翻译的中文**，而界面看不出任何异常。
+          #     → 用户会拿到「一半中文一半英文」的译文。
+          #
+          #   ★★ 判据：**译文里不该有中文字符**
+          #     → 目标语言是英文/日文，都不用汉字 → 出现汉字 = 没翻译。
+          #   ★ 为什么不用「与原文相似度」：
+          #     逐字相似度阈值难定（短句容易误判），
+          #     而「出现汉字」是**确定性的**信号 —— 目标语言不用汉字。
+          - id: actually_translated
+            description: 译文必须真的翻译了（不能原样返回中文）
+            check: |
+              (value, ctx) => {
+                const out = String((value && value['译文']) || '').trim();
+                if (!out) return null;
+                // ★ 目标语言（English / Japanese）都不用汉字 →
+                //   译文里出现汉字 = 模型把原文照抄回来了。
+                const han = out.match(/[\u4e00-\u9fff]/g);
+                if (!han || han.length === 0) return null;
+                return '这一段没有翻译（原文被原样返回了）—— ' +
+                  '译文里出现了 ' + han.length + ' 个汉字。' +
+                  ' 模型没有翻译这一段，请重试。';
+              }
+
+  # ── 3. 汇总（脚本，确定性）────────────────────────────
+  #   ★★★ 为什么聚合是**脚本**做的，不是模型做的：
+  #     所以「段落顺序没变」「段落数没变」「原文都在」是**结构性保证**，
+  #     而不是「指望模型听话」。
+  - id: assemble
+    label: 拼成完整译文
+    type: script
+    tool: assemble_translation
+    args:
+      chunks: "{{steps.split_chunks.value.chunks}}"
+      translated: "{{steps.translate_segments.value}}"
+    permission: none
+    output: translated
+
+  # ── 4. 逐段对照表（脚本，结构性保证）────────────────────
+  #   ★ 用户要核对：哪一段原文 → 对应哪一段译文。
+  #   ★ 独立文件，方便并排对照或单独分享。
+  - id: build_comparison
+    label: 生成逐段对照表
+    type: script
+    tool: build_comparison
+    args:
+      chunks: "{{steps.split_chunks.value.chunks}}"
+      translated: "{{steps.translate_segments.value}}"
+    permission: none
+    output: segments
+
+  # ── 5. 写出对照表文件（脚本 + 权限确认 + 产出物验收）────
+  #   ★★★★ 第四十五轮补：这个文件**之前根本没有被写出来**。
+  #
+  #   ★★★ 为什么这是必须修的：
+  #     `outputs[].file: 翻译对照表.json` 声明了文件名 →
+  #     前端据此显示路径 → 用户点开却是「文件不存在」。
+  #     → **声明了文件，但没有任何步骤写它** = 死声明。
+  #   ★ 而且对照表是本场景「用户要核对」的**核心交付物** ——
+  #     只在内存里、进程一结束就没了 = 等于没交付。
+  - id: export_comparison
+    label: 保存对照表
+    type: script
+    tool: write_file
+    args:
+      path: "{{output.reportPath}}"
+      content: "{{steps.build_comparison.value}}"
+      accept:
+        minChars: 20
+    permission: write
+    requiresPermission: true
+
+  # ── 6. 导出译文（脚本 + 权限确认 + 产出物验收）────────────
+  #   ★★ accept 是「产出物验收」配置：
+  #     read-after-write 只证明「字节写进去了」，
+  #     accept 才证明「内容做对了」。
+  - id: export
+    label: 保存译文
+    type: script
+    tool: write_file
+    args:
+      path: "{{output.path}}"
+      content: "{{steps.assemble.value}}"
+      accept:
+        minChars: 20
+    permission: write
+    requiresPermission: true

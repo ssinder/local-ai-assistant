@@ -89,7 +89,29 @@ export interface CompatProbeOptions {
   call: (prompt: string) => Promise<string>
 }
 
-/** 默认 prompt 构造：抽取任务模板 + 字段说明 */
+/**
+ * 默认 prompt 构造：抽取任务模板 + 字段说明
+ *
+ * ★★★★ 为什么这里**保留**「简历」措辞（第四十七轮实测）★★★★
+ *
+ * ★ 审计时我把它判成「通用模块携带了场景语义」并改成了通用措辞
+ *   （「你是信息抽取器」「原文：」）——
+ *   ★ 结果**真机测试立刻红了**：2B 模型在通用措辞下**得分从 6/6 掉到 4/6**
+ *   → 预检判定 `compatible=false` → 明明可用的模型被判为不可用。
+ *
+ * ★★★ 原因：**这个 prompt 是与自己的 schema 配套的** ——
+ *   `verify-flow.ts` 的探测 schema 用的是**中文简历字段名**
+ *   （姓名/所在城市/学校/专业/学历/毕业时间），
+ *   而 probe 的样本文本也是简历。
+ *   → 「简历」不是**泄漏的别的场景的语义**，而是**它自己这个探针的语义**。
+ *
+ * ★★★ 教训（值得写进 MEMORY）：
+ *   「通用模块不该带场景语义」这条判据，**要区分两种情况**：
+ *     ① 通用模块里出现了**别的**场景的语义 → 该下沉
+ *     ② 通用模块里出现了**它自己**的语义（与自己的 schema/样本配套）→ 该保留
+ *   → 判据：**这个措辞是「借来的」还是「配套的」？**
+ *   ★ 而且判据要**用真机验**—— 这次正是真机测试拦住了我的「优化」。
+ */
 function defaultBuildPrompt(text: string, schema: unknown): string {
   const props = (schema as { properties?: Record<string, unknown> })?.properties ?? {}
   const notes = Object.entries(props)

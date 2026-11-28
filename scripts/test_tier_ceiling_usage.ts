@@ -60,6 +60,7 @@ import {
   reportUsage,
 } from '../app/src/orchestrator/usage-reporter.ts'
 import type { RunResult } from '../app/src/orchestrator/types.ts'
+import { nodeScenarioSource } from './test_host.ts'
 
 const SCENARIOS_ROOT = resolve(import.meta.dirname, '../app/scenarios')
 
@@ -594,28 +595,101 @@ function fakeResult(over: Partial<RunResult> = {}): RunResult {
 section('⑨ 桥接层接线')
 
 {
-  const { readFileSync } = await import('node:fs')
-  const src = readFileSync(
-    join(import.meta.dirname, '../app/src/orchestrator/scenario-bridge.ts'),
-    'utf8',
-  )
-  check(
-    '★ scenario-bridge 确实调用了 reportUsage',
-    src.includes('reportUsage('),
-  )
-  check(
-    '★ scenario-bridge 确实用了 buildUsageReport',
-    src.includes('buildUsageReport('),
-  )
-  check(
-    '★★ 上报放在「run() 之后、失败分支之前」—— 成功与失败都上报',
-    (() => {
-      const runIdx = src.indexOf('await runner.run(')
-      const repIdx = src.indexOf('await reportUsage(')
-      const failIdx = src.indexOf('if (!res.ok)')
-      return runIdx < repIdx && repIdx < failIdx
-    })(),
-  )
+  // ★★★ 上报的「接线」必须用**行为**断言，而不是源码文本断言 ★★★
+  //
+  // ★★★★ 为什么原来的写法是**假守卫**（第四十轮实测抓出）：
+  //
+  //   原写法（源码文本 + indexOf）：
+  //     const repIdx = src.indexOf('await reportUsage(')
+  //     return runIdx < repIdx && repIdx < failIdx
+  //
+  //   它有三个致命问题：
+  //     ① **只查第一处** —— `indexOf` 命中的是文件里**最早**的那次调用。
+  //        第四十轮新增了「场景加载失败也上报」的分支（位置更靠前），
+  //        于是这个断言开始误报（源码是对的，守卫是错的）。
+  //     ② **守不住真正要守的东西** —— 实测：把「加载失败路径」的上报删掉，
+  //        这个断言**依然绿**。→ 它守的其实是自己新增的那个分支的**前面**，
+  //        而不是「每条路径都上报」这个不变式。
+  //     ③ **断言的是位置不是行为** —— 换个等价写法（把 reportUsage 抽成
+  //        一个局部函数、或换成 `void reportUsage(...)`）就误报。
+  //
+  //   ★★★ 铁律（本项目 MEMORY §一.5）：
+  //     「反向验证本身也会假绿 —— 若断言只查一处，
+  //      删掉另一处仍命中」→ 按**代码路径切片**分别断言。
+  //
+  //   → 现在改成：走**真实执行路径**，用假 invoke 记录 `record_usage`，
+  //     两条路径（加载失败 / 正常运行）**各自**断言。
+  const { runScenario } = await import('../app/src/orchestrator/scenario-bridge.ts')
+
+  // ── 路径一：场景加载失败 → 必须上报一次，且错误码要正确 ──
+  {
+    const usageCalls: Record<string, unknown>[] = []
+    const fakeInvoke = (async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === 'record_usage') {
+        usageCalls.push(args ?? {})
+        return true
+      }
+      return null
+    }) as never
+
+    const res = await runScenario({
+      scenarioId: 'definitely-not-a-real-scenario',
+      source: nodeScenarioSource(SCENARIOS_ROOT),
+      invoke: fakeInvoke,
+      input: {},
+      grantedPaths: [],
+      endpoint: { baseUrl: 'http://127.0.0.1:8399', apiKey: 'k', port: 8399 },
+    })
+
+    check('★★ 加载失败路径：返回失败结果而不是抛异常', res.ok === false, `ok=${res.ok}`)
+    check(
+      '★★★ 加载失败路径：也上报了用量统计（产品侧问题不能从统计里消失）',
+      usageCalls.length === 1,
+      `record_usage 被调用 ${usageCalls.length} 次`,
+    )
+    check(
+      '★★★ 加载失败路径：上报的错误码没被压成 OTHER',
+      usageCalls[0]?.errorCode === 'SCENARIO_NOT_FOUND',
+      String(usageCalls[0]?.errorCode),
+    )
+  }
+
+  // ── 路径二：正常流程（跑到模型那一步就失败）→ 同样必须上报 ──
+  //   ★ 这里不追求流程成功（需要真模型），
+  //   只验证「**跑过了 run() 之后**」的路径也会上报。
+  {
+    const usageCalls: Record<string, unknown>[] = []
+    const fakeInvoke = (async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === 'record_usage') {
+        usageCalls.push(args ?? {})
+        return true
+      }
+      // ★ 模型请求一律失败（没有引擎在跑）→ 流程会失败，
+      //   但**失败也必须上报**（只报成功会低估消耗）。
+      return null
+    }) as never
+
+    const res = await runScenario({
+      scenarioId: 'resume-rewrite',
+      source: nodeScenarioSource(SCENARIOS_ROOT),
+      invoke: fakeInvoke,
+      input: { target_role: '后端开发工程师' },
+      grantedPaths: [],
+      endpoint: { baseUrl: 'http://127.0.0.1:8399', apiKey: 'k', port: 8399 },
+    })
+
+    check('★★ 正常运行路径：走到了失败分支（对照组）', res.ok === false, `ok=${res.ok}`)
+    check(
+      '★★★ 正常运行路径：失败也上报了用量统计',
+      usageCalls.length === 1,
+      `record_usage 被调用 ${usageCalls.length} 次`,
+    )
+    check(
+      '★★★ 正常运行路径：上报体里带了错误码',
+      typeof usageCalls[0]?.errorCode === 'string',
+      String(usageCalls[0]?.errorCode),
+    )
+  }
 }
 
 // ═════════════════════════════════════════════════════════════

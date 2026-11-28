@@ -8,9 +8,9 @@ import urllib.request
 
 PORT = 8219
 HOST = f"http://127.0.0.1:{PORT}"
-MODEL = "/Users/jung/Desktop/work/agent/qwen3.5-0.8b-q4km.gguf"
+MODEL = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "qwen3.5-0.8b-q4km.gguf")
 LLAMA = "/tmp/llamatest/llama-b12038/llama-server"
-ROOT = "/Users/jung/Desktop/work/agent/app/scenarios/resume-rewrite"
+ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "app", "scenarios", "resume-rewrite")
 _opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 RESUME_A = """张明远，男，1996年3月生，现居上海市浦东新区。

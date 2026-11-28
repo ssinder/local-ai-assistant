@@ -1,0 +1,27 @@
+{
+  "type": "object",
+  "properties": {
+    "结论": {
+      "type": "string",
+      "description": "这份表格说明了什么（一到三句话）。"
+    },
+    "发现": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "description": "一个具体发现（哪个数字说明了什么），必须引用表格里的真实数字。"
+      },
+      "description": "1 到 5 条发现，每条必须带具体数字。"
+    },
+    "注意": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "description": "数据里的异常或需要留意的地方（比如某列有缺失、某列看着不对）。没有就留空数组。"
+      },
+      "description": "0 到 3 条。"
+    }
+  },
+  "required": ["结论", "发现"],
+  "additionalProperties": false
+}

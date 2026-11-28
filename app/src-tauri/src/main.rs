@@ -21,6 +21,8 @@ fn main() {
             local_ai_assistant_lib::commands::detect_hardware,
             // ★★ 一键自动配置 —— 设备检测 + 模型自动选型的单一入口
             local_ai_assistant_lib::commands::autoconfigure,
+            // ★★ 应用内模型下载（第三十六轮）—— 唯一允许出网的命令，带白名单与强校验
+            local_ai_assistant_lib::commands::download_model,
             local_ai_assistant_lib::commands::list_models,
             local_ai_assistant_lib::commands::grant_directory,
             local_ai_assistant_lib::commands::revoke_directory,
@@ -33,6 +35,8 @@ fn main() {
             // ★★ 读二进制文件（第二十九轮新增）—— .docx（ZIP）必须走这条
             //   走 read_to_string 会把非法 UTF-8 字节替换成 U+FFFD，静默损坏文件
             local_ai_assistant_lib::commands::read_authorized_binary,
+            // ★★ 写二进制文件（第三十九轮）—— .docx 回写；与读走同一套授权边界
+            local_ai_assistant_lib::commands::write_authorized_binary,
             local_ai_assistant_lib::commands::start_sidecar,
             local_ai_assistant_lib::commands::stop_sidecar,
             local_ai_assistant_lib::commands::sidecar_status,
@@ -41,6 +45,10 @@ fn main() {
             //   llm_chat：把模型请求转发给 Rust 发（.no_proxy()，绕过系统代理）
             //   file_size：区分「文件是空的」与「文件不存在」
             local_ai_assistant_lib::commands::llm_chat,
+            // ★★ 流式推理（第四十轮）—— 让用户看到模型在逐字生成
+            //   与 llm_chat 同构（同样的回环 + .no_proxy() 不变量），
+            //   区别是逐块把 delta 推给前端。
+            local_ai_assistant_lib::commands::llm_chat_stream,
             local_ai_assistant_lib::commands::file_size,
             // ★★ 用量落盘（第二十七轮新增）—— 支撑「预算该配多少」的调参闭环
             //   record_usage：前端上报一次运行的**指标**（不含任何用户内容）

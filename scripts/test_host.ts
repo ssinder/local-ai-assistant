@@ -22,6 +22,7 @@
  */
 import { mkdir, readFile, readdir, stat, writeFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
 
 import {
   createNodeFileIO,
@@ -56,7 +57,16 @@ export function nodeFileIO() {
   return createNodeFileIO(nodeFs, { dirname })
 }
 
-/** ★ Node 版场景包来源（测试用） */
+/**
+ * ★ Node 版场景包来源（测试用）
+ *
+ * ★ `toFileUrl` 是动态 import 场景代码模块所必需的 ——
+ *   ESM 的 `import()` 不接受绝对路径，只接受 file:// URL。
+ */
 export function nodeScenarioSource(scenariosRoot: string) {
-  return createNodeScenarioSource(nodeFs, { resolve }, scenariosRoot)
+  return createNodeScenarioSource(
+    nodeFs,
+    { resolve, toFileUrl: (abs: string) => pathToFileURL(abs).href },
+    scenariosRoot,
+  )
 }

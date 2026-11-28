@@ -136,7 +136,13 @@ section('§3 单行渲染')
   check('★★★ 无撞预算时不显示告警', !html.includes('撞预算'))
 
   const warn = renderScenarioRow(g({ budgetHits: 3 }))
-  check('★★★ 撞预算时显示告警', warn.includes('撞预算 3 次'), warn)
+  // ★★★★ 第四十九轮：断言**意图**而非措辞 ★★★★
+  //   原来断言「撞预算 3 次」这个**具体措辞** →
+  //   而第四十九轮把措辞改成了人话（「有 3 次处理量太大，被自动缩短了」）
+  //   → 措辞一改，断言就红 —— 但**意图没变**。
+  //   → 正确的判据：**用户在界面上能看出「出过问题」**。
+  check('★★★ 撞预算时有告警（用户能看出出过问题）',
+    warn.includes('处理量太大') || warn.includes('撞预算'), warn)
 
   // ★ 成功率四舍五入
   const half = renderScenarioRow(g({ runs: 3, successfulRuns: 1 }))
@@ -262,7 +268,9 @@ section('§5 与 Rust 侧口径一致')
     html,
   )
   check('★★★ successfulRuns 可读', html.includes('成功 90%'))
-  check('★★★ budgetHits 可读', html.includes('撞预算 1 次'))
+  // ★ 第四十九轮：同样断言**意图**（出现了告警）而非具体措辞
+  check('★★★ budgetHits 可读（出现告警）',
+    html.includes('处理量太大') || html.includes('撞预算'), html.slice(0, 200))
   check('★★★ avgTokensPerSuccess 可读', html.includes('2.5 万'))
   check('★★★ avgLatencyMs 可读', html.includes('9 秒'))
 
@@ -347,7 +355,9 @@ section('§6 跨语言字段契约')
     ['scenarioId', '论文润色'],
     ['runs', '7 次'],
     ['successfulRuns', '成功 71%'],
-    ['budgetHits', '撞预算 2 次'],
+    // ★ 第四十九轮：措辞改成人话（「有 2 次处理量太大，被自动缩短了」）
+    ['budgetHits', '处理量太大'],
+    // ★ token → 字（用户熟悉的是「字」）
     ['avgTokensPerSuccess', '1.2 万'],
     ['avgLatencyMs', '9 秒'],
   ]

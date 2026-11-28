@@ -81,6 +81,25 @@ section('§1 静态契约：前端源码里的接线')
 
 const mainSrc = readFileSync(join(APP_SRC, 'main.ts'), 'utf8')
 const bridgeSrc = readFileSync(join(APP_SRC, 'orchestrator/scenario-bridge.ts'), 'utf8')
+// ★ 第四十三轮：渲染器源码（前端通用渲染器）
+const renderSrc = readFileSync(join(APP_SRC, 'ui/scenario-render.ts'), 'utf8')
+// ★ 控制器（声明驱动的场景界面）
+const controllerSrc = readFileSync(join(APP_SRC, 'ui/scenario-controller.ts'), 'utf8')
+// ★ 第四十四轮：文件卡片（file 类型的输入改由它渲染）
+const fileCardSrc = readFileSync(join(APP_SRC, 'ui/file-card.ts'), 'utf8')
+
+/**
+ * ★ 剥掉源码里的注释 —— 只留代码
+ *
+ * ★★★ 为什么断言前要剥注释：
+ *   注释里提到旧字段名是**必要的**（解释「为什么改成这样」）。
+ *   → 连注释一起断言 = 逼人删掉解释性注释 = 损害可读性。
+ */
+function stripComments(src: string): string {
+  return src
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/^\s*\/\/.*$/gm, '')
+}
 const hostSrc = readFileSync(join(APP_SRC, 'orchestrator/host.ts'), 'utf8')
 const runnerSrc = readFileSync(join(APP_SRC, 'orchestrator/runner.ts'), 'utf8')
 const toolsSrc = readFileSync(join(APP_SRC, 'orchestrator/tools.ts'), 'utf8')
@@ -161,15 +180,37 @@ section('§1a 多场景接线契约（第二十八轮新增）')
 {
   const htmlSrc = readFileSync(join(APP_SRC, 'index.html'), 'utf8')
 
+  // ★★★★★ 第四十三轮：场景清单改为**从场景包 manifest 读** ★★★★★
+  //
+  // ★★★ 为什么改这里（而不是删掉这些断言）：
+  //   这些断言的**意图**是「多场景接线的正确形态」——
+  //   ① 场景清单集中在一处（不是散落在 if/else）
+  //   ② 每个场景都有独立的输入面板与必填项判断
+  //   ③ 切换场景时清掉上一次的��果
+  //   → **意图依然成立**，只是「实现机制」从「前端硬编码表」变成了
+  //     「场景包声明 + 通用渲染器」。
+  //
+  //   ★★★ 而第四十二轮的审计发现，正是「机制变了、断言没变」——
+  //     旧断言把「前端有一张写死的场景表」当成了目标，
+  //     于是新架构（更通用的那个）反而「不通过」。
+  //   → 这正是铁律「断言写意图而非实现细节」的一个反例：
+  //     断言写得**太具体**，架构进步反而会被判为失败。
+  //
+  //   → 现在断言的是**意图在新机制下的等价物**：
+  //     ① 清单来自场景包（manifest-driven）
+  //     ② 每个场景的输入控件由声明渲染（检查 manifest 与渲染器）
   check(
-    '★★ 场景清单集中在一张表里（不是散落在 if/else）',
-    mainSrc.includes('const SCENARIOS: ScenarioUiConfig[]'),
-    'main.ts 里找不到场景清单表',
+    '★★ 场景清单来自场景包 manifest（不是前端硬编码）',
+    mainSrc.includes('applyScenarioManifests') &&
+      mainSrc.includes('listScenarios'),
+    'main.ts 里找不到「从 manifest 读场景清单」的逻辑',
   )
   check(
-    '★★ 场景表里登记了 paper-polish',
-    mainSrc.includes("id: 'paper-polish'"),
-    '场景表里没有论文润色',
+    '★★ 前端不再硬编码场景 id（否则加场景要改前端）',
+    !['resume-rewrite', 'paper-polish', 'contract-review'].some(
+      (id) => stripComments(mainSrc).includes(`'${id}'`),
+    ),
+    'main.ts 的代码里又出现了硬编码的场景 id',
   )
   check(
     '★★ 执行器按场景 id 分发（不是写死 resume-rewrite）',
@@ -195,24 +236,37 @@ section('§1a 多场景接线契约（第二十八轮新增）')
   //
   // → 改成断言「函数存在 + 按 id 分发」+「每个场景的输入控件都在 HTML 里」。
   check(
-    '★★ 必填项判断按场景走',
+    '★★ 必填项判断按场景走（由声明算出，不是 if/else）',
     mainSrc.includes('function scenarioReady()') &&
-      // ★ 按场景 id 分发的证据：多个场景 id 出现在判断里
-      /currentScenarioId\(\)|id === 'paper-polish'|id === 'contract-review'/.test(mainSrc),
+      // ★ 新机制的证据：必填项由**声明**算出
+      mainSrc.includes('scenarioController?.ready()'),
     '按钮可用性没有按场景区分',
   )
-  // ★ 每个接入界面的场景，HTML 里都要有它的面板与输入控件
-  for (const [scenarioId, controlId] of [
-    ['resume-rewrite', 'in-resume-path'],
-    ['paper-polish', 'in-paper-path'],
-    ['contract-review', 'in-contract-path'],
-  ] as const) {
+  // ★ 每个接入界面的场景，**输入控件由声明渲染**（第四十三轮）
+  //
+  //   → 不再检查 HTML 里的固定 id（那已经是过去式），
+  //     而是检查「声明里有文件输入」+「渲染器会把它画出来」。
+  for (const scenarioId of ['resume-rewrite', 'paper-polish', 'contract-review']) {
+    const manifestSrc = readFileSync(
+      join(APP_SRC, '..', 'scenarios', scenarioId, 'manifest.yaml'),
+      'utf8',
+    )
     check(
-      `★★ 场景「${scenarioId}」在界面里有输入控件`,
-      htmlSrc.includes(`id="panel-${scenarioId}"`) && htmlSrc.includes(`id="${controlId}"`),
-      `HTML 里找不到 panel-${scenarioId} 或 ${controlId}`,
+      `★★ 场景「${scenarioId}」声明了文件输入（界面会自动渲染）`,
+      /type:\s*file/.test(manifestSrc),
+      `${scenarioId}/manifest.yaml 里没有 type: file 的输入声明`,
     )
   }
+  check(
+    // ★ 第四十四轮：file 类型的输入改由**文件卡片**渲染（不再是只读输入框）
+    //   → 意图不变：「文件型输入必须有一个能选文件的地方」
+    //   → 文件卡片在**另一个文件**里（file-card.ts），所以两处都要查。
+    '★★ 渲染器会把 file 类型的输入画成文件选择控件',
+    renderSrc.includes("kind === 'file'") &&
+      renderSrc.includes('renderFileCard') &&
+      fileCardSrc.includes('btn-pick'),
+    '渲染器里没有文件选择控件的实现',
+  )
   check(
     '★★ 切换场景时清掉上一次的结果与进度',
     mainSrc.includes('function switchScenario') &&
@@ -220,20 +274,22 @@ section('§1a 多场景接线契约（第二十八轮新增）')
     '切换场景后还留着上一次的进度 —— 用户会以为新场景也跑过了',
   )
   check(
-    '★★ 界面上有场景切换器',
-    htmlSrc.includes('scenario-tabs') && htmlSrc.includes('data-scenario="paper-polish"'),
-    'index.html 里没有场景切换按钮',
+    '★★ 界面上有场景切换器（tab 由声明生成）',
+    htmlSrc.includes('scenario-tabs') && renderSrc.includes('data-scenario='),
+    'index.html 里没有场景切换容器，或渲染器不生成 tab',
   )
   check(
-    '★★ 论文润色有独立的输入面板',
-    htmlSrc.includes('id="panel-paper-polish"') &&
-      htmlSrc.includes('id="in-paper-path"'),
-    '论文润色没有自己的文件选择',
+    '★★ 论文润色声明了独立的文件输入',
+    /type:\s*file/.test(
+      readFileSync(join(APP_SRC, '..', 'scenarios', 'paper-polish', 'manifest.yaml'), 'utf8'),
+    ),
+    '论文润色没有声明自己的文件输入',
   )
   check(
-    '★★★ 论文润色面板说清了「不会改什么」（护栏对用户可见）',
-    htmlSrc.includes('不会做什么') && htmlSrc.includes('不改你的论点'),
-    '界面没告诉用户哪些内容不会被改 —— 用户不敢用',
+    '★★★ 论文润色说清了「不会改什么」（护栏对用户可见）',
+    readFileSync(join(APP_SRC, '..', 'scenarios', 'paper-polish', 'manifest.yaml'), 'utf8')
+      .includes('不改你的论点'),
+    '场景声明里没告诉用户哪些内容不会被改 —— 用户不敢用',
   )
   check(
     '★★ 论文场景的步骤有中文名（不是英文 step id）',
@@ -253,7 +309,22 @@ section('§1b 反向契约：orchestrator 不能依赖 node 内置模块')
     const src = readFileSync(join(APP_SRC, 'orchestrator', f), 'utf8')
     // ★ 只查**顶层** import（行首的 import ... from 'node:...'）
     //   注释里的示例不算。
-    if (/^import\s+[^;]*from\s+'node:/m.test(src)) {
+    //
+    // ★★★★ 第四十二轮修正：正则必须是**行内**的 ★★★★
+    //   原写法 `/^import\s+[^;]*from\s+'node:/m` 里的 `[^;]*` **会跨行匹配**
+    //   （`[^;]` 只排除分号，不排除换行）→
+    //   一段多行 import 之后，如果后面某行的**注释**里出现 `from 'node:...'`
+    //   （例如「刻意不直接 `import from 'node:fs/promises'`」这类说明文字），
+    //   整个片段都会被误判成 node: import → **假红**。
+    //
+    //   → 拆成**两个**正则，各管一种写法：
+    //     ① 单行：`import ... from 'node:...'`（`[^\n]*` 不跨行）
+    //     ② 多行：`import {` … `} from 'node:...'`（用 `[\s\S]*?` 非贪婪匹配，
+    //        并**限制在 200 字符内** —— import 块不会那么长）
+    //     → 两个都排除注释里的误报：② 要求整段里没有 `//` 行注释起始。
+    const singleLine = /^import\s+[^\n]*from\s+'node:/m
+    const multiLine = /^import\s*\{[\s\S]{0,200}?\}\s*from\s+'node:/m
+    if (singleLine.test(src) || multiLine.test(src)) {
       offenders.push(f)
     }
   }
@@ -313,7 +384,34 @@ section('§2b 行为契约：模型请求走 invoke（绕开系统代理）')
 
   check('★ 模型请求走 invoke 的 llm_chat', calls[0] === 'llm_chat', calls[0])
   check('★ 响应原样返回', (res as never as { choices: unknown[] }).choices.length === 1)
-  check('★ 传输层声明了超时', transport.timeoutMs === 120_000, String(transport.timeoutMs))
+
+  // ★★★★ 第四十轮：断言**不变式**，不硬编码具体数字
+  //
+  //   改前断言 `=== 120_000`，改后 transport 是 180_000 —— 测试红了。
+  //   ★ 但硬编码数字本身就是脆弱的：它把「某个值」当成契约，
+  //     而真正的契约是「**前端超时必须与 Rust 侧一致**」。
+  //
+  //   → 现在从 Rust 源码里读出 reqwest 的超时秒数，
+  //     断言 transport 的毫秒值与它一致。
+  //   → 以后谁改了 Rust 侧的超时而忘了改前端，这条测试会立刻红。
+  const rustSrc = readFileSync(
+    join(ROOT, 'app/src-tauri/src/commands.rs'),
+    'utf8',
+  )
+  const rustTimeouts = [...rustSrc.matchAll(/from_secs\((\d+)\)/g)].map((m) =>
+    Number(m[1]),
+  )
+  const rustTimeoutSec = rustTimeouts.length > 0 ? rustTimeouts[0] : 0
+  check(
+    '★ Rust 侧确实配置了 reqwest 超时',
+    rustTimeoutSec > 0,
+    `读到 ${rustTimeouts.join(', ')}`,
+  )
+  check(
+    '★ 前端传输层超时与 Rust 侧一致（前后端不能各判各的超时）',
+    transport.timeoutMs === rustTimeoutSec * 1000,
+    `前端 ${String(transport.timeoutMs)}ms vs Rust ${rustTimeoutSec}s`,
+  )
 }
 
 section('§2c 行为契约：Tauri 场景源按 scenarios/<id>/<路径> 定位')
@@ -500,7 +598,12 @@ section('§5 两个宿主实现遵守同一套接口')
     const bin = await io2.readBinary!('/tmp/a.docx')
     check('★★★ Tauri 的二进制读取走 invoke（落在 Rust 授权检查内）',
       calls.includes('read_authorized_binary'), calls.join(','))
-    check('★★ Tauri 的二进制读取能拿到字节', bin.length === 6, `实际 ${bin.length}`)
+    // ★★★ 第三十九轮修正：'UEsDBA==' 编码的是 4 字节（PK\x03\x04），不是 6 ——
+    //   旧断言写 6 是因为 base64ToBytes 不处理 padding、多解出 2 个 0xFF 垃圾字节。
+    //   ★ 那是个真 bug：.docx 读路径会给非 3 倍数长度的文件尾部加垃圾。
+    //   现在 padding 已正确扣除，断言改为真实值。
+    check('★★ Tauri 的二进制读取能拿到字节（无 padding 垃圾）', bin.length === 4 && bin[0] === 0x50 && bin[3] === 0x04,
+      `长度 ${bin.length}，首字节 ${bin[0]}`)
   }
 
   const nodeSource = createNodeScenarioSource(nodeFs, { resolve: pathResolve }, SCENARIOS_ROOT)
@@ -598,6 +701,288 @@ section('§7 产品运行时的文件访问必须经 Rust 授权检查')
       mainRs.includes('commands::pick_file'),
   )
 }
+
+// ─────────────────────────────────────────────────────────────
+// §8 模块可达性 —— 防「死模块进 npm test 无人察觉」（第三十四轮新增）
+// ─────────────────────────────────────────────────────────────
+
+section('§8 模块可达性：每个 orchestrator 模块都必须被产品路径用上')
+
+/**
+ * ★★★ 为什么需要这一节：
+ *   第三十四轮审计发现 trace.ts 完整实现、21 项测试全绿、挂进 npm test，
+ *   但产品代码里零引用 —— 用户根本用不到。
+ *   这正是本项目反复踩的「就绪 ≠ 接线」坑，只是从场景升级成了整个模块。
+ *   → 光看「测试绿不绿」发现不了，必须静态断言「模块是否可达」。
+ */
+
+/** 从 main.ts 出发，沿相对 import 做 BFS，返回所有可达的 .ts 文件（绝对路径） */
+/**
+ * ★ 从入口出发，沿相对 import 做 BFS，返回所有可达的 .ts 文件（绝对路径）
+ *
+ * ★★★★ 第五十轮新增：**区分「运行时可达」与「仅类型可达」** ★★★★
+ *
+ * ★★★ 为什么必须区分（实测踩到）：
+ *   原来的判据把 `import type { X } from './y.ts'` 也算作可达 ——
+ *   于是 `session-context.ts`（它被 `types.ts` 用 `export type` 重新导出）
+ *   被判为「产品路径到得了」→
+ *   → 但**功能**（SessionManager / projectionFromDecl）其实可能完全没接线，
+ *     只有**类型**被用到。
+ *   → 守卫因此**失守**：一个只有类型可达的模块，看起来是「接好了」。
+ *
+ * ★★★ 后果（守卫失守 = 僵尸码）：
+ *   「只被测试用、产品里没人用」的模块照样是绿的 ——
+ *   而这正是本节存在的理由（第三十四轮的教训）。
+ *
+ * ★★ 判据的形态：
+ *   - `import ... from './x.ts'`（**没有** `type` 关键字）→ 运行时可达
+ *   - `import type ... from './x.ts'` → 仅类型可达
+ *   - `export type { X } from './x.ts'` → 仅类型可达
+ */
+function reachableFrom(entry: string): Set<string> {
+  const runtime = new Set<string>()
+  const queue = [entry]
+
+  while (queue.length > 0) {
+    const file = queue.shift()!
+    if (runtime.has(file)) continue
+    let src: string
+    try {
+      src = readFileSync(file, 'utf8')
+    } catch {
+      continue
+    }
+    runtime.add(file)
+
+    // ★ **只**匹配「运行时 import」——
+    //   `import type {...} from './x.ts'` 与
+    //   `export type {...} from './x.ts'` **不算**运行时可达。
+    //
+    //   ★ 为什么用「负向断言」而不是分两个正则：
+    //     分两个正则时，类型 import 会先被运行时正则捞到
+    //     （`import type` 里的 `import` 后面不是 `type` 就匹配不上，
+    //     但 `export type { X } from` 里的 `export` 后面也不是 `type`…）
+    //     → 分正则很容易在边界上出错。
+    //   → 用「import/export 后面**不能**紧跟 type」一个正则搞定。
+    const re =
+      /(?<![/\w])(?:import|export)(?!\s+type\b)[^'"]*?from\s*['"](\.[^'"]+)['"]/g
+    let m: RegExpExecArray | null
+    while ((m = re.exec(src)) !== null) {
+      let spec = m[1]!
+      if (!spec.endsWith('.ts')) spec += '.ts'
+      const abs = resolve(file, '..', spec)
+      if (!runtime.has(abs)) queue.push(abs)
+    }
+  }
+  return runtime
+}
+
+const orchestratorDir = join(APP_SRC, 'orchestrator')
+const allModules = readdirSync(orchestratorDir).filter((f) => f.endsWith('.ts'))
+const reachable = reachableFrom(join(APP_SRC, 'main.ts'))
+
+// ★ 纯类型/契约模块：允许不被执行路径 import（它们只提供类型或被测试用）
+const TYPE_ONLY_MODULES = new Set(['types.ts'])
+
+const deadModules = allModules.filter(
+  (m) => !TYPE_ONLY_MODULES.has(m) && !reachable.has(join(orchestratorDir, m)),
+)
+check(
+  '★★ 没有「只被测试用、产品里没人引用」的 orchestrator 模块',
+  deadModules.length === 0,
+  `死模块：${deadModules.join(', ')} —— 实现了但产品路径到不了，等于没做`,
+)
+
+// ★ trace 专项接线断言（比泛泛的可达性更严格：要真的产出、真的呈现）
+check(
+  '★★ 桥接层收集运行轨迹（import TraceCollector）',
+  bridgeSrc.includes('TraceCollector') && bridgeSrc.includes('collector.push('),
+  'trace 没接进执行链 —— 又是一个「建好没接线」',
+)
+check(
+  '★★ 桥接层把轨迹交给调用方（onTrace）',
+  bridgeSrc.includes('onTrace') && bridgeSrc.includes('collector.finish('),
+)
+check(
+  '★★ main.ts 消费轨迹并渲染诊断（onTrace + 诊断面板）',
+  mainSrc.includes('onTrace:') &&
+    mainSrc.includes('renderDiagnosticPanel(') &&
+    htmlSrc.includes('id="scenario-diagnostic"'),
+  '轨迹产出了但没界面入口 —— 用户看不到等于没有',
+)
+
+// ★★★ 第三十五轮新增的两条界面契约（都是「面向小白」的具体兑现）
+check(
+  '★★ 合同场景的步骤也有中文名（不留英文 id 给用户）',
+  bridgeSrc.includes('read_contract:') &&
+    bridgeSrc.includes('judge_risk:') &&
+    bridgeSrc.includes('deep_review:'),
+  '审合同时进度列表会出现 read_contract 这类英文 id',
+)
+check(
+  '★★ 没模型时给下载引导（不是一句「放到模型文件夹」）',
+  mainSrc.includes('renderModelEmptyHint(') &&
+    reachable.has(join(APP_SRC, 'orchestrator/model-guide.ts')),
+  '首次体验第一卡点：用户手上没有模型，界面没说去哪下、下哪个',
+)
+check(
+  // ★ 第四十三轮：标题改由**控制器的 render()** 设置（不再在 switchScenario 里单独设）
+  '★★ 场景卡片标题跟随场景（不写死「开始改写」）',
+  controllerSrc.includes("'#scenario-card-title'") &&
+    htmlSrc.includes('id="scenario-card-title"'),
+  '切到审合同还顶着「开始改写」标题',
+)
+
+// ★★★ 第三十六轮：应用内模型下载的接线与能力边界
+const downloaderRs = readFileSync(join(ROOT, 'app/src-tauri/src/downloader.rs'), 'utf8')
+const commandRs = readFileSync(join(ROOT, 'app/src-tauri/src/commands.rs'), 'utf8')
+const mainRsSrc = readFileSync(join(ROOT, 'app/src-tauri/src/main.rs'), 'utf8')
+check(
+  '★★ 下载命令已注册到 invoke_handler',
+  mainRsSrc.includes('commands::download_model'),
+  '前端调不到下载命令',
+)
+check(
+  '★★ 能力最小化：下载命令不接受 repo/file（防通用 fetch 代理）',
+  /pub async fn download_model\([^)]*\)/.test(commandRs) &&
+    !/pub async fn download_model\([^)]*repo:/.test(commandRs) &&
+    !/pub async fn download_model\([^)]*file:/.test(commandRs),
+  '下载命令若接受任意 repo/file，就可能被当通用出网代理',
+)
+check(
+  '★★ 下载走强校验（SHA-256 + 严格 206 + 独占锁）',
+  downloaderRs.includes('verify_sha256') &&
+    downloaderRs.includes('parse_content_range') &&
+    downloaderRs.includes('DownloadLock'),
+  '缺任何一项都可能让用户拿到「大小对但内容损坏」的模型',
+)
+// ★ 下载按钮/进度容器是动态生成的（在 model-download.ts 里），
+//   所以断言的是生成函数 + main.ts 的事件委托，而不是 index.html 静态标签。
+const modelDownloadSrc = readFileSync(join(ROOT, 'app/src/orchestrator/model-download.ts'), 'utf8')
+// ★★★ 第三十九轮：.docx 回写闭环
+const toolsSrcForWrite = readFileSync(join(APP_SRC, 'orchestrator/tools.ts'), 'utf8')
+const hostSrcForWrite = readFileSync(join(APP_SRC, 'orchestrator/host.ts'), 'utf8')
+const paperManifest = readFileSync(join(ROOT, 'app/scenarios/paper-polish/manifest.yaml'), 'utf8')
+check(
+  '★★ export_docx 工具已注册且 manifest 有对应步骤',
+  toolsSrcForWrite.includes('export_docx: exportDocxTool') &&
+    paperManifest.includes('tool: export_docx') &&
+    paperManifest.includes('output.docxPath'),
+  '回写功能没接到场景 = 用户拿不到 Word 结果',
+)
+check(
+  '★★ 二进制写通道两端都实现（Node + Tauri）',
+  hostSrcForWrite.includes('writeBinary?(') &&
+    hostSrcForWrite.includes("invoke<number>('write_authorized_binary'") &&
+    mainRsSrc.includes('commands::write_authorized_binary') &&
+    readFileSync(join(ROOT, 'app/src-tauri/src/permission.rs'), 'utf8').includes('pub fn write_binary'),
+  '写通道缺一端 = 要么测试能跑产品不能跑，要么反之',
+)
+check(
+  '★★ 主流程派生了 .docx 输出路径',
+  mainSrc.includes('docxOutputFile') && mainSrc.includes('docxPath'),
+  '派生不出路径 = manifest 的 {{output.docxPath}} 是空串',
+)
+
+// ★★★ 第三十八轮：.docx 输入推广到合同/简历
+const toolsSrcForDocx = readFileSync(join(APP_SRC, 'orchestrator/tools.ts'), 'utf8')
+for (const scenario of ['resume-rewrite', 'contract-review', 'paper-polish']) {
+  const mf = readFileSync(join(ROOT, `app/scenarios/${scenario}/manifest.yaml`), 'utf8')
+  check(
+    `★★ ${scenario} 声明接受 .docx`,
+    mf.includes('.docx'),
+    '用户拿 Word 文件来，界面 accept 不认，会被理解成「不支持我的文件」',
+  )
+}
+// ★ 两条分流路径必须分别断言（本轮反向验证抓到：只数出现次数会被另一处命中）
+const readFileBody = toolsSrcForDocx.slice(
+  toolsSrcForDocx.indexOf('export const readFileTool'),
+  toolsSrcForDocx.indexOf('export const readFileTool') + 3000,
+)
+const splitContractBody = toolsSrcForDocx.slice(
+  toolsSrcForDocx.indexOf('export const splitContractTool'),
+  toolsSrcForDocx.indexOf('export const splitContractTool') + 2500,
+)
+check(
+  // ★ 第四十七轮：判据从「源码里出现 endsWith('.docx')」改成「**按扩展名分流**」
+  //   —— 扩展名判定已统一到 `paths.ts::extname`（唯一真相源），
+  //     而断言还焊在旧写法上 → **实现进步了，守卫反而红了**。
+  //   → 断言**意图**：两条路径都判 .docx、都走 readDocxAsText。
+  //
+  // ★★★★★ 第五十轮再修正：断言也不能焊在**具体写法**上 ★★★★★
+  //   我把 `extname(path) === '.docx'` 提取成了 `fileExt === '.docx'`
+  //   （更清晰，因为要分流三种格式）→ 守卫又红了。
+  //   → 判据改为「**这段代码里出现了 .docx 的扩展名判定，且调用了 readDocxAsText**」
+  //     —— 不关心它叫什么变量、用什么写法。
+  '★★ readFileTool 与 splitContractTool 都按扩展名分流（不猜二进制）',
+  (readFileBody.includes("'.docx'") && readFileBody.includes('readDocxAsText')) &&
+    (splitContractBody.includes("'.docx'") && splitContractBody.includes('readDocxAsText')),
+  '只有一条分流路径 = 简历或合同其中一个仍会把 .docx 当文本读坏',
+)
+check(
+  // ★★★★★ 第五十轮新增：.csv 也必须走**专用解析路径**（不能当纯文本读）★★★★★
+  //   ★ 理由：引号内的逗号会破坏结构 + Excel 的 GBK 编码会读成乱码。
+  //   → 与 .docx 同族的「静默损坏」问题。
+  '★★ readFileTool 按扩展名分流 .csv（引号/编码不会静默损坏）',
+  readFileBody.includes("'.csv'") && readFileBody.includes('readCsvAsText'),
+  'CSV 当纯文本读 → 引号内的逗号会错位、GBK 会乱码',
+)
+check(
+  // ★ 同一个守卫的另一半：split_contract 也要能读 CSV
+  '★★ splitContractTool 按扩展名分流 .csv',
+  splitContractBody.includes("'.csv'") && splitContractBody.includes('readCsvAsText'),
+)
+check(
+  // ★★★★★ 第五十轮：.pdf 也必须走**专用解析路径** ★★★★★
+  //   ★ 理由与 .docx / .csv 同族：
+  //     PDF 是**二进制**（当纯文本读全是乱码）
+  //     + 需要解压流与字体编码映射
+  //     + 有**三种形态**（有文本层/扫描件/矢量图），后两种必为空
+  //   → 走专用路径才能做「无文本层时明确拒绝」。
+  '★★ readFileTool 按扩展名分流 .pdf（二进制 + 无文本层降级）',
+  readFileBody.includes("'.pdf'") && readFileBody.includes('readPdfAsText'),
+  'PDF 当纯文本读 → 乱码；且扫描件会静默产出空白',
+)
+check(
+  '★★ splitContractTool 按扩展名分流 .pdf',
+  splitContractBody.includes("'.pdf'") && splitContractBody.includes('readPdfAsText'),
+)
+
+// ★★★ 第三十七轮：引擎启动进度接线
+const sidecarRs = readFileSync(join(ROOT, 'app/src-tauri/src/sidecar.rs'), 'utf8')
+// ★ 断言要覆盖「每个关键阶段都有推送」，而不是只检查某一种写法 ——
+//   否则删掉其中一处 send 仍会被另一处命中（假绿，本轮反向验证抓到过）。
+check(
+  '★★ 引擎启动各阶段都推真实进度（不是静态文案）',
+  sidecarRs.includes('EngineStartProgress') &&
+    sidecarRs.includes('emit_progress(progress, "preparing"') &&
+    sidecarRs.includes('正在把模型加载进内存') &&
+    sidecarRs.includes('emit_progress(progress, "ready"') &&
+    sidecarRs.includes('emit_progress(progress, "failed"') &&
+    sidecarRs.includes('wait_healthy(cfg.port, std::time::Duration::from_secs(60), progress)'),
+  '用户点「开始使用」后仍会干等十几秒，以为卡死',
+)
+check(
+  '★★ 前端消费引擎进度（Channel + 不编百分比）',
+  mainSrc.includes('new Channel<EngineStartProgressShape>()') &&
+    mainSrc.includes('progress,') &&
+    reachable.has(join(APP_SRC, 'orchestrator/engine-start-view.ts')),
+  '进度产出了但界面不显示，等于没做',
+)
+check(
+  '★★ 进度文案不编造百分比（诚实反馈）',
+  readFileSync(join(ROOT, 'scripts/test_engine_start_view.ts'), 'utf8')
+    .includes('不编造百分比'),
+)
+
+check(
+  '★★ 前端接线：下载按钮 + 进度 + 隐私开关翻转',
+  mainSrc.includes('downloadRecommendedModel()') &&
+    mainSrc.includes("closest('#btn-download-model')") &&
+    mainSrc.includes('buildOfflineBoundary(true)') &&
+    modelDownloadSrc.includes('id="download-progress"'),
+  '下载功能没接到界面，或隐私承诺没跟着更新',
+)
 
 // ─────────────────────────────────────────────────────────────
 

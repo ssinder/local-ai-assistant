@@ -1,0 +1,25 @@
+id: _demo-invoice
+name: 演示场景（自带工具）
+version: "1.0"
+description: 平台化验证用 —— 演示场景包自带工具
+privacy: local-only
+triggers:
+  - 演示
+tools:
+  - name: split_lines
+    module: tools/split.ts
+    export: splitLinesTool
+    network: none
+steps:
+  - id: split
+    type: script
+    tool: split_lines
+    args:
+      text: "第一行\n第二行\n\n第三行"
+    output: lines
+  - id: summarize
+    type: llm
+    system: 你是一个助手
+    prompt_ref: _shared/prompts/no-fabrication.tmpl
+    schema_ref: _shared/schemas/risk-item.json
+    maxTokens: 512

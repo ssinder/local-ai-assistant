@@ -1,0 +1,39 @@
+# ★ 场景契约 —— 「我期望什么」的声明
+#
+# ★ 这个场景是**框架通用性的第二个靶子**（第五十轮）：
+#   code-explain 撞的是「输入形态（代码）+ 产出形态（纯文本）」，
+#   table-analyze 撞的是**另一个新边界**：
+#     ★ **产出形态的「双轨」** —— 程序算的**精确统计**
+#       与模型写的**自然语言解读**并存于同一个产出里。
+#     ★ **工具自己读文件**（因为统计需要结构化，
+#       而 read_file 返回的是给模型看的扁平文本）
+#     ★ **业务规则跨字段校验数字**（结论里的数字必须在表里）
+#
+# ★ 通用契约套件自动遍历所有场景包并验证这里的声明。
+#   → 加一个新场景的测试成本 = 写这一个文件。
+
+expect:
+  # 顶层步骤数（读+算 → 解读 → 导出）
+  steps: 3
+
+  outputs:
+    - name: analysis
+      kind: text
+      preview: true
+      file: true
+
+  inputs:
+    - name: file
+      type: file
+      required: true
+
+  usesForeach: false
+  hasBusinessRules: true
+  # ★ 不声明 guardMode ——
+  #   内容守恒护栏住在 **foreach** 里（逐项处理时），
+  #   而本场景是**单个 LLM 步骤**，压根不走那条护栏 → 没有可声明的模式。
+  #   ★ 与 translate / code-explain 的区别：
+  #     那两个是 foreach → 需要 `guardMode: none`（显式关闭）。
+  #   ★ 声明一个「不存在的模式」= 空承诺。
+  #
+  # guardMode: none      ← 不写这一行

@@ -5,12 +5,19 @@
 """
 import os, sys, threading, urllib.request, time, hashlib
 
-PROXY = "http://127.0.0.1:7897"
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"
 
+# ★ 代理一律读环境变量，不写死到某台机器的 clash 端口。
+#   未设置时 ProxyHandler({}) 会让 urllib 走系统默认（直连或系统代理），
+#   外部用户在干净机器上不会因为某个不存在的本地代理端口而全线失败。
+PROXY = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy") \
+        or os.environ.get("HTTP_PROXY") or os.environ.get("http_proxy") or ""
+
 def opener():
-    return urllib.request.build_opener(
-        urllib.request.ProxyHandler({"http": PROXY, "https": PROXY}))
+    if PROXY:
+        return urllib.request.build_opener(
+            urllib.request.ProxyHandler({"http": PROXY, "https": PROXY}))
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 def head_size(url):
     req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": UA})

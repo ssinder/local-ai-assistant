@@ -395,7 +395,9 @@ section('模型卡：下载体积 vs 运行内存')
   //
   //   用户看到「2.74 GB」会自然推断「跑起来就吃 2.74GB 内存」，
   //   于是下载 8GB 模型到 8GB 电脑上 → 直接卡死。
-  check('内存需求有值时给出文案', buildMemoryHint(3.5) === '运行约需 3.5 GB 内存', buildMemoryHint(3.5))
+  // ★ 第四十九轮：措辞改成「要留 3.5 GB 内存给它」（去掉「运行约需」这个术语）
+  //   ★ 数字必须保留 —— 这是第十四轮的安全提示（下载前必须知道要留多少内存）
+  check('内存需求有值时给出文案', buildMemoryHint(3.5) === '要留 3.5 GB 内存给它', buildMemoryHint(3.5))
   check('内存需求为 undefined 时不显示', buildMemoryHint(undefined) === '')
   check('内存需求为 NaN 时不显示', buildMemoryHint(Number.NaN) === '')
   check('内存需求为 Infinity 时不显示', buildMemoryHint(Number.POSITIVE_INFINITY) === '')

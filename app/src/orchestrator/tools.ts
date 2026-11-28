@@ -48,6 +48,7 @@ import {
   type AcceptanceOptions,
 } from './preflight.ts'
 import { extractProducedText, type ScriptTool, type ScriptToolContext } from './runner.ts'
+import { extname } from './paths.ts'
 import { isAbsolute, isWithin, resolve } from './paths.ts'
 import { splitContract, scanContractRules } from './contract-tools.ts'
 // ★ 论文润色（第二十八轮新增）
@@ -69,7 +70,24 @@ import { describePaperStats } from './paper-tool-adapters.ts'
 //   docx-tools.ts 是**纯函数层**（字节 → 段落），不做任何 IO；
 //   而这里的宿主封装要做 IO（读二进制）→ 两者职责不同。
 //   → 与「领域纯函数 / 宿主封装」的既有分层一致。
-import { ensureDocxParser, parseDocx } from './docx-tools.ts'
+import {
+  ensureDocxParser, parseDocx, rewriteDocxParagraphs, getFflate,
+} from './docx-tools.ts'
+// ★ .csv 支持（第五十轮新增）
+//
+// ★★★ 为什么 csv 解析器是**独立文件**：
+//   与 docx 同构 —— 纯函数层（字节 → 表格），不做任何 IO；
+//   宿主封装（tools.ts）做 IO（读二进制 + 预检）。
+//   → 分层一致，且纯函数层可脱离文件系统测试。
+import { decodeCsvBytes, parseCsv } from './csv-tools.ts'
+// ★ .pdf 支持（第五十轮新增）
+//
+// ★★★ 为什么 PDF 也要走**专用路径**：
+//   PDF 是**二进制**（当纯文本读全是乱码），
+//   且需要解压流 + 字体编码映射 —— 与 .docx 同族的「静默损坏」问题。
+//   ★★ 而且 PDF 有**三种形态**（有文本层/扫描件/矢量图），
+//     后两种提取必为空 → 必须**明确拒绝**，不能静默产出空白。
+import { extractPdfText } from './pdf-tools.ts'
 import { buildChangeRecords, renderChangeReport, type PaperParagraph } from './paper-tools.ts'
 
 /**
@@ -94,6 +112,38 @@ export function isPathGranted(
   const abs = resolve(target)
   return grantedPaths.some((g) => isWithin(abs, resolve(g)))
 }
+
+/**
+ * ★★★ 符号链接逃逸 —— TS 侧**无法**完全防住（第四十八轮实机实测）★★★
+ *
+ * ## 症状
+ *
+ * 授权 `/tmp/granted`，里面放一个指向别处的**符号链接** `link -> /tmp/real`
+ * → 读 `/tmp/granted/link/secret.txt`
+ * → `resolve()` 只做**词法**归一化，**不解析符号链接**
+ * → 判定「在授权目录内」→ **放行** → 读到授权范围外的文件。
+ *
+ * ## ★★ 为什么 TS 侧修不了
+ *
+ * ★ 这个模块（`paths.ts` / `tools.ts`）**必须能在浏览器里跑**
+ *   （Web 预览模式、`mock-preview.ts`、前端测试都用它）
+ *   → 而浏览器**没有 `realpath`** → 拿不到真实路径。
+ * ★ 而 Tauri 的 WebView 里 `node:fs` 也不可用。
+ *
+ * ## ★★★ 所以真正的防线在哪
+ *
+ * ★★★ **在 Rust 侧**：`permission.rs::is_granted` 现在会把路径
+ *   **解析成真实路径**（`canonicalize`）再判定 ——
+ *   符号链接指向哪里，就按**哪里**判授权。
+ *   ★ 而产品路径的每次读写**必然**经过它：
+ *   `createTauriFileIO.read` → `invoke('read_authorized_file')` → `perms.check()`
+ *
+ * → 所以 **TS 侧只是纵深防御的第二道**，不是唯一防线。
+ *   Node 宿主（测试/预览）不构成安全边界 —— 它跑在开发机上，
+ *   真正的边界是 Rust 侧（见 `permission.rs` 的文件头注释）。
+ */
+export const SYMLINK_ESCAPE_NOTE =
+  '符号链接逃逸由 Rust 侧 permission.rs 兜住（canonicalize 后判定）'
 
 /** 路径穿越检测 —— 即使 resolve 之后仍在授权目录内，也要挡 ../ 写法 */
 function hasTraversal(p: string): boolean {
@@ -156,7 +206,23 @@ export const readFileTool: ScriptTool = async (args, ctx) => {
     )
   }
 
-  const raw = await io.read(abs)
+  // ★★★ 第三十八轮：按扩展名分流取原始文本 ——
+  //   .docx 是 ZIP 二进制，用 io.read（utf8）会把非法字节替换成 U+FFFD，
+  //   文件被**静默损坏**，随后解析必然失败，而错误看着像「文件坏了」。
+  //   按扩展名分流是确定的；两条路径拿到的都是纯文本，后面所有预检完全共用。
+  // ★ 第四十五轮：.docx 路径也传 maxChars —— 原来 .docx **完全忽略**截断上限
+  // ★ 第五十轮：新增 .csv 分支 —— 引号内逗号会破坏结构 + GBK 编码会乱码
+  // ★ 用 `extname` 统一判定（第四十七轮）——
+  //   手写 endsWith 与 `paths.ts::extname` 是**两条判据**，必然漂移
+  const fileExt = extname(path)
+  const raw =
+    fileExt === '.docx'
+      ? await readDocxAsText(path, ctx, maxChars)
+      : fileExt === '.csv'
+        ? await readCsvAsText(path, ctx, maxChars)
+        : fileExt === '.pdf'
+          ? await readPdfAsText(path, ctx, maxChars)
+          : await io.read(abs)
 
   // ★ 截断本身是对的（不然撑爆 ctx），但**截断后继续跑**就会让模型
   //   只看到半份简历，然后认真编出后半段 —— 这正是「凭空编造」的成因。
@@ -216,6 +282,28 @@ export const readFileTool: ScriptTool = async (args, ctx) => {
       `输入内容检查未通过: ${abs}\n` +
       verdict.issues.map((i) => `  - ${i.message}`).join('\n') +
       `\n  → 已中止，未把有问题的内容交给模型。`,
+    )
+  }
+
+  // ★★★★★ 第四十五轮：把**预检警告**上报给用户（原来被丢弃）★★★★★
+  //
+  //   ★★★ 为什么这是必须修的：
+  //     `preflightInput` 会产出两类 issue：
+  //       - `level: 'error'`  → 内容不合格 → 中止（这条一直生效）
+  //       - `level: 'warning'` → 「可能选错文件」→ **原来被完全丢弃**
+  //     → 场景作者配了 `expectKeywords`（如「工作」「教育」「项目」），
+  //       以为有检查，实际**零效果**。
+  //     → 用户把 README 喂给简历改写，界面**一声不吭**，
+  //       流程照跑，产出一份基于错误文件的「简历改写结果」。
+  //
+  //   ★★ 注意：警告**不阻断** —— 它是「提示」，不是「拒绝」。
+  //     关键词没命中不代表一定是错文件（用户可能有正当理由）。
+  //   → 通过 `ctx.onProgress` 上报 → 用户在进度列表里能看见。
+  const warnings = verdict.issues.filter((i) => i.level !== 'error')
+  if (warnings.length > 0 && ctx.onProgress) {
+    ctx.onProgress(
+      `文件可能选错了：${warnings.map((i) => i.message).join('；')}`,
+      '内容预检给了警告（不影响继续处理，但请确认文件是不是选对了）',
     )
   }
 
@@ -323,12 +411,289 @@ export const writeFileTool: ScriptTool = async (args, ctx) => {
  *   → 在工具内部调 readFileTool（**复用**，不是复制），
  *     这样输入预检（空文件/乱码/截断）这条防线自动生效。
  */
+/**
+ * ★★★ 读取 .docx 为纯文本（第三十八轮）—— 合同/简历复用。
+ *
+ * ★ 与 splitPaperTool 的 docx 路径同一套原语、同一套错误文案：
+ *   授权检查（assertReadable）→ 可选能力检查 → 空文件检查 → 二进制解析 → 段落拼文本。
+ *   ★ 按扩展名分流是确定的 —— 绝不「读进来再猜是不是二进制」，猜错就是静默损坏。
+ */
+export async function readDocxAsText(
+  path: string,
+  ctx: ScriptToolContext,
+  maxChars?: number,
+): Promise<string> {
+  const abs = assertReadable(path, ctx)
+
+  if (!ctx.io.readBinary) {
+    throw new Error(
+      `当前环境不支持读取 Word 文件: ${abs}\n` +
+      `  → 这个功能需要应用的完整版本（命令行预览版不支持二进制文件）。\n` +
+      `  → 你可以：① 在 Word 里「另存为 → 纯文本（.txt）」后再试；\n` +
+      `     ② 重新安装完整版本。`,
+    )
+  }
+
+  const bytes = await ctx.io.size(abs)
+  if (bytes === 0) {
+    throw new Error(
+      `Word 文件是空的: ${abs}\n` +
+      `  → 空文件会让后面每一步都「合法地」处理空内容，` +
+      `最后得到一份格式完美但什么都没有的结果。请换一个非空文件。`,
+    )
+  }
+
+  await ensureDocxParser()
+  const docxParas = parseDocx(await ctx.io.readBinary(abs))
+  if (docxParas.length === 0) {
+    throw new Error(
+      `Word 文件里没有可解析的段落: ${abs}\n` +
+      `  → 请确认这是真正的 Word 文档（.docx），不是改了扩展名的其他文件。`,
+    )
+  }
+  // ★ 段间用空行分隔，保持与 .txt 路径一致的语义（splitContract 靠换行识别条款）
+  const text = docxParas.map((p) => p.body).filter(Boolean).join('\n\n')
+
+  // ★★★★★ 第四十五轮：.docx 路径**也要做内容预检** ★★★★★
+  //
+  //   ★★★ 原来这里**整段预检被绕过**：
+  //     `readFileTool`（.txt 路径）会调 `preflightInput`，
+  //     而 .docx 走的是 `readDocxAsText` —— **从不调用**。
+  //     → 于是对 .docx 输入，`preflight` 里配的一切**全部失效**：
+  //       minChars（内容太短）不查、expectKeywords（选错文件）不查、
+  //       乱码/截断不查。
+  //     → 而 .docx 是**用户最常用的输入**（论文、简历、合同都是 Word）。
+  //     → 这是「一条路径有检查、另一条没有」的经典漏洞。
+  //
+  //   ★★ 为什么不能直接复用 `readFileTool` 的逻辑：
+  //     它的输入是「读到的文本」，而这里拿到的是「解析出的段落」——
+  //     两者语义相同（都是正文），所以**应当走同一道检查**。
+  const verdict = preflightInput(
+    { text, source: `Word 文件 ${abs}`, fileName: abs },
+    ctx.preflight ?? {},
+  )
+  if (!verdict.ok) {
+    throw new Error(
+      `输入内容检查未通过: ${abs}\n` +
+      verdict.issues.map((i) => `  - ${i.message}`).join('\n') +
+      `\n  → 已中止，未把有问题的内容交给模型。`,
+    )
+  }
+  const warnings = verdict.issues.filter((i) => i.level !== 'error')
+  if (warnings.length > 0 && ctx.onProgress) {
+    ctx.onProgress(
+      `Word 文件可能选错了：${warnings.map((i) => i.message).join('；')}`,
+      '内容预检给了警告（不影响继续处理，但请确认文件是不是选对了）',
+    )
+  }
+
+  // ★★★ maxChars 现在**对 .docx 也生效** ★★★
+  //   原来 .docx 路径**完全忽略** maxChars →
+  //   一份 50 万字的 .docx 会**整个塞进内存**并逐段调用模型。
+  const limit = typeof maxChars === 'number' && maxChars > 0 ? maxChars : undefined
+  if (limit !== undefined && text.length > limit) {
+    return text.slice(0, limit)
+  }
+  return text
+}
+
+/**
+ * ★★★★★ 读取 .csv 为**扁平文本**（第五十轮新增）★★★★★
+ *
+ * ★★★ 与 `readDocxAsText` **完全同构** —— 同样的三件事：
+ *   ① 授权检查（`assertReadable`）
+ *   ② **内容预检**（`preflightInput`）—— 这一条是第四十五轮的血泪教训：
+ *      「一条路径有检查、另一条没有 = 漏洞」→
+ *      `.docx` 整段预检曾被绕过（`readDocxAsText` 从不调 `preflightInput`）。
+ *      → **CSV 路径必须一开始就带上预检**，不重复那个错误。
+ *   ③ maxChars 截断
+ *
+ * ★★ 为什么 CSV 要专门一条路径（不能当纯文本读）：
+ *   ① 引号内的逗号会破坏结构（`"北京,朝阳"` 是一个字段）
+ *   ② Excel 中文 Windows 导出的 CSV 是 **GBK** → 按 UTF-8 读是乱码
+ *   → 这与 `.docx`「ZIP 当文本读会静默损坏」是**同一族**问题。
+ *
+ * ★★ 输出的是**扁平文本**（`列名：值，列名：值`）——
+ *   而不是原始 CSV —— 因为下游（模型、护栏、预检）都按「正文」处理，
+ *   原始 CSV 的逗号分隔对模型没有意义。
+ */
+export async function readCsvAsText(
+  path: string,
+  ctx: ScriptToolContext,
+  maxChars?: number,
+): Promise<string> {
+  const abs = assertReadable(path, ctx)
+
+  if (!ctx.io.readBinary) {
+    throw new Error(
+      `当前环境不支持读取 CSV 文件: ${abs}\n` +
+      `  → 这个功能需要应用的完整版本（命令行预览版不支持二进制文件）。\n` +
+      `  → 你可以：在 Excel 里「另存为 → CSV UTF-8（逗号分隔）」后再试。`,
+    )
+  }
+
+  const bytes = await ctx.io.size(abs)
+  if (bytes === 0) {
+    throw new Error(
+      `CSV 文件是空的: ${abs}\n` +
+      `  → 空文件会让后面每一步都「合法地」处理空内容，` +
+      `最后得到一份格式完美但什么都没有的结果。请换一个非空文件。`,
+    )
+  }
+
+  // ★ 编码探测（GBK / UTF-8 / UTF-8 BOM）
+  const { text: decoded, encoding } = decodeCsvBytes(
+    await ctx.io.readBinary(abs),
+  )
+  const table = parseCsv(decoded)
+
+  if (table.rows.length === 0) {
+    throw new Error(
+      `CSV 文件里没有可用的数据行: ${abs}\n` +
+      `  → 请确认这是真正的表格文件（.csv），不是改了扩展名的其他文件。\n` +
+      `  → 如果是 Excel 另存的，请选「CSV UTF-8（逗号分隔）」而不是「CSV（逗号分隔）」。`,
+    )
+  }
+
+  // ★★ 结构问题要**如实报告**，不静默丢数据
+  if (table.warnings.length > 0 && ctx.onProgress) {
+    ctx.onProgress(
+      `表格有些地方对不齐：${table.warnings.join('；')}`,
+      '已按表头对齐处理，多的值也保留着',
+    )
+  }
+
+  // ★★ 编码提示（GBK 是「能读但用户可能预期 UTF-8」的情况）
+  if (encoding === 'gbk' && ctx.onProgress) {
+    ctx.onProgress(
+      `这个 CSV 用的是老式中文编码（GBK），已经正确读出来了`,
+      '如果内容看起来不对，在 Excel 里另存为「CSV UTF-8」会更好',
+    )
+  }
+
+  // ★★★★★ 内容预检（**不能被绕过** —— 第四十五轮的教训）★★★★★
+  const verdict = preflightInput(
+    { text: table.text, source: `CSV 文件 ${abs}`, fileName: abs },
+    ctx.preflight ?? {},
+  )
+  if (!verdict.ok) {
+    throw new Error(
+      `输入内容检查未通过: ${abs}\n` +
+      verdict.issues.map((i) => `  - ${i.message}`).join('\n') +
+      `\n  → 已中止，未把有问题的内容交给模型。`,
+    )
+  }
+  const warnings = verdict.issues.filter((i) => i.level !== 'error')
+  if (warnings.length > 0 && ctx.onProgress) {
+    ctx.onProgress(
+      `CSV 文件可能选错了：${warnings.map((i) => i.message).join('；')}`,
+      '内容预检给了警告（不影响继续处理，但请确认文件是不是选对了）',
+    )
+  }
+
+  // ★ maxChars 对 CSV 也生效（与 .docx 一致）
+  const limit = typeof maxChars === 'number' && maxChars > 0 ? maxChars : undefined
+  if (limit !== undefined && table.text.length > limit) {
+    return table.text.slice(0, limit)
+  }
+  return table.text
+}
+
+/**
+ * ★★★★★ 读取 .pdf 为**正文**（第五十轮新增）★★★★★
+ *
+ * ★★★ 与 `readDocxAsText` / `readCsvAsText` **完全同构**：
+ *   ① 授权检查（`assertReadable`）
+ *   ② **内容预检**（`preflightInput`）—— 不能重复 `.docx` 那个「整段绕过」的漏洞
+ *   ③ maxChars 截断
+ *
+ * ★★ 失败形态**分类**（第四十九轮的纪律）：
+ *   「不是 PDF」/「有密码」/「损坏」/「没有文字层」——
+ *   给用户的建议完全不同 → 用 `PdfExtractionError.kind` 区分。
+ *
+ * ★★ 为什么 PDF 必须走专用路径：
+ *   PDF 是**二进制**（当纯文本读全是乱码），
+ *   且需要解压流 + 字体编码映射 —— 与 `.docx` 同族。
+ */
+export async function readPdfAsText(
+  path: string,
+  ctx: ScriptToolContext,
+  maxChars?: number,
+): Promise<string> {
+  const abs = assertReadable(path, ctx)
+
+  if (!ctx.io.readBinary) {
+    throw new Error(
+      `当前环境不支持读取 PDF 文件: ${abs}\n` +
+      `  → 这个功能需要应用的完整版本（命令行预览版不支持二进制文件）。\n` +
+      `  → 你可以：在别的软件里把 PDF 另存为 .docx 或 .txt 后再试。`,
+    )
+  }
+
+  const bytes = await ctx.io.size(abs)
+  if (bytes === 0) {
+    throw new Error(
+      `PDF 文件是空的: ${abs}\n` +
+      `  → 空文件会让后面每一步都「合法地」处理空内容，` +
+      `最后得到一份格式完美但什么都没有的结果。请换一个非空文件。`,
+    )
+  }
+
+  // ★ pdfjs 的加载是**惰性**的 —— 只用文本文件时完全不会加载它
+  const doc = await extractPdfText(await ctx.io.readBinary(abs))
+
+  // ★ 数据问题如实报告（不静默）
+  if (doc.warnings.length > 0 && ctx.onProgress) {
+    ctx.onProgress(
+      `这个 PDF 有些地方要注意：${doc.warnings.join('；')}`,
+      '已按能读到的内容继续处理',
+    )
+  }
+
+  // ★★★★★ 内容预检（**不能被绕过** —— 第四十五轮的教训）★★★★★
+  const verdict = preflightInput(
+    { text: doc.text, source: `PDF 文件 ${abs}`, fileName: abs },
+    ctx.preflight ?? {},
+  )
+  if (!verdict.ok) {
+    throw new Error(
+      `输入内容检查未通过: ${abs}\n` +
+      verdict.issues.map((i) => `  - ${i.message}`).join('\n') +
+      `\n  → 已中止，未把有问题的内容交给模型。`,
+    )
+  }
+  const warnings = verdict.issues.filter((i) => i.level !== 'error')
+  if (warnings.length > 0 && ctx.onProgress) {
+    ctx.onProgress(
+      `PDF 文件可能选错了：${warnings.map((i) => i.message).join('；')}`,
+      '内容预检给了警告（不影响继续处理，但请确认文件是不是选对了）',
+    )
+  }
+
+  // ★ maxChars 对 PDF 也生效（与 .docx / .csv 一致）
+  const limit = typeof maxChars === 'number' && maxChars > 0 ? maxChars : undefined
+  if (limit !== undefined && doc.text.length > limit) {
+    return doc.text.slice(0, limit)
+  }
+  return doc.text
+}
+
 export const splitContractTool: ScriptTool = async (args, ctx) => {
   const path = String(args['path'] ?? '')
   const maxChars = Number(args['maxChars'] ?? 40000)
 
-  // ★ 复用 readFileTool —— 输入预检（空/乱码/截断）全部继承
-  const text = await readFileTool({ path, maxChars }, ctx)
+  // ★★★ 按扩展名分流（第三十八轮）—— .txt/.md 走文本路径，.docx 走二进制解析
+  //   两条路径产出同一种东西（纯文本），下游 splitContract 零改动。
+  // ★ 第五十轮：新增 .csv 分支（引号/编码不能当纯文本读）
+  const splitExt = extname(path)
+  const text =
+    splitExt === '.docx'
+      ? await readDocxAsText(path, ctx, maxChars)
+      : splitExt === '.csv'
+        ? await readCsvAsText(path, ctx, maxChars)
+        : splitExt === '.pdf'
+          ? await readPdfAsText(path, ctx, maxChars)
+          : await readFileTool({ path, maxChars }, ctx)
   if (typeof text !== 'string') {
     throw new Error(`读取合同文件失败：${path}`)
   }
@@ -489,7 +854,7 @@ export const splitPaperTool: ScriptTool = async (args, ctx) => {
   //
   // ★★ 为什么不用「读进来再猜是不是二进制」：
   //   猜错了就是静默损坏。**按扩展名分流是确定的**。
-  const isDocx = path.toLowerCase().endsWith('.docx')
+  const isDocx = extname(path) === '.docx'
   let paragraphs: PaperParagraph[] = []
   let sourceLabel = path
 
@@ -772,6 +1137,79 @@ export const buildChangeReportTool: ScriptTool = async (args) => {
 }
 
 /**
+ * ★★★★ 把润色结果回写到原 .docx（第三十九轮）—— 保留全部格式。
+ *
+ * ★ 为什么是「定点替换」而不是「生成新 docx」：
+ *   用户的论文里有样式、编号、页眉页脚、图片、参考文献域……
+ *   生成新 docx 会全部丢失。这里只改 word/document.xml 里正文段落的文字，
+ *   其余 ZIP 成员与所有样式标签一个字节都不动。
+ *
+ * ★ 段落对齐：用 buildChangeRecords 得到的 records（与报告、聚合同一套逻辑），
+ *   按 index 定位——不依赖模型自报的序号（那些不可信）。
+ *
+ * ★ 只回写**正文段落**（records 本来就只含 body）；标题/参考文献/表格段落原样保留。
+ */
+export const exportDocxTool: ScriptTool = async (args, ctx) => {
+  const source = String(args['source'] ?? '')
+  const path = String(args['path'] ?? '')
+  const paragraphs = args['paragraphs']
+  const polished = args['polished']
+
+  if (!Array.isArray(paragraphs) || !Array.isArray(polished)) {
+    throw new Error(
+      `export_docx 需要 paragraphs 与 polished 参数，收到的是 ${typeof paragraphs} / ${typeof polished}`,
+    )
+  }
+  if (!ctx.io.readBinary || !ctx.io.writeBinary) {
+    throw new Error(
+      '当前环境不支持读写 Word 文件（需要完整版本）。\n' +
+      '  → 你可以：① 用界面里的「润论文」场景，它会生成文本润色稿；\n' +
+      '     ② 或把润色稿手动贴回 Word。',
+    )
+  }
+
+  // ★★ 输入不是 .docx 时优雅跳过（manifest 不支持条件步骤）——
+  //   .txt 输入的用户不该看到「回写失败」，也不该凭空多出一个假 Word。
+  if (extname(source) !== '.docx') {
+    ctx.onProgress?.('输入不是 Word 文件，跳过 .docx 回写（文本润色稿已正常导出）')
+    return { skipped: true, reason: 'source is not .docx' }
+  }
+
+  // ★ 授权检查（读源文件 + 写目标文件都走 assertReadable 同一套语义）
+  const absSource = assertReadable(source, ctx)
+  const absTarget = assertReadable(path, ctx)
+  const original = await ctx.io.readBinary(absSource)
+
+  // ★ 与报告/聚合完全同一套对齐逻辑（复用，不重写）
+  const records = buildChangeRecords(paragraphs as PaperParagraph[], polished)
+  const replacements: Record<number, string> = {}
+  for (const r of records) {
+    // ★ 只回写「确实有变化且非空」的段落 —— 绝不把空结果写进用户文档
+    if (r.changed && r.polished.length > 0) replacements[r.index] = r.polished
+  }
+  if (Object.keys(replacements).length === 0) {
+    throw new Error(
+      '没有任何段落产生有效润色，拒绝生成 Word 文件。\n' +
+      '  → 这可能是模型输出异常或原文为空；此时原样复制一份 Word 没有意义。',
+    )
+  }
+
+  const deps = await getFflate()
+  const out = rewriteDocxParagraphs(original, replacements, deps)
+  const written = await ctx.io.writeBinary(absTarget, out)
+
+  ctx.onProgress?.(
+    `已回写 ${Object.keys(replacements).length} 段到 Word 文件`,
+    `${written} 字节`,
+  )
+  return {
+    path: absTarget,
+    bytes: written,
+    paragraphsRewritten: Object.keys(replacements).length,
+  }
+}
+
+/**
  * ★★★ 标准工具注册表 —— manifest 里的 tool 名对应这里的键
  *
  * ★ 第十九轮的关键变化：**工具本身不再绑定任何 IO 实现**。
@@ -806,4 +1244,6 @@ export const BUILTIN_TOOLS: Record<string, ScriptTool> = {
   split_paper: splitPaperTool,
   assemble_paper: assemblePaperTool,
   build_change_report: buildChangeReportTool,
+  // ★★★ 第三十九轮：把润色结果回写原 .docx（保留格式）
+  export_docx: exportDocxTool,
 }

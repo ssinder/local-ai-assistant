@@ -5,10 +5,21 @@
 //!   它不是安全边界 —— 真正的边界在这个 Rust 模块里。
 //!   风险登记册 R13 记的就是这件事。
 //!
-//! 三道检查（缺一不可）：
+//! 四道检查（缺一不可）：
 //!   1. 绝对路径     —— 相对路径依赖 CWD，工作目录一变语义就变
 //!   2. 路径穿越     —— 拒绝 `..` 片段
 //!   3. 授权目录     —— 目标必须落在用户授权的目录树内
+//!   4. 符号链接     —— ★★ 第四十八轮实机测试补上（第四十八轮）
+//!
+//! ★★★ 第 4 条是**实机测试抓出来的漏洞**：
+//!   前三道检查都只做**词法**判定 ——
+//!   而授权目录里放一个指向别处的**符号链接**，
+//!   就能读到授权范围**之外**的文件。
+//!   → 实测：授权 `/tmp/granted`，里面放 `link -> /tmp/real`，
+//!     读 `/tmp/granted/link/secret.txt` → **读到了授权外的文件内容**。
+//!   → 授权边界形同虚设。
+//!   → 修法：判定前把路径**解析成真实路径**（`canonicalize`），
+//!     符号链接指向哪里，就按**哪里**判授权。
 //!
 //! ★★ 第 3 条的边界处理非常容易写错：
 //!   朴素的字符串前缀比较会把 `/Users/foo/bar2` 判成在 `/Users/foo/bar` 内。
@@ -35,7 +46,13 @@ impl Permissions {
     ///   如果这里强制要求存在，用户就没法授权「新建」的位置。
     ///   真正执行时由 read_file / write_file 负责创建与报错。
     pub fn grant(&mut self, dir: &Path) -> Result<(), String> {
-        let canon = normalize(dir);
+        // ★★★★ 第四十八轮：授权目录也存**真实路径** ★★★★
+        //   ★ 为什么必须：
+        //     macOS 上 `/tmp` 本身是 `/private/tmp` 的符号链接 →
+        //     授权时存词法路径 `/tmp/x`，而读取时目标解析成 `/private/tmp/x`
+        //     → `starts_with` 失败 → **所有文件都被拒绝**。
+        //   → 两边都用真实路径 → 判定才一致。
+        let canon = canonicalize_best_effort(&normalize(dir));
         if !canon.is_absolute() {
             return Err(format!("授权路径必须是绝对路径: {}", canon.display()));
         }
@@ -63,7 +80,26 @@ impl Permissions {
     /// （这是 Rust 标准库帮我们避开的坑；TS 侧得自己写。）
     pub fn is_granted(&self, target: &Path) -> bool {
         let t = normalize(target);
-        self.granted.iter().any(|root| t.starts_with(root))
+        // ★★★★ 第四十八轮：先解析**真实路径**，再判授权 ★★★★
+        //   符号链接指向哪里，就按**哪里**判授权 ——
+        //   否则授权目录里的 symlink 就是一条通向外部的「后门」。
+        //
+        //   ★ 为什么不能只判词法路径：
+        //     `normalize()` 消掉 `.` / `..`，但**不解析符号链接** →
+        //     `/授权目录/link/secret.txt` 词法上在授权目录内，
+        //     实际指向 `/别处/secret.txt`。
+        //
+        //   ★ `canonicalize` 对**不存在的路径**会失败 ——
+        //     而写入场景的目标文件常常还没建。
+        //   → 失败时退回词法判定（写入场景由父目录的真实路径来把关）。
+        //
+        // ★★★ 注意：**没有词法兜底** —— 兜底就是漏洞本身：
+        //   符号链接的真实路径在授权外，而词法路径在授权内 →
+        //   兜底会让它**通过** → 逃逸。
+        //   → 词法路径只用于**报错信息**与**相对路径解析**，
+        //     授权判定**只看真实路径**。
+        let real = canonicalize_best_effort(&t);
+        self.granted.iter().any(|root| real.starts_with(root))
     }
 
     /// ★ 完整校验 —— 不通过则返回带可操作提示的错误
@@ -132,6 +168,40 @@ pub fn normalize(p: &Path) -> PathBuf {
     out
 }
 
+/// ★ 尽力解析真实路径（符号链接 → 真实目标）
+///
+/// ★ `canonicalize` 对不存在的路径会失败 → 那就退回**父目录**的真实路径
+///   + 文件名（写入场景：目标文件还没建，但父目录是存在的）。
+fn canonicalize_best_effort(p: &Path) -> PathBuf {
+    if let Ok(c) = p.canonicalize() {
+        return c;
+    }
+    // ★ 逐级向上：找到**第一个存在的祖先**，解析它，再把剩下的段接回去。
+    //   为什么不能只退一级：
+    //     macOS 上 `/tmp` 本身是 `/private/tmp` 的符号链接 →
+    //     授权 `/tmp/x`（不存在）时，只退一级得到 `/tmp` 的真实路径 `/private/tmp`
+    //     → 接上 `x` → `/private/tmp/x` ✓
+    //     但如果只退一级且父目录也不存在，就会漏掉更上层的符号链接。
+    let mut suffix: Vec<&std::ffi::OsStr> = Vec::new();
+    let mut cur = p;
+    loop {
+        let (parent, name) = match (cur.parent(), cur.file_name()) {
+            (Some(parent), Some(name)) => (parent, name),
+            _ => break,
+        };
+        suffix.push(name);
+        if let Ok(c) = parent.canonicalize() {
+            let mut out = c;
+            for s in suffix.iter().rev() {
+                out.push(s);
+            }
+            return out;
+        }
+        cur = parent;
+    }
+    p.to_path_buf()
+}
+
 /// 读文件（受权限约束）
 ///
 /// 返回 (内容, 是否被截断)
@@ -197,12 +267,141 @@ pub fn write_file(
     Ok(content.len())
 }
 
+/// ★ 写二进制文件（第三十九轮）—— .docx 回写专用通道
+///
+/// ★ 与 write_file 完全同一套授权边界（perms.check）+ 自动建目录 +
+///   read-after-write 校验，只是字节比较而非字符串。
+///   ★ 不能复用 write_file：内容转 String 会把非法 UTF-8 换成 U+FFFD，
+///     那正是 .docx（ZIP）被静默损坏的根因。
+pub fn write_binary(
+    perms: &Permissions,
+    path: &Path,
+    bytes: &[u8],
+) -> Result<usize, String> {
+    let canon = perms.check(path)?;
+    if let Some(parent) = canon.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("创建目录失败 {}: {}", parent.display(), e))?;
+    }
+    std::fs::write(&canon, bytes)
+        .map_err(|e| format!("写入文件失败 {}: {}", canon.display(), e))?;
+
+    // read-after-write（字节级）
+    let back = std::fs::read(&canon)
+        .map_err(|e| format!("写入后回读失败 {}: {}", canon.display(), e))?;
+    if back != bytes {
+        return Err(format!(
+            "写入后回读校验不匹配: {}\n  期望 {} 字节，实际读回 {} 字节。\n  → 可能是磁盘空间不足或被安全软件拦截。",
+            canon.display(), bytes.len(), back.len()
+        ));
+    }
+    Ok(bytes.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn p(s: &str) -> PathBuf {
         PathBuf::from(s)
+    }
+
+    #[test]
+    fn write_binary_preserves_bytes_and_checks_authorization() {
+        // ★ 二进制必须逐字节往返（UTF-8 不可解码的字节也不能被改）
+        let dir = tempfile::tempdir().unwrap();
+        let mut perms = Permissions::new();
+        perms.grant(dir.path()).unwrap();
+
+        let target = dir.path().join("out.docx");
+        let bytes: Vec<u8> = vec![0x50, 0x4b, 0x03, 0x04, 0xff, 0x00, 0x80, 0xfe];
+        let n = write_binary(&perms, &target, &bytes).unwrap();
+        assert_eq!(n, bytes.len());
+        assert_eq!(std::fs::read(&target).unwrap(), bytes, "字节必须完全一致");
+
+        // ★ 未授权路径必须被拒（与 write_file 同一道闸）
+        let outside = std::env::temp_dir().join("permission-write-binary-outside.docx");
+        let _ = std::fs::remove_file(&outside);
+        assert!(write_binary(&perms, &outside, b"x").is_err());
+    }
+
+    /// ★★★★ 实机测试（第四十八轮）：符号链接能不能绕过授权 ★★★★
+    ///
+    /// ★ 为什么这个测试重要：
+    ///   `normalize()` 只做**词法**归一化（消掉 `.` / `..`），
+    ///   **不解析符号链接** → 授权目录里放一个指向别处的 symlink，
+    ///   就能读到授权范围**之外**的文件。
+    ///   → 而这个项目的产品承诺是「你的文件只在这台电脑上处理」，
+    ///     授权目录是**安全边界**。
+    #[test]
+    fn symlink_inside_grant_does_not_escape() {
+        // 造一个「授权目录」和一个「目录外的真实文件」
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret.txt");
+        std::fs::write(&secret, "SECRET").unwrap();
+
+        let granted = tempfile::tempdir().unwrap();
+        // 在授权目录里放一个指向外部的符号链接
+        #[cfg(unix)]
+        {
+            let link = granted.path().join("link");
+            std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+
+            let mut perms = Permissions::new();
+            perms.grant(granted.path()).unwrap();
+
+            // 通过链接访问外部文件
+            let escape = link.join("secret.txt");
+            let res = read_file(&perms, &escape, 20_000);
+
+            // ★ 判据：要么直接拒绝，要么**读到的是链接本身的目标**
+            //   但**不能**把授权范围外的文件内容原样返回。
+            match res {
+                Err(_) => { /* 拒绝 = 正确 */ }
+                Ok((content, _)) => {
+                    assert!(
+                        !content.contains("SECRET"),
+                        "★ 符号链接逃逸了授权边界！读到内容: {}",
+                        content
+                    );
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (outside, secret, granted);
+        }
+    }
+
+    /// ★★★★ 第四十八轮：修复符号链接洞后，**不能引入误拒** ★★★★
+    ///
+    /// ★ 这条测试守护的是一个真实的副作用：
+    ///   把授权判定改成「只看真实路径」之后，
+    ///   macOS 上 `/tmp`（本身是 `/private/tmp` 的符号链接）这类路径
+    ///   如果处理不当 → **所有文件都被拒绝** → 产品直接不可用。
+    ///   → 所以要断言「正常路径仍然能读」。
+    #[test]
+    fn real_world_paths_still_work_after_symlink_fix() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut perms = Permissions::new();
+        perms.grant(dir.path()).unwrap();
+
+        let f = dir.path().join("a.txt");
+        std::fs::write(&f, "hello").unwrap();
+
+        // ① 直接读
+        let (content, truncated) = read_file(&perms, &f, 20_000).unwrap();
+        assert_eq!(content, "hello");
+        assert!(!truncated);
+
+        // ② 带 `.` 的路径
+        let dotted = dir.path().join(".").join("a.txt");
+        assert!(read_file(&perms, &dotted, 20_000).is_ok(), "带 `.` 的路径应能读");
+
+        // ③ 写入新文件（目标还不存在）
+        let out = dir.path().join("new.txt");
+        write_file(&perms, &out, "x").unwrap();
+        assert!(out.exists(), "应能写出新文件");
     }
 
     #[test]

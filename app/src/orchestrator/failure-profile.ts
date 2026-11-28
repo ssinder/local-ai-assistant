@@ -84,6 +84,31 @@ const BACKOFF_BASE_MS = 200
 const BACKOFF_MAX_MS = 2000
 
 /**
+ * ★★★★ 超时判定 —— **唯一真相源**（第四十轮新增）
+ *
+ * ★ 为什么必须抽出来：
+ *   「这次失败是不是超时」这个判断，在项目里**至少有两处**要用：
+ *     ① `classifyFailure` —— 决定要不要退避重试
+ *     ② `runner.ts` 的最终错误码 —— 超时要给 `TIMEOUT` 而不是 `LLM_ERROR`
+ *   两处各写一份正则 → 迟早漂移
+ *   （漂移的后果：一个超时被标成「模型调用出错」，
+ *     而「模型调用出错」的建议是「检查模型服务」——
+ *     但超时真正的成因是「机器太慢 / 输入太长」，建议完全不同。）
+ *
+ * ★ 判定依据（全部小写匹配，覆盖中英文与 Rust 侧的文案）：
+ *   - `timeout` / `timed out` —— reqwest 与浏览器 fetch 的标准措辞
+ *   - `aborted` —— AbortController 主动中止（前端超时也会走这条路）
+ *   - `超时` —— Rust 侧的中文提示
+ */
+export function isTimeoutError(err: string | undefined | null): boolean {
+  const lower = (err ?? '').toLowerCase()
+  if (lower.includes('timeout') || lower.includes('timed out')) return true
+  if (lower.includes('aborted')) return true
+  if (lower.includes('超时')) return true
+  return false
+}
+
+/**
  * ★★★ 失败画像分类器
  *
  * @param opts.err 错误文案
@@ -175,7 +200,8 @@ export function classifyFailure(opts: {
   }
 
   // ★ 超时 —— 瞬时（模型加载中 / 机器慢），值得退避重试
-  if (lower.includes('timeout') || lower.includes('timed out') || lower.includes('aborted')) {
+  //   ★★ 复用 `isTimeoutError` —— 与 runner 的错误码判定同源（见该函数注释）
+  if (isTimeoutError(err)) {
     return {
       profile: 'transient',
       retryable: true,

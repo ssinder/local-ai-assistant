@@ -1,0 +1,19 @@
+{
+  "type": "object",
+  "properties": {
+    "解释": {
+      "type": "string",
+      "description": "用中文解释这段代码是干什么的。"
+    },
+    "关键点": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "description": "这段代码里一个值得注意的点（做了什么、为什么这么做、有什么坑）。"
+      },
+      "description": "1 到 4 条要点，每条一句话。"
+    }
+  },
+  "required": ["解释", "关键点"],
+  "additionalProperties": false
+}

@@ -1,0 +1,24 @@
+# ★ 场景契约 —— 「我期望什么」的声明
+#
+# ★ 通用契约套件自动遍历所有场景包并验证这里的声明。
+#   → 加一个新场景的测试成本 = 写这一个文件。
+
+expect:
+  # 步骤数（不含 foreach body 里的步骤）
+  # ★ 9 步 = 「读文件 → 规则扫描 → 收集待判定 → 分支
+  #   → 轻量审查路径（3 步）/ 深度审查路径（3 步）」
+  steps: 9
+
+  outputs:
+    - name: report
+      kind: json
+      preview: true
+      file: true
+
+  inputs:
+    - name: file
+      type: file
+      required: true
+
+  usesForeach: false
+  hasBusinessRules: true

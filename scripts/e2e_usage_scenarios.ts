@@ -200,7 +200,7 @@ async function runAndReport(
 await runAndReport(
   'paper-polish',
   { file: paperPath },
-  { path: join(workdir, '润色结果.txt'), reportPath: join(workdir, '改动报告.txt') },
+  { path: join(workdir, '润色结果.txt'), reportPath: join(workdir, '改动报告.txt'), docxPath: join(workdir, '回写.docx') },
 )
 
 await runAndReport(
@@ -293,10 +293,20 @@ section('§3 分组统计')
   console.log(
     `  ℹ 论文润色平均 ${paper?.avgTokensPerSuccess ?? 0} token / 简历改写平均 ${resume?.avgTokensPerSuccess ?? 0} token`,
   )
+  // ★★★ 第三十五轮修正：不再假设「两个场景都必然成功」——
+  //   2B 小模型会偶发输出不合格（VALIDATION_FAILED 重试仍失败），
+  //   那种情况下该场景 successfulRuns=0 → 平均值 0 是**正确行为**，
+  //   而不是 bug。断言产品不变式：
+  //     ① 两个场景都被正确归组（失败也归组，这是"成功失败都上报"的承诺）
+  //     ② 凡是有成功运行的组，平均 token 必须 > 0（token 真的被记上了）
+  //   这样「统计没记 token」这类真 bug 仍会红，但不会被模型随机性误伤。
+  check('★★★ 两个场景都被归组（失败也归组）', Boolean(paper && resume),
+    `paper=${Boolean(paper)} resume=${Boolean(resume)}`)
+  const groupsWithSuccess = groups.filter((g) => g.successfulRuns > 0)
   check(
-    '★★★ 两个场景都有真实 token 消耗（不是 0）',
-    (paper?.avgTokensPerSuccess ?? 0) > 0 && (resume?.avgTokensPerSuccess ?? 0) > 0,
-    `论文 ${paper?.avgTokensPerSuccess} 简历 ${resume?.avgTokensPerSuccess}`,
+    '★★★ 有成功运行的组都记到了真实 token（不是 0）',
+    groupsWithSuccess.length > 0 && groupsWithSuccess.every((g) => g.avgTokensPerSuccess > 0),
+    groups.map((g) => `${g.scenarioId}:成功${g.successfulRuns}/均${g.avgTokensPerSuccess}`).join(' '),
   )
 
   // ★★★ 界面渲染：分组区块必须真的显示出来

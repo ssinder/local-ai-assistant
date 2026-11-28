@@ -1,12 +1,15 @@
 # 测试指南 —— 怎么用这个产品
 
-> 版本：v1.0 ｜ 2026-11-11
+> 版本：v1.1 ｜ 2026-11-21
 > 面向：开发者本人 / 拿到安装包的其他测试者
 > 配套：[`development-plan.md`](./development-plan.md)（设计与实测数据）
 
 ---
 
 ## 0. 三分钟速览
+
+> 本文命令里的 `$PROJECT_ROOT` 指**你 clone 仓库后的根目录**（即含 `README.md` 的那一层）。
+> 首次使用前先执行一次：`export PROJECT_ROOT="$(pwd)"`（在仓库根目录里运行）。
 
 | 你想干什么 | 怎么做 |
 |---|---|
@@ -22,7 +25,8 @@
 ### 1.1 准备
 
 ```bash
-cd /Users/jung/Desktop/work/agent/app
+# 在项目根目录执行（下面用 $PROJECT_ROOT 指代它）
+cd "$PROJECT_ROOT/app"
 export PATH="$HOME/.cargo/bin:$PATH"
 npm run tauri dev
 ```
@@ -54,7 +58,7 @@ npm run tauri dev
 项目根目录已经放了 6 个实测模型，**直接选项目根目录即可**：
 
 ```
-/Users/jung/Desktop/work/agent/
+$PROJECT_ROOT/
 ├── qwen3.5-0.8b-q4km.gguf      532 MB   ← 4GB 机器用
 ├── qwen3.5-2b-q4km.gguf       1.28 GB   ← 8GB 机器主力（推荐）
 ├── qwen3.5-4b-q4km.gguf       2.74 GB   ← 16GB+ 机器
@@ -69,10 +73,10 @@ npm run tauri dev
 
 ### 1.4 三个场景怎么测
 
-项目里已备好测试素材（`testdata/`）：
+项目里已备好测试素材（`fixtures/`）：
 
 ```
-/Users/jung/Desktop/work/agent/testdata/
+$PROJECT_ROOT/fixtures/
 ├── 简历样例.txt    635 字节
 └── 论文样例.txt    965 字节
 ```
@@ -82,14 +86,14 @@ npm run tauri dev
 1. 场景选择器点「**改简历**」
 2. 「你想投什么岗位？」→ 填 `后端开发工程师`
    > ★ **这个必填**，不填会报 `prompt 模板变量未解析: target_role`
-3. 「简历文件」→ 点「选择文件」→ 选 `testdata/简历样例.txt`
+3. 「简历文件」→ 点「选择文件」→ 选 `fixtures/简历样例.txt`
 4. 点「开始改写」
 5. 预期：输出一个改写后的 JSON 简历 + 进度列表显示各步骤
 
 #### 场景 B：润色论文
 
 1. 场景选择器点「**润色论文**」
-2. 「论文文件」→ 点「选择文件」→ 选 `testdata/论文样例.txt`
+2. 「论文文件」→ 点「选择文件」→ 选 `fixtures/论文样例.txt`
    > 也支持 `.docx`（Word）
 3. 点「开始润色」
 4. 预期：
@@ -141,38 +145,76 @@ npm run tauri dev
 | **合同报告的风险与建议** | 条数一一对应；「依据原文」能在合同原文里找到 |
 | 使用统计 | 有数字，且「各场景分别花了多少」按 token 降序 |
 | 隐私 | 用量统计里**不含**你的简历内容 |
+| **流式输出** | 模型开始生成后，界面**立刻**出现逐字增长的文本（不是等全部跑完才一次性出现） |
+| **foreach 进度** | 润论文时能看到「第 N / M 项」+ 当前段落预览（不是静止等几分钟） |
+| **失败提示** | 出错时显示**中文 + 该做什么**（如「等待模型响应超时 → 缩短输入 / 换一个更小的模型档位」），而不是「某一步执行出错」 |
+| **错误码文案** | 诊断面板里错误码有中文解释（如 `VALIDATION_FAILED` →「结果没通过内容检查」） |
 
 ---
 
 ## 2. 跑自动化测试
 
-### 2.1 全量（前端 29 组 + 类型检查）
+### 2.0 ★★ 可视化验证（一条命令出图）
 
 ```bash
-cd /Users/jung/Desktop/work/agent/app
-npm test              # 29 组测试链
+cd "$PROJECT_ROOT/app"
+npm run shot              # 截主界面 → screenshots/app.png
+npm run shot -- preview   # 截预览页 → screenshots/preview.png
+npm run shot -- --all     # 两张都截 + 抓控制台错误
+```
+
+★ **这个脚本解决什么问题**：
+
+- 之前「验证产品长什么样」只能手工操作：启 dev server → 找端口 →
+  手动敲 Chrome 参数 → 手动看图 → **每次 5~10 分钟**，
+  于是验证慢慢就消失了。
+- 现在一条命令跑完，而且**顺带抓控制台错误**。
+
+★ **两个页面各验证什么**：
+
+| 页面 | 地址 | 能验证 | **不能**验证 |
+|---|---|---|---|
+| 预览页 | `/preview.html` | 场景界面（tab、文件卡片、能力表）、用量统计、隐私说明 | Tauri IPC、权限 |
+| 主界面 | `/index.html` | 首屏流程、降级提示 | 同上 |
+
+★ **浏览器验证不了的部分**（走 Rust 侧）：
+Tauri IPC、目录授权、引擎启动、模型下载 → 靠 `cargo test` 与真机 e2e。
+★ **两条路互补，不是替代。**
+
+> ★★ **第四十八轮的真机教训**：
+> 浏览器里能看到的**布局与文案问题**，是 e2e 脚本**永远发现不了**的 ——
+> 而 e2e 能发现的**引擎与数据问题**，浏览器又看不到。
+> ★ 所以这两条路**都要跑**。
+
+### 2.1 全量（前端测试链 + 类型检查）
+
+```bash
+# 在项目根目录执行（下面用 $PROJECT_ROOT 指代它）
+cd "$PROJECT_ROOT/app"
+npm test              # 全量测试链
 npm run typecheck     # 类型检查
 ```
 
 ### 2.2 Rust 侧
 
 ```bash
-cd /Users/jung/Desktop/work/agent/app/src-tauri
+cd "$PROJECT_ROOT/app/src-tauri"
 export PATH="$HOME/.cargo/bin:$PATH"
-cargo test --lib      # 162 项
+cargo test --lib      # 全量单测
 ```
 
 ### 2.3 真机 e2e（★ 必须先有引擎在跑）
 
 ```bash
 # 1) 先起引擎（另开一个终端）
-cd /Users/jung/Desktop/work/agent/app/src-tauri/binaries
-./llama-server -m /Users/jung/Desktop/work/agent/qwen3.5-2b-q4km.gguf \
+cd "$PROJECT_ROOT/app/src-tauri/binaries"
+./llama-server -m "$PROJECT_ROOT/qwen3.5-2b-q4km.gguf" \
   --port 8399 --api-key testkey123 --alias small \
   --reasoning off          # ★★★ 千万别漏这个参数！
 
 # 2) 跑 e2e
-cd /Users/jung/Desktop/work/agent/app
+# 在项目根目录执行（下面用 $PROJECT_ROOT 指代它）
+cd "$PROJECT_ROOT/app"
 npm run test:e2e:all
 ```
 
@@ -200,6 +242,24 @@ npm run test:e2e:all
 > ```bash
 > E2E_PORT=8398 npm run test:e2e:all
 > ```
+>
+> ★★★ **别用 `&` 把引擎丢后台**（第四十轮踩过）
+>
+> ```bash
+> # ✗ 别这么写：父 shell 一退出，引擎就被一起杀掉 → e2e 报「引擎未运行」
+> ./llama-server ... &
+> sleep 20
+> ```
+>
+> 两种错法都会浪费时间：
+> - `&` + `run_in_background`（双重后台）→ 进程**立刻退出**，日志 0 行、端口无监听
+> - `&` + `sleep` → 引擎起来了，但**父 shell 一退出它就被杀**
+>
+> ✅ 正确做法：让引擎跑在**独立托管的后台任务**里，
+> 然后**轮询健康检查**直到就绪（2B 模型约 3–6 秒，冷启动可能更久）：
+> ```bash
+> curl -s http://127.0.0.1:8399/health   # → {"status":"ok"}
+> ```
 
 ### 2.4 单项速查
 
@@ -211,9 +271,25 @@ npm run test:e2e:all
 | 论文场景 | `npm run test:paper` |
 | Word 输入 | `npm run test:docx` |
 | 离线/隐私不变量 | `npm run test:offline` |
-| 错误码防漂移 | `npm run test:error-codes` |
+| 错误码防漂移（白名单 ↔ 产出点） | `npm run test:error-codes` |
+| **错误码可达性**（真实路径能否产出该码） | `npm run test:error-codes:behavior` |
 | 第三十二轮缺陷回归 | `npm run test:regressions` |
 | 预算护栏 | `npm run test:budget` |
+| 流式输出接线 | `npm run test:streaming` |
+| 引擎启动进度 | `npm run test:engine-start-view` |
+| 应用内模型下载 | `npm run test:model-download` |
+
+> ★★ 为什么错误码要分两条命令：
+>
+> | 命令 | 查的是 | 抓什么 |
+> |---|---|---|
+> | `test:error-codes` | **文本**：白名单 ↔ 源码产出点 ↔ 诊断文案 | 「新加的码忘了接线」「文案漏了某个码」 |
+> | `test:error-codes:behavior` | **行为**：走真实执行路径触发每个码 | 「源码里写了字符串，但那条路径根本走不到」 |
+>
+> ★ 只有第一条会**假绿**：
+> 第四十轮实测发现 6 个错误码**有中文文案、零产出点**，
+> 而当时的守卫检出后只打印不判失败 → CI 全绿。
+> 两条命令都跑，且行为级那条**每个码都配了「不该命中它」的对照用例**。
 
 ---
 
@@ -222,7 +298,8 @@ npm run test:e2e:all
 Tauri 窗口在自动化环境里截不到图。为此我们做了一个**模拟后端的预览页**：
 
 ```bash
-cd /Users/jung/Desktop/work/agent/app
+# 在项目根目录执行（下面用 $PROJECT_ROOT 指代它）
+cd "$PROJECT_ROOT/app"
 npm run dev
 # 浏览器打开：
 # http://127.0.0.1:5173/preview.html
@@ -231,17 +308,22 @@ npm run dev
 | 页面 | 用途 |
 |---|---|
 | `/preview.html` | ★ 模拟后端的完整界面（数据是假的，样式是真的） |
-| `/` | 真实入口 —— **在浏览器里打开会报错**，别用这个 |
+| `/` | 真实入口 —— 在浏览器里打开会提示「需要桌面应用」（**这是正常降级**，不是 bug） |
 
 > ★ mock 的假数据**故意做得像真的**（含内存、后端类型、准确率、速度预期）。
 > 少一个字段界面就会显示 `undefined` —— 那正是要抓的 bug。
+>
+> ★★ 第四十八轮起：mock 与产品**共用同一套渲染器**
+> （`buildVerdict` / `plainModelName` / 场景声明）→
+> **预览页看到的就是产品的样子**，不可能分叉。
 
 ---
 
 ## 4. 只验证引擎（命令行，不开界面）
 
 ```bash
-cd /Users/jung/Desktop/work/agent/app
+# 在项目根目录执行（下面用 $PROJECT_ROOT 指代它）
+cd "$PROJECT_ROOT/app"
 node --experimental-strip-types ../scripts/e2e_usage_scenarios.ts
 ```
 
@@ -260,6 +342,10 @@ node --experimental-strip-types ../scripts/e2e_usage_scenarios.ts
 | e2e 全失败 | 引擎没起 | 先起引擎（§2.3） |
 | `cargo` 找不到 | PATH 没设 | `export PATH="$HOME/.cargo/bin:$PATH"` |
 | 端口 5173 被占 | Vite 没关 | `lsof -i :5173` 找进程 |
+| 界面一直不动，没有字出来 | 流式通道没通 | 确认引擎在跑（`curl http://127.0.0.1:8399/health`）；若是 Node 宿主环境，流式会自动退回非流式（**功能不受影响**，只是看不到逐字） |
+| 失败提示说「某一步执行出错」 | 该错误码没有产出点（僵尸码） | 跑 `npm run test:error-codes:behavior` 看是哪个码断了 |
+| 界面显示「Vulkan 加速」但很慢 | 下了纯 CPU 的二进制 | 重新跑 `python3 scripts/setup_sidecar_binaries.py` 按目标后端分发产物；用 `llama-server --list-devices` 确认引擎自报的后端 |
+| 4GB 机器点场景直接被拦 | `minRamGB` 门槛生效了 | 正常行为 —— 该场景声明了至少需要 6GB 内存，换更轻量的场景或换机器 |
 
 ---
 

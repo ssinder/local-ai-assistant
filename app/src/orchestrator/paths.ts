@@ -165,6 +165,30 @@ export function dirname(p: string): string {
 }
 
 /**
+ * ★★★★★ 取扩展名（第四十四轮新增）★★★★★
+ *
+ * @returns 含点的扩展名（'.txt'）；没有扩展名返回 ''
+ *
+ * ★ 为什么放在 `paths.ts`：
+ *   路径语义必须**只有一份** ——
+ *   场景包读文件的扩展名判定（`preflight.ts` 的 `expectExtensions`）
+ *   与界面上的「这个格式支持吗」要**用同一个判据**。
+ *   → 判据漂移 = 引擎说支持、界面说不支持（或反之）。
+ *
+ * ★ 边界：
+ *   - `.gitignore` → 扩展名是 `''`（前导点不算扩展名）
+ *   - `报告.v2.txt` → `.txt`
+ *   - `archive.tar.gz` → `.gz`
+ */
+export function extname(p: string): string {
+  const name = basename(p)
+  const i = name.lastIndexOf('.')
+  // i <= 0 → 没有扩展名，或是前导点（`.gitignore` 这类）
+  if (i <= 0) return ''
+  return name.slice(i).toLowerCase()
+}
+
+/**
  * ★ 路径是否在授权目录内
  *
  * ★★★ 这是**安全边界的一部分**，所以规则必须保守：
@@ -184,4 +208,59 @@ export function isWithin(target: string, root: string): boolean {
   if (ct === cr) return true
   const prefix = cr.endsWith('/') ? cr : cr + '/'
   return ct.startsWith(prefix)
+}
+
+/**
+ * ★★★★★ 这个字符串「看起来像文件路径」吗（第四十一轮新增）★★★★★
+ *
+ * ## ★★★ 为什么要判断这个
+ *
+ * 有一类代码需要区分「**正文**」与「**文件路径**」——
+ * 比如「模型输出的内容是否在原文里出现过」这类检查。
+ *
+ * ★★★ 而在真实场景里，`input` 里**只有文件路径**：
+ * ```
+ * { file: '/Users/张三/Desktop/我的毕业论文.docx', target_role: '后端开发工程师' }
+ * ```
+ * → 不做这个判断，就会拿**路径**当「原文」去比对：
+ *   - 论文里本来就有的「必然」被当成「模型凭空加的断言」→ **误伤**
+ *   - 产出规模检查拿路径当基准 → **这条检查从未真正生效过**
+ *
+ * ## ★★★ 为什么用「形态判定」而不是「字段名黑名单」
+ *
+ * 黑名单（`input.file` / `input.path` …）会漏 ——
+ * 场景作者可能叫它 `doc` / `source` / `filename`。
+ *
+ * → 而路径的**形态**是可判定的：
+ *   ① 是绝对路径（`/...` 或 `C:\...`）
+ *   ② 含路径分隔符（`/` 或 `\`）
+ *   ③ 有常见的文档扩展名
+ *
+ * ★ 正文**不会**长这样 —— 一段中文正文不会是 `/Users/...`，
+ *   也不会带 `.docx` 后缀。
+ *
+ * ## ★★★ 判定的严格程度
+ *
+ * 宁可**多判成路径**（少做一次内容检查），
+ * 也不要**把路径当正文**（做出一个误导性的检查结论）。
+ * → 方向不对称的后果差 10 倍：前者只是少查一次，后者是给出错误的安全感。
+ */
+export function looksLikeFilePath(s: string): boolean {
+  const t = (s ?? '').trim()
+  if (!t) return false
+
+  // ① 绝对路径（POSIX / Windows）
+  if (isAbsolute(t)) return true
+
+  // ② 含路径分隔符（相对路径也算）
+  if (t.includes('/') || t.includes('\\')) return true
+
+  // ③ 带常见文档扩展名（且没有空格分隔的多句迹象）
+  if (/\.(txt|md|docx?|pdf|csv|json|yaml|yml|rtf|odt|pptx?|xlsx?)$/i.test(t)) {
+    // ★ 有空格的更可能是「一句话里提到了文件名」→ 不算路径
+    //   （例：「请看看 report.docx 这个文件」）
+    if (!/\s/.test(t)) return true
+  }
+
+  return false
 }

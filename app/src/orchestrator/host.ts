@@ -67,6 +67,24 @@
  *      测试就会变成对另一条代码路径的测，毫无意义。
  */
 
+// ★★★★★ 第四十二轮：场景引用沙箱（相对 import，**不是** node: import）
+//
+//   ★★★ 为什么可以在这里 import：
+//     本文件禁止的是 **`node:` 内置模块**（`node:fs` 等）——
+//     因为它会被前端（WebView）直接 import，而 WebView 里没有 node:fs。
+//     而 `./scenario-refs.ts` 是**项目内的纯 TS 模块**（零 node 依赖），
+//     WebView 与 Node 都能跑 → 不违反本文件的约束。
+//
+//   ★★★ 为什么放在这个模块而不是各自实现里：
+//     Node 版与 Tauri 版必须用**同一个判据** ——
+//     「同一件事两处实现，其中一处是错的」是本项目反复踩的坑（R19）。
+import {
+  resolveScenarioRef,
+  hasUnsafeRefShape,
+  isSharedRef,
+  SHARED_DIR_NAME,
+} from './scenario-refs.ts'
+
 // ─────────────────────────────────────────────────────────────
 // 接口定义
 // ─────────────────────────────────────────────────────────────
@@ -104,6 +122,15 @@ export interface FileIO {
    *   → 可选 + 调用前显式检查 + 缺失时给出**可操作的**错误信息。
    */
   readBinary?(path: string): Promise<Uint8Array>
+
+  /**
+   * ★★★ 二进制写入（第三十九轮）—— .docx 回写专用。
+   *
+   * ★ 与 readBinary 对称：Tauri 端走 base64 IPC（Uint8Array 直传会
+   *   被序列化成几十万字符的数字数组）；授权检查在 Rust 侧。
+   * ★ 可选：只处理文本的场景不必实现，调用前显式检查。
+   */
+  writeBinary?(path: string, data: Uint8Array): Promise<number>
 }
 
 /**
@@ -124,6 +151,51 @@ export interface ScenarioSource {
   readText(scenarioId: string, relPath: string): Promise<string>
   /** 列出所有场景 id */
   listScenarioIds(): Promise<string[]>
+  /**
+   * ★★★★★ 加载场景包里的**代码模块**（第四十二轮新增）★★★★*
+   *
+   * ★★★ 为什么场景包需要能带代码：
+   *   `BUILTIN_TOOLS` 里 9 个工具有 **7 个是领域专用**
+   *   （合同规则库 / 论文解析 / Word 回写…）——
+   *   全部硬编码在引擎里 → **每加一个场景特有能力都要改引擎源码**。
+   *   → 12 个场景 = 12 次改引擎 = 12 次「改一处忘一处」的机会。
+   *
+   * ★★ 为什么是「**可选**」方法：
+   *   Tauri 版场景包是**构建时打进 bundle 的**（`import.meta.glob`），
+   *   而 `?raw` 只能读文本、不能加载代码 ——
+   *   代码模块必须用**另一种 glob 模式**（不带 `?raw`）才能被打包成模块。
+   *   → 两个 glob 并存，实现分两处，但**契约是同一个**。
+   *
+   * ★ 契约：
+   *   返回的模块对象里，场景作者导出的是一个**工具工厂**或**工具函数**。
+   */
+  loadModule?(scenarioId: string, relPath: string): Promise<unknown>
+
+  /**
+   * ★★★★★ 读场景包的**契约文件**（第五十轮新增）★★★★*
+   *
+   * ## 这个方法解决什么问题
+   *
+   * ★★★★ 场景包的 `contract.yaml` 声明了「我期望什么」——
+   *   而产品**自己**就能验这些期望是否成立：
+   *     - 步骤数对不对
+   *     - 产出物的类型 / 预览 / 文件名对不对
+   *     - 输入的类型 / 必填性对不对
+   *     - 护栏模式对不对
+   *
+   * ★★★ 为什么这必须发生在**产品路径**而不是只在测试里：
+   *   第四十六轮的教训 —— 测试验的是「工具能用」，
+   *   产品验的是「声明对不对」，**两者可以一个绿一个崩**。
+   *   → 契约的价值在于**每次产品启动/加载场景时都生效**。
+   *
+   * ★★ 为什么是**可选**方法：
+   *   没有契约文件是合法的（契约是渐进增强），
+   *   而宿主实现要保持向后兼容。
+   *   → 缺省 = 没有契约 = 只跑通用检查。
+   *
+   * @returns 契约文件的文本；没有契约文件时返回 null
+   */
+  readContract?(scenarioId: string): Promise<string | null>
 }
 
 /**
@@ -143,6 +215,26 @@ export interface LLMTransport {
   post(body: Record<string, unknown>): Promise<Record<string, unknown>>
   /** 超时毫秒数 —— 宿主可能有自己的默认 */
   timeoutMs?: number
+  /**
+   * ★★ 流式发一次模型请求（第四十轮新增）
+   *
+   * ## 为什么是**可选**方法而不是必选
+   *
+   * - Node 宿主（测试/e2e）：不实现流式 → 自动走非流式
+   * - Tauri 宿主：实现流式 → 用户能看到逐字生成
+   *
+   * ★ 关键约束：**流式失败必须能回退到非流式**。
+   *   流式多一层 SSE 解析，出错面更大 ——
+   *   绝不能因为「流式挂了」就让功能整个不可用。
+   *
+   * @param body 请求体（OpenAI 兼容格式）
+   * @param onDelta 每收到一块增量文本就回调一次
+   * @returns 与非流式**同构**的完整响应体
+   */
+  postStream?(
+    body: Record<string, unknown>,
+    onDelta: (delta: string) => void,
+  ): Promise<Record<string, unknown>>
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -201,6 +293,20 @@ export function createNodeFileIO(fs: NodeFsLike, path: {
       const buf = await fs.readFile(p)
       return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
     },
+    /**
+     * ★ 二进制写入（第三十九轮）—— Node 版直接写字节。
+     * ★ Node 端是测试/预览用的宿主，不是安全边界（见文件头注释）；
+     *   授权边界在 Tauri 版的 Rust 侧。
+     */
+    async writeBinary(p: string, data: Uint8Array): Promise<number> {
+      await fs.writeFile(p, data)
+      // read-after-write（与 Rust 侧同一纪律）
+      const back = await fs.readFile(p)
+      if (back.length !== data.length || !back.equals(Buffer.from(data))) {
+        throw new Error(`写入后回读校验不匹配: ${p}`)
+      }
+      return data.length
+    },
   }
 }
 
@@ -211,12 +317,37 @@ export function createNodeFileIO(fs: NodeFsLike, path: {
  */
 export function createNodeScenarioSource(
   fs: NodeFsLike,
-  path: { resolve(...p: string[]): string },
+  path: {
+    resolve(...p: string[]): string
+    /**
+     * 绝对路径 → file:// URL（动态 import 需要）
+     *
+     * ★ 为什么是**注入**而不是直接 `import { pathToFileURL } from 'node:url'`：
+     *   本文件禁止任何 `node:` 内置模块 import（WebView 里不存在）。
+     *   → 与 `fs` / `path` 一样由调用方注入。
+     */
+    toFileUrl?(absPath: string): string
+  },
   scenariosRoot: string,
 ): ScenarioSource {
   return {
     async readText(scenarioId: string, relPath: string): Promise<string> {
-      return fs.readFile(path.resolve(scenariosRoot, scenarioId, relPath), 'utf8')
+      // ★★★★★ 第四十二轮：**路径沙箱**（安全洞修复）★★★★★
+      //
+      //   ★★★ 原实现：
+      //   ```ts
+      //   return fs.readFile(path.resolve(scenariosRoot, scenarioId, relPath), 'utf8')
+      //   ```
+      //   → `path.resolve` 遇到**绝对路径会丢弃前面的部分**，
+      //     遇到 `..` 会正常上跳 —— **零校验**。
+      //
+      //   实测：能读出 `/etc/passwd`（9196 字节）、`../../package.json`。
+      //   → 场景包能读场景目录外的**任意文件**。
+      //
+      //   → 统一交给 `scenario-refs.ts::resolveScenarioRef` 判定：
+      //     只允许「场景自己的目录」+「共享目录 `_shared/`」两个根。
+      const abs = resolveScenarioRef(relPath, { scenariosRoot, scenarioId })
+      return fs.readFile(abs, 'utf8')
     },
     async listScenarioIds(): Promise<string[]> {
       try {
@@ -227,6 +358,40 @@ export function createNodeScenarioSource(
           .sort()
       } catch {
         return []
+      }
+    },
+    /**
+     * ★★★★★ 加载场景包里的代码模块（第四十二轮新增）★★★★*
+     *
+     * ★ Node 版用**动态 import** ——
+     *   场景工具是 `.ts` 文件，Node 22 在 `--experimental-strip-types` 下能直接加载。
+     *
+     * ★★ 安全约束与 `readText` 一样：
+     *   路径必须过沙箱（`resolveScenarioRef`）——
+     *   否则场景包能 `import` 场景目录外的任意模块。
+     */
+    async loadModule(scenarioId: string, relPath: string): Promise<unknown> {
+      const abs = resolveScenarioRef(relPath, { scenariosRoot, scenarioId })
+      // ★ 动态 import 的路径必须是 file:// URL（绝对路径在 ESM 下不行）
+      if (!path.toFileUrl) {
+        throw new Error(
+          `当前宿主不支持加载场景包的代码模块（缺少 pathToFileURL 注入）。\n` +
+          `  → 场景「${scenarioId}」引用了代码模块 ${relPath}，但这个宿主不支持。`,
+        )
+      }
+      return import(path.toFileUrl(abs))
+    },
+    /**
+     * ★ 读契约文件（第五十轮新增）
+     *
+     * ★ 没有契约文件是**合法**的 → 返回 null 而不是抛错。
+     */
+    async readContract(scenarioId: string): Promise<string | null> {
+      try {
+        const abs = resolveScenarioRef('contract.yaml', { scenariosRoot, scenarioId })
+        return await fs.readFile(abs, 'utf8')
+      } catch {
+        return null
       }
     },
   }
@@ -290,6 +455,16 @@ export function createTauriFileIO(invoke: TauriInvoke): FileIO {
       )
       return base64ToBytes(res.data)
     },
+    /**
+     * ★ 二进制写入（第三十九轮）—— Tauri 端走 base64 IPC，
+     *   真正的授权检查 + read-after-write 在 Rust 侧 commands.rs。
+     */
+    async writeBinary(path: string, data: Uint8Array): Promise<number> {
+      return invoke<number>('write_authorized_binary', {
+        path,
+        data: bytesToBase64(data),
+      })
+    },
   }
 }
 
@@ -305,8 +480,12 @@ export function createTauriFileIO(invoke: TauriInvoke): FileIO {
 export function base64ToBytes(b64: string): Uint8Array {
   const clean = (b64 ?? '').replace(/[^A-Za-z0-9+/=]/g, '')
   const len = clean.length
-  // 每 4 个 base64 字符 → 3 个字节
-  const byteLen = Math.floor((len * 3) / 4)
+  // ★★★ 第三十九轮修正：原实现用 floor(len*3/4) 算长度，**没处理 padding** ——
+  //   1 字节的 "IA==" 会被解成 3 字节，多出的 2 字节是 0xFF（因为 '=' 的 index 是 -1）。
+  //   ★ 这在 .docx 读路径上一直存在：非 3 倍数长度的文件尾部会多出垃圾字节。
+  //   → 按末尾 '=' 的个数精确扣除：1 个 '=' → 少 1 字节，2 个 '=' → 少 2 字节。
+  const pad = len >= 2 && clean[len - 1] === '=' ? (clean[len - 2] === '=' ? 2 : 1) : 0
+  const byteLen = Math.max(0, Math.floor((len * 3) / 4) - pad)
   const out = new Uint8Array(byteLen)
   let p = 0
   for (let i = 0; i < len; i += 4) {
@@ -323,6 +502,25 @@ export function base64ToBytes(b64: string): Uint8Array {
 
 /** base64 字符表 */
 const B64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+
+/**
+ * ★ 字节数组 → base64（第三十九轮）—— bytesToBase64 的逆运算。
+ * ★ 与 base64ToBytes 同样「不依赖 Buffer / atob」，两端行为一致。
+ */
+export function bytesToBase64(bytes: Uint8Array): string {
+  const out: string[] = []
+  for (let i = 0; i < bytes.length; i += 3) {
+    const b0 = bytes[i] ?? 0
+    const b1 = bytes[i + 1]
+    const b2 = bytes[i + 2]
+    const n = (b0 << 16) | ((b1 ?? 0) << 8) | (b2 ?? 0)
+    out.push(B64_CHARS[(n >> 18) & 63]!)
+    out.push(B64_CHARS[(n >> 12) & 63]!)
+    out.push(b1 === undefined ? '=' : B64_CHARS[(n >> 6) & 63]!)
+    out.push(b2 === undefined ? '=' : B64_CHARS[n & 63]!)
+  }
+  return out.join('')
+}
 
 /**
  * ★★ 场景包模块表的**类型**
@@ -395,13 +593,56 @@ function extractText(mod: unknown, key: string): string {
  */
 export function createTauriScenarioSource(
   bundled: BundledScenarioModules,
+  /**
+   * ★★★★★ 场景包的**代码模块**表（第四十二轮新增）★★★★*
+   *
+   * ★★★ 为什么必须与文本模块表**分开**：
+   *   文本模块用 `import.meta.glob('...', { query: '?raw' })` ——
+   *   拿到的是**文件内容的字符串**；
+   *   而代码模块要用**另一种 glob**（不带 `?raw`）——
+   *   拿到的才是**可执行的模块**。
+   *   → 同一个 glob 不可能同时满足两种用途。
+   *
+   * ★ 缺省 = `undefined` → `loadModule` 报「当前宿主不支持加载代码模块」
+   *   → 平台工具完全不受影响（向后兼容）。
+   */
+  bundledCode?: BundledScenarioModules,
 ): ScenarioSource {
   return {
     async readText(scenarioId: string, relPath: string): Promise<string> {
+      // ★★★★★ 第四十二轮：**路径沙箱**（与 Node 版同一判据）★★★★★
+      //
+      //   ★★★ 为什么 Tauri 版也要校验：
+      //     Tauri 版走的是「构建时打进 bundle 的模块表」，
+      //     天然比 Node 版受限（读不到 bundle 外的文件）——
+      //     **但**它用的是 `endsWith` **宽松匹配**，
+      //     而 bundle 键的前缀形态取决于 Vite 的 root 配置。
+      //     → 一旦某天把 glob 范围放宽，或键形态变化，
+      //       就可能匹配到**别的场景**的文件。
+      //     → 与 Node 版用**同一个判据**（`hasUnsafeRefShape`），
+      //       杜绝「同一件事两处实现，其中一处是错的」（R19 的形态）。
+      const shapeErr = hasUnsafeRefShape(relPath)
+      if (shapeErr) {
+        throw new Error(
+          `场景「${scenarioId}」的引用路径非法：${shapeErr}\n` +
+          `  → 场景包只能引用自己目录下的文件，或共享目录「${SHARED_DIR_NAME}/」里的文件。`,
+        )
+      }
+
       // ★ 键的形态：'../../scenarios/<场景id>/<相对路径>'
       //   用「后缀匹配」而不是「前缀拼接」——
       //   因为 Vite 返回的键前缀取决于 root 配置，形态会变。
-      const want = `scenarios/${scenarioId}/${relPath}`
+      //
+      // ★★★★ 第四十二轮：匹配前**先把引用归一化** ★★★★
+      //   原来的 `endsWith(want)` 里 `want` 直接拼了原始 `relPath` ——
+      //   若 `relPath` 里带了 `./` 或重复分隔符，就会**匹配不上**
+      //   （不是安全问题，是「合法引用被误拒」）。
+      //   → 归一化后再匹配，两边形态一致。
+      // ★ 共享引用（`_shared/...`）指向**平级**的共享目录，不是场景目录下的子目录
+      const rel = normalizeRelPath(relPath)
+      const want = isSharedRef(rel)
+        ? `scenarios/${SHARED_DIR_NAME}/${rel.replace(/^_shared\//, '')}`
+        : `scenarios/${scenarioId}/${rel}`
       let key: string | null = null
       for (const k of Object.keys(bundled)) {
         if (k.endsWith(want)) {
@@ -415,15 +656,80 @@ export function createTauriScenarioSource(
       const mod = await bundled[key]!()
       return extractText(mod, key)
     },
+    /**
+     * ★★★★★ 加载场景包的代码模块（第四十二轮新增）★★★★*
+     *
+     * ★ 与 Node 版用**同一个路径沙箱判据**（`hasUnsafeRefShape`）。
+     */
+    async loadModule(scenarioId: string, relPath: string): Promise<unknown> {
+      const shapeErr = hasUnsafeRefShape(relPath)
+      if (shapeErr) {
+        throw new Error(
+          `场景「${scenarioId}」的代码模块路径非法：${shapeErr}\n` +
+          `  → 场景包只能加载自己目录下的模块，或共享目录「${SHARED_DIR_NAME}/」里的模块。`,
+        )
+      }
+      if (!bundledCode) {
+        throw new Error(
+          `当前构建不支持场景自带代码模块（场景「${scenarioId}」引用了 ${relPath}）。\n` +
+          `  → 这是打包配置问题，不是场景配置问题。`,
+        )
+      }
+      const rel = normalizeRelPath(relPath)
+      const want = isSharedRef(rel)
+        ? `scenarios/${SHARED_DIR_NAME}/${rel.replace(/^_shared\//, '')}`
+        : `scenarios/${scenarioId}/${rel}`
+      let key: string | null = null
+      for (const k of Object.keys(bundledCode)) {
+        if (k.endsWith(want)) {
+          key = k
+          break
+        }
+      }
+      if (!key) {
+        throw new Error(`场景包代码模块不存在: ${scenarioId}/${relPath}`)
+      }
+      return bundledCode[key]!()
+    },
+    /**
+     * ★ 读契约文件（第五十轮新增）
+     *
+     * ★★★ 产品运行时**永远返回 null** —— 这是**故意的**：
+     *   契约文件（`contract.yaml`）是**测试资产**，
+     *   前端的 `import.meta.glob` 已显式把它排除出 bundle。
+     *   → 产品里根本没有这个文件可读。
+     *   → 而产品路径**照样**跑 product 类校验
+     *     （那些检查只需要 manifest 本身，不需要契约文件）。
+     */
+    async readContract(): Promise<string | null> {
+      return null
+    },
     async listScenarioIds(): Promise<string[]> {
       const ids = new Set<string>()
       for (const p of Object.keys(bundled)) {
         const m = p.match(/scenarios\/([^/]+)\//)
-        if (m?.[1]) ids.add(m[1])
+        // ★★★★ 第四十二轮：与 Node 版**保持一致** ——
+        //   原来 Node 版过滤 `_` 前缀（`_templates` / `_shared` 不是场景），
+        //   而 Tauri 版**不过滤** → 同一个接口的两个实现语义不一致
+        //   → 界面上会出现「_templates」这个假场景。
+        if (m?.[1] && !m[1].startsWith('_')) ids.add(m[1])
       }
       return [...ids].sort()
     },
   }
+}
+
+/**
+ * 归一化场景包内的相对路径（去 `./`、统一分隔符、去重复斜杠）
+ *
+ * ★ 只做**形态**上的归一化，不解析 `..`（那部分由 `hasUnsafeRefShape` 拒绝）。
+ */
+function normalizeRelPath(relPath: string): string {
+  return (relPath ?? '')
+    .trim()
+    .replace(/\\/g, '/')
+    .replace(/\/{2,}/g, '/')
+    .replace(/^\.\//, '')
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -444,11 +750,121 @@ export function createTauriScenarioSource(
  *   Rust 侧的 `llm_chat` 只允许回环地址，
  *   但前端也先检查一次，让错误在**发起前**就暴露。
  */
-export function createTauriTransport(invoke: TauriInvoke): LLMTransport {
+/**
+ * ★★ Tauri `Channel` 的最小契约（第四十轮新增）
+ *
+ * ## 为什么要自己定义契约，而不是直接用 `Channel` 类型
+ *
+ * `host.ts` 是**前端与 Node 测试共用**的模块（见文件头说明）。
+ * 若直接 `import { Channel } from '@tauri-apps/api/core'`：
+ * - Node 环境下 `new Channel()` 会炸（`window is not defined`）
+ *   → **流式路径在测试里完全无法覆盖**
+ * - 而「流式到底通没通」正是最需要测的东西
+ *
+ * → 改为**依赖注入**：调用方提供「怎么造一个 Channel」。
+ *   - 前端：传真的 Tauri Channel 工厂
+ *   - 测试：传一个纯 JS 的假 Channel
+ *
+ * ★ 这与项目已有的 `createNodeFileIO` / `createTauriFileIO` 是**同一个套路** ——
+ *   「让可测成为模块划分的约束」。
+ */
+export interface TauriChannelLike<T> {
+  onmessage: ((message: T) => void) | null
+}
+
+/**
+ * ★ Channel 工厂 —— 由调用方注入
+ *
+ * @param onMessage 注册消息接收回调，返回一个可传给 invoke 的通道对象
+ */
+export type ChannelFactory<T> = (
+  onMessage: (message: T) => void,
+) => TauriChannelLike<T>
+
+/**
+ * ★★ 流式增量事件的形状（与 Rust 侧 `StreamDelta` 对齐）
+ */
+export interface StreamDeltaShape {
+  content: string
+  done: boolean
+  error?: string
+}
+
+/**
+ * ★★ 创建 Tauri 传输层
+ *
+ * @param invoke 调用 Rust 命令
+ * @param channelFactory （可选）造 Channel 的工厂 ——
+ *   不传则**没有流式能力**（自动降级到非流式，功能不受影响）
+ */
+export function createTauriTransport(
+  invoke: TauriInvoke,
+  channelFactory?: ChannelFactory<StreamDeltaShape>,
+): LLMTransport {
   return {
     async post(body: Record<string, unknown>): Promise<Record<string, unknown>> {
       return invoke<Record<string, unknown>>('llm_chat', { body })
     },
-    timeoutMs: 120_000,
+    /**
+     * ★★ 流式（第四十轮新增）
+     *
+     * 用注入的 Channel 工厂把 Rust 侧的增量文本推到前端。
+     * ★ 没有工厂（Node 测试 / 未注入）→ 不实现 postStream
+     *   → 上层自动走非流式，功能不受影响。
+     */
+    ...(channelFactory
+      ? {
+          async postStream(
+            body: Record<string, unknown>,
+            onDelta: (delta: string) => void,
+          ): Promise<Record<string, unknown>> {
+            const channel = channelFactory((p) => {
+              if (p?.content) onDelta(p.content)
+            })
+            return invoke<Record<string, unknown>>('llm_chat_stream', {
+              body,
+              onDelta: channel,
+            })
+          },
+        }
+      : {}),
+    // ★ 与 Rust 侧 reqwest 的 180s **保持一致** ——
+    //   前端判超时比后端早 → 用户看到「超时」但引擎还在跑，
+    //   两边状态会打架。
+    timeoutMs: 180_000,
+  }
+}
+
+/**
+ * ★★ 默认的 Tauri Channel 工厂 —— 在真实前端里用
+ *
+ * ★ 单独抽出来而不是内联在 `createTauriTransport` 里：
+ *   `host.ts` 顶层不能 `import` Tauri API（Node 环境会炸），
+ *   所以必须**动态 import**，而动态 import 只能在函数体内做。
+ *
+ * ## 非 Tauri 环境（Node 测试 / Web 预览）
+ *
+ * ★ 返回 `null` —— 调用方据此**不实现** `postStream`，
+ *   上层自动走非流式路径，功能完全不受影响。
+ * ★ 比「抛异常再被 catch」好：不会在每次调用时产生噪音日志，
+ *   也不会让「流式失败回退」这条路径在测试里被误触发。
+ */
+export async function createDefaultChannelFactory(): Promise<
+  ChannelFactory<StreamDeltaShape> | null
+> {
+  // ★ 先判环境 —— Tauri 的 Channel 依赖 window.__TAURI_INTERNALS__
+  if (typeof window === 'undefined') {
+    return null
+  }
+  try {
+    const { Channel } = await import('@tauri-apps/api/core')
+    return (onMessage) => {
+      const ch = new Channel<StreamDeltaShape>()
+      ch.onmessage = onMessage
+      return ch as unknown as TauriChannelLike<StreamDeltaShape>
+    }
+  } catch {
+    // ★ 拿不到 Tauri API → 没有流式能力，但非流式照常
+    return null
   }
 }

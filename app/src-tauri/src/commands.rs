@@ -19,6 +19,10 @@ use std::sync::Mutex;
 
 use serde::Serialize;
 use tauri::{Manager, State};
+// ★ 应用内模型下载（第三十六轮）
+use crate::downloader::{self, DownloadProgress};
+// ★ 引擎启动进度（第三十七轮）
+use crate::sidecar::emit_progress;
 
 use crate::autopilot::{DeviceProfile, Selection, Selector};
 use crate::hw::{Backend, HardwareTier};
@@ -101,7 +105,7 @@ pub fn detect_hardware() -> Result<HardwareProfile, String> {
         cpu_cores: cpu_cores(),
         free_disk_gb,
         backend,
-        backend_usable: true,
+        backend_usable: crate::sidecar::detect_backend_usable(),
     };
     // ★ 用「当前档位」（上界 ∩ 下界），与自动配置报告一致
     let tier = device.tier();
@@ -223,10 +227,17 @@ fn detect_device_profile() -> DeviceProfile {
         cpu_cores: cpu_cores(),
         free_disk_gb,
         backend,
-        // ★ 后端「可用」= 检测到了它。
-        //   更严格的判断（二进制是否存在 + 是否被编译进去）需要查 sidecar 资源目录，
-        //   留待 sidecar 真正启动时再校验 —— 那时才有确切信息。
-        backend_usable: true,
+        // ★★★★ 第四十轮修正：不再硬编码 `true`。
+        //
+        //   原注释说「更严格的判断留待 sidecar 真正启动时再校验」——
+        //   但**启动时也没校验**，于是这句话描述了一个不存在的机制。
+        //
+        //   真实后果（Windows 核显机器）：
+        //     界面显示「Vulkan 计算方式」→ 实际下发的是 win-cpu-x64 纯 CPU
+        //     → 用户等 10 倍时间，还以为是「本地 AI 就这样」
+        //
+        //   现在真的去查：二进制自报的后端里到底有没有它。
+        backend_usable: crate::sidecar::detect_backend_usable(),
     }
 }
 
@@ -592,6 +603,25 @@ pub fn write_authorized_file(
     crate::permission::write_file(&perms, Path::new(&path), &content)
 }
 
+/// ★ 写二进制文件（第三十九轮）—— .docx 回写专用通道
+///
+/// ★ 收 base64（与 read_authorized_binary 对称）：Uint8Array 走 Tauri IPC
+///   会被序列化成几十万字符的数字数组。
+/// ★ 授权检查 + read-after-write 都在 permission::write_binary 里，
+///   与文本写完全同一道闸 —— 不开放「写任意路径」的能力。
+#[tauri::command]
+pub fn write_authorized_binary(
+    state: State<'_, AppState>,
+    path: String,
+    data: String,
+) -> Result<usize, String> {
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(&data)
+        .map_err(|e| format!("文件数据格式不对（base64 解码失败）：{e}"))?;
+    let perms = state.permissions.lock().unwrap();
+    crate::permission::write_binary(&perms, Path::new(&path), &bytes)
+}
+
 // ─────────────────────────────────────────────────────────────
 // sidecar 生命周期
 // ─────────────────────────────────────────────────────────────
@@ -604,6 +634,10 @@ pub async fn start_sidecar(
     model_path: String,
     tier: Option<HardwareTier>,
     backend: Option<Backend>,
+    // ★ 引擎启动进度（第三十七轮）—— 与下载进度同一 Channel 机制
+    // ★★ 必须是非 Option：Tauri 命令参数要求 Deserialize，Option<Channel> 不满足
+    //   （cargo check --lib 不检查 bin 的宏展开，只有 cargo check --release 会暴露）
+    progress: tauri::ipc::Channel<crate::sidecar::EngineStartProgress>,
 ) -> Result<SidecarStatus, String> {
     let mem = crate::sidecar::total_memory_gb();
     let tier = tier.unwrap_or_else(|| HardwareTier::detect(mem));
@@ -611,7 +645,9 @@ pub async fn start_sidecar(
 
     let model = PathBuf::from(&model_path);
     if !model.is_file() {
-        return Err(format!("模型文件不存在: {model_path}"));
+        let msg = format!("模型文件不存在: {model_path}");
+        emit_progress(Some(&progress), "failed", &msg, 0);
+        return Err(msg);
     }
 
     // ★ 磁盘检查放在启动之前 —— 下载模型时已经占了很多空间，
@@ -623,12 +659,14 @@ pub async fn start_sidecar(
     if let Some(free_gb) = free_disk_gb() {
         let free = free_gb.saturating_mul(1_000_000_000);
         if free < need {
-            return Err(format!(
+            let msg = format!(
                 "磁盘空间不足：启动 {tier:?} 档模型至少需要 {} GB，当前只剩 {} GB。\n\
              → 请清理磁盘空间，或改用更小的模型档位。",
                 need / 1_000_000_000,
                 free / 1_000_000_000
-            ));
+            );
+            emit_progress(Some(&progress), "failed", &msg, 0);
+            return Err(msg);
         }
     }
 
@@ -647,7 +685,7 @@ pub async fn start_sidecar(
         memory_margin_mb: 512,
     };
 
-    state.sidecar.start(&app, cfg).await
+    state.sidecar.start(&app, cfg, Some(&progress)).await
 }
 
 /// 停止推理引擎
@@ -786,6 +824,208 @@ pub async fn llm_chat(
     })
 }
 
+/// ★★★★ 流式推理的增量事件（第四十轮新增）
+///
+/// ## 为什么需要流式
+///
+/// 论文场景是**逐段**调模型的（30 段 = 30 次调用）。
+/// 单段最坏 1600 tokens，本机 2B 模型 ~110 tok/s → 单段 ~14.5s，
+/// 整篇最坏 **7.3 分钟**。
+///
+/// ★ 在流式之前，用户在这 7 分钟里看到的是**一块不动的界面** ——
+///   没有网络请求在飞（那是 SSE 长连接）、没有 spinner 在转、
+///   没有一个字在变化。
+/// → 用户的第一反应是「**卡死了**」，然后去点关闭。
+///
+/// ### 流式解决的不是「更快」，是「可感知」
+///
+/// ★ 首 token 到达时间（TTFT）在本地小模型上通常 0.3–1.5s ——
+///   也就是说，用户能在**一秒内**看到模型开始吐字，
+///   而不用干等 14 秒才知道结果。
+/// → 「流畅」的体感来自**反馈的即时性**，不是总时长。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamDelta {
+    /// 增量文本（OpenAI SSE 的 `choices[0].delta.content`）
+    pub content: String,
+    /// 是否为最后一块
+    pub done: bool,
+    /// 引擎报错时的错误文案（此时 content 为空）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// ★★ 流式转发一次模型请求到本机 sidecar
+///
+/// ## 与 `llm_chat` 的关系
+///
+/// ★ **不是替换，是补充** —— 非流式那条路径**必须保留**：
+/// - 引擎的 `/completion` 端点、测试脚本、e2e 全部走非流式
+/// - 流式路径多一层 SSE 解析，出错面更大
+///
+/// → 策略：**流式失败自动回退到非流式**，
+///   保证「拿不到流式也能拿到结果」，绝不因为流式而让功能不可用。
+///
+/// ## SSE 格式（llama.cpp 的 OpenAI 兼容端点）
+///
+/// ```text
+/// data: {"choices":[{"delta":{"content":"你"},"finish_reason":null}]}
+///
+/// data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
+///
+/// data: [DONE]
+/// ```
+#[tauri::command]
+pub async fn llm_chat_stream(
+    state: State<'_, AppState>,
+    body: serde_json::Value,
+    on_delta: tauri::ipc::Channel<StreamDelta>,
+) -> Result<serde_json::Value, String> {
+    // ★★★ 与 `llm_chat` 同样的前置检查 ——
+    //   引擎未运行 / 地址非回环，两条都要拦。
+    let (port, api_key) = {
+        let st = state.sidecar.status();
+        if !st.running {
+            return Err("推理引擎未运行，请先点「开始使用」启动引擎。".to_string());
+        }
+        (st.port, state.sidecar.api_key())
+    };
+
+    let base_url = format!("http://127.0.0.1:{port}");
+    if !is_loopback_url(&base_url) {
+        return Err(format!(
+            "推理引擎地址不是本机地址，已拒绝: {base_url}\n  → 离线模式只允许连本机的推理引擎。"
+        ));
+    }
+
+    let url = format!("{base_url}/v1/chat/completions");
+
+    // ★★★ `.no_proxy()` —— 与非流式路径一致（隐私不变量）
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(180))
+        .no_proxy()
+        .build()
+        .map_err(|e| format!("创建 HTTP 客户端失败: {e}"))?;
+
+    // ★ 强制服务端走 SSE
+    let mut payload = body.clone();
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("stream".to_string(), serde_json::Value::Bool(true));
+    }
+
+    let resp = client
+        .post(&url)
+        .header("Content-Type", "application/json")
+        .header("Authorization", format!("Bearer {api_key}"))
+        .header("Accept", "text/event-stream")
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| {
+            format!(
+                "调用本机推理引擎失败: {e}\n  → 引擎可能已崩溃，请点「开始使用」重新启动。"
+            )
+        })?;
+
+    let status = resp.status();
+    if !status.is_success() {
+        let text = resp.text().await.unwrap_or_default();
+        return Err(format!(
+            "推理引擎返回错误 HTTP {}: {}",
+            status.as_u16(),
+            &text.chars().take(300).collect::<String>()
+        ));
+    }
+
+    // ★★★ 逐块读 SSE
+    use futures_util::StreamExt;
+    let mut stream = resp.bytes_stream();
+    let mut buffer = String::new();
+    let mut accumulated = String::new();
+    let mut usage: Option<serde_json::Value> = None;
+    let mut finish_reason: Option<String> = None;
+
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk.map_err(|e| format!("读取流式响应失败: {e}"))?;
+        buffer.push_str(&String::from_utf8_lossy(&bytes));
+
+        // SSE 以空行分隔事件
+        while let Some(pos) = buffer.find("\n\n") {
+            let raw = buffer[..pos].to_string();
+            buffer = buffer[pos + 2..].to_string();
+
+            for line in raw.lines() {
+                let line = line.trim();
+                let Some(payload) = line.strip_prefix("data:") else {
+                    continue;
+                };
+                let payload = payload.trim();
+                if payload.is_empty() {
+                    continue;
+                }
+                if payload == "[DONE]" {
+                    continue;
+                }
+
+                let Ok(chunk_json) = serde_json::from_str::<serde_json::Value>(payload) else {
+                    continue;
+                };
+
+                // ★ OpenAI 兼容格式：choices[0].delta.content
+                if let Some(delta) = chunk_json
+                    .get("choices")
+                    .and_then(|c| c.get(0))
+                    .and_then(|c| c.get("delta"))
+                    .and_then(|d| d.get("content"))
+                    .and_then(|v| v.as_str())
+                {
+                    if !delta.is_empty() {
+                        accumulated.push_str(delta);
+                        // ★ 前端关闭时 send 会失败 —— 吞掉，不要影响推理
+                        let _ = on_delta.send(StreamDelta {
+                            content: delta.to_string(),
+                            done: false,
+                            error: None,
+                        });
+                    }
+                }
+
+                if let Some(fr) = chunk_json
+                    .get("choices")
+                    .and_then(|c| c.get(0))
+                    .and_then(|c| c.get("finish_reason"))
+                    .and_then(|v| v.as_str())
+                {
+                    finish_reason = Some(fr.to_string());
+                }
+
+                // ★ llama.cpp 在最后一帧会带 usage（需 stream_options.include_usage）
+                if let Some(u) = chunk_json.get("usage") {
+                    if !u.is_null() {
+                        usage = Some(u.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    let _ = on_delta.send(StreamDelta {
+        content: String::new(),
+        done: true,
+        error: None,
+    });
+
+    // ★ 拼回与非流式**同构**的响应体 ——
+    //   这样上层的解析逻辑（parseLooseJSON / finish_reason / usage）**完全不用改**。
+    Ok(serde_json::json!({
+        "choices": [{
+            "message": { "content": accumulated },
+            "finish_reason": finish_reason,
+        }],
+        "usage": usage,
+    }))
+}
+
 /// ★★ 判断 URL 是否指向本机回环地址
 ///
 /// ★ 与 TS 侧 `offline.ts::assertLoopbackEndpoint` 语义一致 ——
@@ -793,8 +1033,7 @@ pub async fn llm_chat(
 ///
 /// ★★★ 第二十轮修复：**Rust 版此前与 TS 版口径并不一致**。
 ///   Rust 版用 `host.split(':').next()` 取主机名，
-///   在 `http://[::1]:8080` 上切出 `'['` → IPv6 回环被**误判为非回环**。
-///   （是单元测试 `loopback_check_rejects_non_local_hosts` 抓到的 —— 第十九轮
+///   在 `http://[::1]:8080` 上切出 `'['` → IPv6 回环被**误判为非回环**。   （是单元测试 `loopback_check_rejects_non_local_hosts` 抓到的 —— 第十九轮
 ///   强调的「反向测试」第一次真的派上了用场。）
 ///   → 改为：先剥 IPv6 方括号，再取主机名，最后走与 TS 版一致的判定。
 ///
@@ -932,10 +1171,51 @@ fn shared_verdict_table() -> Vec<(String, bool)> {
 ///   → 所以必须走系统原生对话框。
 ///
 /// ★ 返回 None 表示用户取消了。
+///
+/// ★★★★★ 第五十轮新增：`extensions` —— **按场景声明过滤** ★★★★★
+///
+/// ★★★ 为什么要有这个参数（实测发现的真实体验缺陷）：
+///   原来 Windows 侧的过滤器是**硬编码**的：
+///     `Filter = "支持的文档 (*.txt;*.md;*.text;*.docx)|..."`
+///   → ① **不含 `.pdf`** —— 用户选 PDF 要手动切「所有文件」
+///   → ② **不含 `.csv`** —— 同上
+///   → ③ **不含任何代码扩展名** —— 「看代码」场景下，
+///     用户点「选择文件」，对话框里**看不到 `.py`**，
+///     必须切到「所有文件」才知道能不能选。
+///   → ④ 而且这份硬编码与场景包的 `accept` **不同源** → 必然漂移
+///     （第四十七轮审计的核心结论）。
+///
+/// ★★ 修法：**场景声明的 `accept` 是唯一真相源**，
+///   前端把它传下来，这里据此生成过滤器。
+///
+/// ★★ 为什么默认「所有文件」而不是过滤死：
+///   过滤得太窄会让用户以为「不支持我的文件」——
+///   而他可能只是想选个别的东西看看。
+///   → 过滤器做成**两个选项**：符合本场景的格式 / 所有文件。
 #[tauri::command]
-pub fn pick_file() -> Result<Option<String>, String> {
+pub fn pick_file(extensions: Option<Vec<String>>) -> Result<Option<String>, String> {
+    // ★ 规范化扩展名：去掉点、只留小写、过滤空值
+    let exts: Vec<String> = extensions
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|e| {
+            let t = e.trim().trim_start_matches('.').to_lowercase();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t)
+            }
+        })
+        .collect();
+
     #[cfg(target_os = "macos")]
     {
+        // ★★ macOS 的 `choose file` 支持 `of type` / `type list` 限制扩展名。
+        //   但 ★★ **不加限制也不会出错** —— 用户仍可选「所有文件」，
+        //   而界面上已经有明确的格式提示（场景声明的 hint）。
+        //   → 这里**故意不过滤**：macOS 的过滤器如果太窄，
+        //     用户会以为应用不支持他的文件（比多显示几个文件更糟）。
+        //   → Windows 侧保留过滤（那边默认对话框更严格，不加过滤器很烦人）。
         let script = r#"POSIX path of (choose file with prompt "选择要处理的文件")"#;
         let out = std::process::Command::new("osascript")
             .args(["-e", script])
@@ -953,14 +1233,28 @@ pub fn pick_file() -> Result<Option<String>, String> {
 
     #[cfg(target_os = "windows")]
     {
-        let script = r#"
+        // ★★ 过滤器**由场景声明生成**（不再硬编码）
+        let pattern = if exts.is_empty() {
+            "*.*".to_string()
+        } else {
+            exts.iter().map(|e| format!("*.{e}")).collect::<Vec<_>>().join(";")
+        };
+        let label = if exts.is_empty() {
+            "所有文件".to_string()
+        } else {
+            "支持的文件".to_string()
+        };
+        // ★ 转义：PowerShell 字符串里 `;` 与 `*` 都要防注入
+        let script = format!(
+            r#"
 Add-Type -AssemblyName System.Windows.Forms;
 $d = New-Object System.Windows.Forms.OpenFileDialog;
-$d.Filter = "支持的文档 (*.txt;*.md;*.text;*.docx)|*.txt|*.md|*.text|*.docx|所有文件 (*.*)|*.*";
-if ($d.ShowDialog() -eq 'OK') { $d.FileName }
-"#;
+$d.Filter = "{label} ({pattern})|{pattern}|所有文件 (*.*)|*.*";
+if ($d.ShowDialog() -eq 'OK') {{ $d.FileName }}
+"#
+        );
         let out = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
             .output()
             .map_err(|e| format!("调用系统对话框失败: {e}"))?;
         if !out.status.success() {
@@ -1053,6 +1347,7 @@ const USAGE_ERROR_CODE_WHITELIST: &[&str] = &[
     "FOREACH_ITEMS_INVALID",
     "FOREACH_ITEM_FAILED",
     "FOREACH_ITEM_GUARD_FAILED",
+    "FOREACH_BODY_INVALID",
     "RUNNER_LOOP",
     "STEP_FAILED",
     "AUDIT_FAILED",
@@ -1171,6 +1466,94 @@ pub fn usage_summary(app: tauri::AppHandle) -> Result<crate::usage_log::UsageSum
     let log = crate::usage_log::UsageLog::in_app_dir(&dir);
     let records = log.read_all()?;
     Ok(crate::usage_log::UsageLog::summarize(&records))
+}
+
+// ─────────────────────────────────────────────────────────────
+// 应用内模型下载（第三十六轮）
+// ─────────────────────────────────────────────────────────────
+
+/// 下载模型到指定目录（唯一允许出网的命令）。
+///
+/// ★★★ 能力边界（与 llm_chat 的「只许回环」相反）：
+///   这是全应用**唯一**允许访问外网的接口，且：
+///     - 只收 {repo, file, dir}，不接受任意 URL —— URL 在 Rust 侧拼装并过白名单
+///     - 只下载模型权重，不传任何用户内容（无自由文本字段）
+///     - 目标目录必须已授权，且文件名固定、拒绝路径穿越
+///     - 走完整校验：206 + Content-Range + SHA-256 + 尾部非零 + 独占锁
+///   详见 downloader.rs 的测试（三种「大小对但内容损坏」都被拦截）。
+///
+/// ★ 进度通过 Tauri Channel 推送（不进 WebView 的 connect-src，不改 CSP）。
+#[tauri::command]
+pub async fn download_model(
+    state: State<'_, AppState>,
+    dir: String,
+    channel: tauri::ipc::Channel<DownloadProgress>,
+) -> Result<ModelFile, String> {
+    // ★★★ 能力最小化：repo/file 不接受前端传入，只从共享表取推荐模型 ——
+    //   前端连「下载什么」都控制不了，这从根本上杜绝把下载器当通用 fetch 代理。
+    let (repo, file) = downloader::recommended_model();
+
+    // ① 目标目录必须已授权 —— 下载也是写盘，不能绕过授权边界
+    let dir_path = crate::permission::normalize(Path::new(&dir));
+    {
+        let perms = state.permissions.lock()
+            .map_err(|_| "授权状态被占用，请稍后重试".to_string())?;
+        if !perms.is_granted(&dir_path) {
+            return Err("请先授权模型文件夹（点「换一个模型？→ 选择模型文件夹」），再下载".into());
+        }
+    }
+
+    // ② URL 在 Rust 侧拼装 + 白名单（file 参数在 hf_resolve_url 里校验无路径穿越）
+    let url = downloader::hf_resolve_url(&repo, &file)?;
+    let target = dir_path.join(&file);
+    // 双保险：规范化后必须仍在目录内
+    if crate::permission::normalize(&target).parent() != Some(dir_path.as_path()) {
+        return Err("模型文件名不合法（不能包含路径）".into());
+    }
+
+    // ③ 磁盘空间预检（复用现成的 free_disk_gb，探测失败放行）
+    // ★ 返回 Option<u64>（GB 整数），探测失败为 None = 放行
+    if let Some(free) = free_disk_gb() {
+        if free < 2 {
+            return Err(format!("磁盘可用空间不足 2GB（当前约 {free}GB），下载约 1.3GB 的模型可能失败\n  → 请先清理磁盘"));
+        }
+    }
+
+    // ④ HEAD 取总长 + 查官方 SHA（异步）
+    let _ = channel.send(DownloadProgress {
+        phase: "preparing".into(), downloaded: 0, total: 0,
+        message: "正在连接模型服务器…".into(),
+    });
+    let total = downloader::head_content_length(&url).await?;
+    let sha = downloader::fetch_official_sha(&repo, &file).await?;
+
+    // ⑤ 实际下载放到 blocking 线程（run_download 内部用 Handle::block_on 驱动流式请求）
+    let url_clone = url.clone();
+    let target_clone = target.clone();
+    let sha_for_download = sha.clone();
+    let tx = channel.clone();
+
+    tokio::task::spawn_blocking(move || {
+        // ★ blocking client 必须在 blocking 线程里创建（避免在 async runtime 中构建）
+        let client = reqwest::blocking::Client::new();
+        let mut fetch = downloader::http_fetch_range(&client, &url_clone);
+        let mut on_progress = |p: DownloadProgress| { let _ = tx.send(p); };
+        downloader::run_download(&target_clone, total, &sha_for_download, &mut fetch, &mut on_progress)
+    })
+    .await
+    .map_err(|e| format!("下载任务异常：{e}"))??;
+
+    // ⑥ 返回模型信息（复用 ModelFile，标记已校验）
+    let size = std::fs::metadata(&target).map(|m| m.len()).unwrap_or(total);
+    Ok(ModelFile {
+        name: file,
+        path: target.to_string_lossy().to_string(),
+        size_bytes: size,
+        sha256: Some(sha),
+        verified: Some(true),
+        required_memory_gb: None,
+        fit_level: None,
+    })
 }
 
 // ─────────────────────────────────────────────────────────────

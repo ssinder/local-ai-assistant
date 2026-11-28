@@ -36,6 +36,10 @@
 
 import { parse as parseYaml } from 'yaml'
 
+import {
+  PREVIEW_KIND_VALUES,
+  OUTPUT_ROLES,
+} from './preview-kinds.ts'
 import type {
   BusinessRule,
   ForEachStep,
@@ -46,10 +50,20 @@ import type {
 } from './types'
 import type { PreflightOptions } from './preflight.ts'
 import type { BudgetOptions } from './budget.ts'
-import { assertScenarioOffline } from './offline.ts'
+import {
+  assertScenarioOffline,
+  type OfflineCheckableStep,
+  type ToolNetworkScope,
+} from './offline.ts'
 import { getPath as stepRefGetPath, resolveStepRef } from './step-ref.ts'
 import type { ScenarioSource } from './host.ts'
+import type { ScriptTool } from './runner.ts'
+import type { ScenarioInputDecl, ScenarioOutputDecl } from './types.ts'
 import { basename, isAbsolute, resolve } from './paths.ts'
+import {
+  checkLoadedScenarioContract,
+  formatProductViolations,
+} from './scenario-contract.ts'
 
 // ─────────────────────────────────────────────────────────────
 // 类型
@@ -107,6 +121,28 @@ export interface LoadedScenario {
   preflight?: PreflightOptions
   /** ★★★ 运行预算配置（第二十二轮新增）—— 从 manifest 的 `budget:` 段读出 */
   budget?: BudgetOptions
+  /**
+   * ★★★★★ 场景自带的工具（第四十二轮新增）★★★★*
+   *
+   * ★★★ 为什么场景包要能自带工具：
+   *   平台工具表里 9 个工具有 **7 个是领域专用**
+   *   （合同规则库 / 论文解析 / Word 回写…）——
+   *   全部硬编码在引擎里 → **每加一个场景特有能力都要改引擎源码**。
+   *   → 12 个场景 = 12 次改引擎。
+   *
+   * ★★ 场景工具的权限边界**自动**落在 Rust 授权之内：
+   *   场景工具拿到的 `ctx.io` 在产品运行时是 Tauri 版，
+   *   每次 read/write 都会 `invoke` 到 Rust 的 `perms.check()`。
+   *   → 场景工具**绕不过**授权。
+   */
+  tools?: Record<string, ScriptTool>
+  /**
+   * ★ 场景工具的**网络能力声明**（按工具名）
+   *
+   * ★ 未声明 = 视为 `network`（最危险）→ local-only 场景加载失败。
+   *   → 白名单语义：忘了声明 = 会被拦住，而不是偷偷联网。
+   */
+  toolScopes?: Record<string, ToolNetworkScope>
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -473,7 +509,28 @@ export async function loadScenario(
   //   `scenarios/<场景id>/<相对路径>` 组织，绝对路径用不上。
   const scenarioKey = basename(dir)
   const raw = await readMaybe(source, scenarioKey, 'manifest.yaml')
-  if (raw === null) throw new Error(`场景清单不存在: ${manifestPath}`)
+  if (raw === null) {
+    // ★★★★ 第四十轮：产出 `SCENARIO_NOT_FOUND` 错误码
+    //
+    // ★ 为什么必须带码：
+    //   「找不到场景」与「场景包坏了」是**完全不同**的问题 ——
+    //     前者：用户选错了 / 应用安装不全 → 重装或换场景
+    //     后者：开发时改了 manifest → 修配置
+    //   而过去两者都是一句「场景清单不存在: <绝对路径>」——
+    //   用户看到路径根本不知道该干什么。
+    //
+    // ★★★ 为什么要绝对路径也要保留：
+    //   路径对**用户**没用，但对**排障**有用（能直接定位到哪个目录缺文件）。
+    //   → 两者都留：码给机器分类，路径给人定位。
+    const err = new Error(
+      `场景「${scenarioId}」不存在或缺少 manifest.yaml\n` +
+      `  → 场景包路径：${manifestPath}\n` +
+      `  → 如果你是用户：可能是应用安装不完整，请重新安装。\n` +
+      `  → 如果你是开发者：确认 scenarios 目录下确实有「${scenarioId}」这个场景包。`,
+    ) as Error & { errorCode?: string }
+    err.errorCode = 'SCENARIO_NOT_FOUND'
+    throw err
+  }
 
   const doc = parseYaml(raw) as Record<string, unknown>
   if (!doc || typeof doc !== 'object') {
@@ -491,14 +548,36 @@ export async function loadScenario(
   //     运行时才发现 → 用户已经点了「开始」，
   //     可能已经跑完了前几步（读到了简历原文）。
   //     加载时发现 → 场景根本进不来，泄密路径被彻底堵死。
+  // ★★★★★ 第四十二轮：**先加载场景工具**，再做离线校验 ★★★★★
+  //
+  //   ★★★ 为什么顺序不能反：
+  //     离线校验要判断「这个工具有没有联网能力」——
+  //     而**场景自带工具**的网络能力是它**自己声明**的（`network: none`）。
+  //     → 如果先做离线校验，场景工具的能力还**不知道**，
+  //       会被当成「未登记 = 最危险 = network」→ 误报拦下。
+  //
+  //   ★★ 这正是「白名单语义」的一个必要代价：
+  //     场景工具**必须显式声明**网络能力，否则被当成最危险的那种。
+  const { tools, toolScopes } = await loadScenarioTools(
+    doc['tools'],
+    manifest.id,
+    source,
+    manifestPath,
+  )
+
   assertScenarioOffline({
     id: manifest.id,
     privacy: manifest.privacy,
-    steps: (manifest.steps as Step[]).map((s) => ({
-      id: s.id,
-      type: s.type,
-      tool: s.type === 'script' ? (s as { tool?: string }).tool : undefined,
-    })),
+    // ★ 场景自带工具的网络能力（第四十二轮）
+    toolScopes,
+    // ★★★★★ 第四十二轮：**递归**展开 foreach.body ★★★★★
+    //
+    //   ★★★ 原来的漏洞（实测确认）：
+    //     这里只映射**顶层**步骤 → `foreach.body` 里的脚本步骤**完全没被检查**。
+    //     → `local-only` 场景能在循环体里放联网工具，零 violations。
+    //
+    //   → 现在递归展开，循环体里的工具同样受离线不变量约束。
+    steps: mapOfflineSteps(manifest.steps as Step[]),
   })
 
   const steps: LoadedStep[] = []
@@ -520,7 +599,149 @@ export async function loadScenario(
   //   静默忽略 = 场景作者以为自己配了预算，实际上没有。
   const budget = parseBudget(doc['budget'], manifestPath)
 
-  return { dir, manifest, steps, preflight, budget }
+  // ★★★★★ 场景能力声明（inputs / outputs）—— 第四十二轮新增 ★★★★★
+  const { inputs, outputs } = parseScenarioDecls(
+    doc,
+    manifestPath,
+    manifest.steps as Step[],
+  )
+
+  const loaded: LoadedScenario = {
+    dir,
+    manifest: { ...manifest, inputs, outputs } as ScenarioManifest,
+    steps,
+    preflight,
+    budget,
+    tools,
+    toolScopes,
+  }
+
+  // ★★★★★ 第五十轮：**加载期**执行契约校验（只拦 product 类）★★★★★
+  //
+  //   ★★★ 为什么这一步必须在**产品路径**里：
+  //     第四十六轮的教训 —— 测试验「工具能用」，产品验「声明对不对」，
+  //     两者可以一个绿一个崩。
+  //     → 契约的价值在于**每次加载场景都生效**，
+  //       而不是「跑测试时才检查」。
+  //
+  //   ★★ 为什么只拦 `product` 类：
+  //     契约类违规（步骤数对不上等）是**作者对测试的承诺**，
+  //     不是产品运行的前提 ——
+  //     场景改了一步而契约忘更新，场景**完全能正常工作**，
+  //     却因契约过期而加载失败 = 用户平白不能用（守卫越权）。
+  //     → 那部分由通用契约套件在测试期拦。
+  //
+  //   ★★ 为什么契约校验要放在**所有声明都解析完之后**：
+  //     校验需要看的是「解析后的结果」——
+  //     声明与步骤与产出物三者是否对得上。
+  const contractRaw = source.readContract ? await source.readContract(scenarioKey) : null
+  const contractViolations = checkLoadedScenarioContract(loaded, contractRaw)
+  const productErr = formatProductViolations(loaded, contractViolations)
+  if (productErr) {
+    throw new Error(productErr)
+  }
+
+  return loaded
+}
+
+/**
+ * ★★★★★ 加载场景包自带的工具（第四十二轮新增）★★★★*
+ *
+ * ## manifest 里的声明形态
+ *
+ * ```yaml
+ * tools:
+ *   - name: split_invoice          # manifest 里 `tool:` 引用的名字
+ *     module: tools/split.ts        # 相对场景目录的模块路径
+ *     export: splitInvoice          # 模块里导出的函数名（默认用 name）
+ *     network: none                 # 网络能力声明（不写 = network = 会被拦）
+ * ```
+ *
+ * ## ★★ 三条纪律
+ *
+ * ① **网络能力必须显式声明**
+ *    未声明 = 视为 `network`（最危险）→ local-only 场景加载失败。
+ *    → 白名单语义：忘了声明会被拦住，而不是偷偷联网。
+ *
+ * ② **场景工具不能覆盖平台工具**
+ *    否则场景可以起名叫 `read_file` 的工具、离线校验按名字判定 → 冒充安全工具。
+ *    → 由 `tool-registry.ts::registerScenario` 拒绝。
+ *
+ * ③ **模块路径必须过沙箱**
+ *    与 `readText` 同一个判据 —— 否则场景包能 import 目录外的任意模块。
+ */
+async function loadScenarioTools(
+  decl: unknown,
+  scenarioId: string,
+  source: ScenarioSource,
+  manifestPath: string,
+): Promise<{
+  tools?: Record<string, ScriptTool>
+  toolScopes?: Record<string, ToolNetworkScope>
+}> {
+  if (decl === undefined || decl === null) return {}
+
+  if (!Array.isArray(decl)) {
+    throw new Error(
+      `场景「${scenarioId}」的 tools 段必须是数组: ${manifestPath}\n` +
+      `  → 例：\n` +
+      `    tools:\n` +
+      `      - name: split_invoice\n` +
+      `        module: tools/split.ts\n` +
+      `        export: splitInvoice\n` +
+      `        network: none`,
+    )
+  }
+
+  if (!source.loadModule) {
+    throw new Error(
+      `场景「${scenarioId}」声明了自带工具，但当前宿主不支持加载代码模块: ${manifestPath}\n` +
+      `  → 如果这是内置场景，请检查打包配置是否包含了场景的代码模块。`,
+    )
+  }
+
+  const tools: Record<string, ScriptTool> = {}
+  const toolScopes: Record<string, ToolNetworkScope> = {}
+
+  for (const raw of decl as Array<Record<string, unknown>>) {
+    const name = String(raw?.['name'] ?? '').trim()
+    const modulePath = String(raw?.['module'] ?? '').trim()
+    const exportName = String(raw?.['export'] ?? name).trim()
+    const network = (raw?.['network'] ?? 'network') as ToolNetworkScope
+
+    if (!name) {
+      throw new Error(
+        `场景「${scenarioId}」的工具声明缺少 name: ${manifestPath}\n` +
+        `  → name 是 manifest 里 `+ '`tool:`' + ` 引用的名字，必须有。`,
+      )
+    }
+    if (!modulePath) {
+      throw new Error(
+        `场景「${scenarioId}」的工具「${name}」缺少 module: ${manifestPath}\n` +
+        `  → module 是相对场景目录的模块路径，如 `+ '`tools/split.ts`' + `。`,
+      )
+    }
+    if (network !== 'none' && network !== 'network') {
+      throw new Error(
+        `场景「${scenarioId}」的工具「${name}」的 network 声明无效: ${String(network)}\n` +
+        `  → 只能是 `+ '`none`' + ` 或 `+ '`network`' + `。`,
+      )
+    }
+
+    const mod = await source.loadModule(scenarioId, modulePath)
+    const fn = (mod as Record<string, unknown>)?.[exportName]
+    if (typeof fn !== 'function') {
+      throw new Error(
+        `场景「${scenarioId}」的模块 ${modulePath} 里没有导出「${exportName}」\n` +
+        `  → 可用的导出：${Object.keys(mod as Record<string, unknown>).join('、') || '（无）'}`,
+      )
+    }
+
+    tools[name] = fn as ScriptTool
+    toolScopes[name] = network
+  }
+
+  return { tools, toolScopes }
 }
 
 /**
@@ -616,6 +837,235 @@ export async function listScenarios(opts: LoadOptions): Promise<string[]> {
   return opts.source.listScenarioIds()
 }
 
+/**
+ * ★★★★★ 把步骤树映射成「离线检查要看的形状」（第四十二轮新增）★★★★★
+ *
+ * ★ 为什么要递归：
+ *   `foreach.body` 里的脚本步骤**同样受离线不变量约束** ——
+ *   「数据不出本机」是本产品唯一不可退让的承诺，
+ *   不能因为某个步骤**嵌在循环体里**就绕过它。
+ *
+ * ★ 为什么不在 `offline.ts` 里做递归：
+ *   那一层收到的是**已经拍平**的结构（离线检查关心的是「哪些工具被用到」）；
+ *   而这里是**原始的步骤树**（含 `body`）→ 转换在这里做最自然。
+ */
+/**
+ * ★★★★★ 校验场景的 `inputs` / `outputs` 声明（第四十二轮新增）★★★★*
+ *
+ * ★★★ 为什么必须在**加载期**校验：
+ *   声明错了（比如产出名与步骤的 output 对不上），
+ *   如果放到运行时才发现 → 用户点了「开始」才报错，白等一场。
+ *   → 加载期报错，场景作者开发时就撞到。
+ *
+ * ★★ 校验什么：
+ *   ① `outputs[].name` 必须与某个步骤的 `output:` 对上
+ *      —— 否则前端会去取一个**永远不存在**的产出 → 界面永远空白
+ *   ② `inputs[].name` 不能重复
+ *   ③ `inputs[].name` 的 type 只能是 file / text
+ */
+function parseScenarioDecls(
+  doc: Record<string, unknown>,
+  manifestPath: string,
+  steps: Step[],
+): { inputs?: ScenarioInputDecl[]; outputs?: ScenarioOutputDecl[] } {
+  // ── inputs ──
+  let inputs: ScenarioInputDecl[] | undefined
+  if (doc['inputs'] !== undefined && doc['inputs'] !== null) {
+    if (!Array.isArray(doc['inputs'])) {
+      throw new Error(`场景清单的 inputs 段必须是数组: ${manifestPath}`)
+    }
+    const seen = new Set<string>()
+    for (const raw of doc['inputs'] as Array<Record<string, unknown>>) {
+      const name = String(raw?.['name'] ?? '').trim()
+      if (!name) {
+        throw new Error(`场景清单的 inputs 里有一项缺少 name: ${manifestPath}`)
+      }
+      if (seen.has(name)) {
+        throw new Error(
+          `场景清单的 inputs 里「${name}」重复了: ${manifestPath}\n` +
+          `  → 输入名必须唯一（模板里用 {{input.${name}}} 引用）。`,
+        )
+      }
+      seen.add(name)
+      const type = String(raw?.['type'] ?? 'text')
+      // ★ 第四十三轮：enum（从固定选项里选）也是合法的输入类型
+      if (type !== 'file' && type !== 'text' && type !== 'enum') {
+        throw new Error(
+          `场景清单的输入「${name}」的 type 无效: ${String(type)}\n` +
+          `  → 只能是 file、text 或 enum。`,
+        )
+      }
+      // ★ enum 必须给 choices —— 否则渲染出来是一个空的分段控件，
+      //   用户点不了任何选项，而必填判定会说「缺这个字段」。
+      if (type === 'enum') {
+        const choices = Array.isArray(raw?.['choices']) ? raw['choices'] : []
+        if (choices.length === 0) {
+          throw new Error(
+            `场景清单的输入「${name}」是 enum，但没有给 choices: ${manifestPath}\n` +
+            `  → enum 必须列出可选项，否则界面渲染不出东西。`,
+          )
+        }
+      }
+    }
+    inputs = doc['inputs'] as ScenarioInputDecl[]
+  }
+
+  // ── outputs ──
+  let outputs: ScenarioOutputDecl[] | undefined
+  if (doc['outputs'] !== undefined && doc['outputs'] !== null) {
+    if (!Array.isArray(doc['outputs'])) {
+      throw new Error(`场景清单的 outputs 段必须是数组: ${manifestPath}`)
+    }
+    // ★ 收集所有步骤声明过的 output 名（含 foreach.body 里的）
+    const declared = new Set<string>()
+    const collect = (list: Step[]): void => {
+      for (const st of list) {
+        if (st.type === 'foreach') {
+          collect((st as ForEachStep).body ?? [])
+          continue
+        }
+        const o = (st as { output?: string }).output
+        if (o) declared.add(o)
+      }
+    }
+    collect(steps)
+
+    for (const raw of doc['outputs'] as Array<Record<string, unknown>>) {
+      const name = String(raw?.['name'] ?? '').trim()
+      if (!name) {
+        throw new Error(`场景清单的 outputs 里有一项缺少 name: ${manifestPath}`)
+      }
+      if (!declared.has(name)) {
+        throw new Error(
+          `场景清单声明了产出「${name}」，但没有任何步骤产出它: ${manifestPath}\n` +
+          `  → 产出名必须与某个步骤的 output: 一致。\n` +
+          `  → 当前步骤声明过的产出名：${[...declared].join('、') || '（无）'}`,
+        )
+      }
+    }
+    outputs = doc['outputs'] as ScenarioOutputDecl[]
+  }
+
+  return { inputs, outputs }
+}
+
+function mapOfflineSteps(steps: Step[]): OfflineCheckableStep[] {
+  const out: OfflineCheckableStep[] = []
+  for (const s of steps) {
+    if (s.type === 'script') {
+      out.push({ id: s.id, type: s.type, tool: (s as { tool?: string }).tool })
+    } else if (s.type === 'foreach') {
+      const fe = s as ForEachStep
+      out.push({ id: s.id, type: s.type, body: mapOfflineSteps(fe.body ?? []) })
+    } else {
+      out.push({ id: s.id, type: s.type })
+    }
+  }
+  return out
+}
+
+/**
+ * ★★★★★ manifest 的已知顶层键（第四十二轮新增）★★★★★
+ *
+ * ★★★ 为什么要这张表：
+ *   `normalizeManifest` 原本只校验 `id/name/version/steps` 四个字段，
+ *   其余键**拼错就被静默忽略** —— 实测：
+ *     `Budget:`（大写 B）→ 加载不报错，但 `parseBudget` 读 `doc['budget']`
+ *     得 `undefined` → 预算配置**永久失效**，而场景作者完全不知道为什么。
+ *
+ * ★★ 这是 R19「从未生效的约束比没有约束更危险」的形态：
+ *   场景作者看到「我配了预算」就放心了，而那条防护根本没生效。
+ *
+ * ★★★ 为什么在**加载期**报错（而不是运行时）：
+ *   运行时才发现 = 场景作者已经烧了 token、用户已经等了；
+ *   加载期 = 一秒内报错，且能精确指出「你是不是想写 budget」。
+ */
+const KNOWN_MANIFEST_KEYS = new Set([
+  'id',
+  'name',
+  'version',
+  'description',
+  'icon',
+  'privacy',
+  'triggers',
+  // ★★★★★ 触发词的语境约束（第五十轮新增）★★★★★
+  //   ★ 歧义句式（「解释一下」）必须带**场景特有的语境词**才算命中，
+  //     否则独占性 = 1 → 置信度满格 → 没有任何回落机会（实测误选）。
+  'triggerContext',
+  'minRamGB',
+  'minModelTier',
+  // ★★★★★ 第五十轮：计算后端约束改为「排除」语义 ★★★★★
+  //   旧的 `requiresGpu` 与 `backends` 已删除（第五十轮）：
+  //     - `requiresGpu` 与 `backends` 语义重叠（两个真相源）
+  //     - `backends` 是「允许列表」→ 默认值含全部后端 = 恒成立 = 空承诺
+  //   → 统一为 `excludeBackends`（排除列表，缺省 = 无约束）。
+  //   ★ 旧键**不在白名单里** → 加载期会报错并给出改名建议
+  //     （这正是「拼错键要报错」纪律的延伸：
+  //       旧的空承诺字段不会静默失效，而是明确告诉作者改名）。
+  'excludeBackends',
+  'steps',
+  // ★ 配置段
+  'budget',
+  'preflight',
+  // ★ 第四十二轮：平台化声明字段
+  'inputs',
+  'outputs',
+  'ui',
+  'tools',
+  // ★ 第四十二轮：能力对照（替代长段落 callout）
+  'capabilities',
+  // ★★★★★ 第五十轮：会话投影声明（让「第二段」这类指代能被表达）
+  'session',
+])
+
+/**
+ * ★ 找出「拼错的键」并给出改法提示
+ *
+ * ★★★ 为什么用**编辑距离**而不是精确匹配：
+ *   拼错的形态通常只有一两个字母之差（`Budget` / `budgets` / `budeget`），
+ *   精确匹配只能报「未知键」，作者还得自己猜该写什么。
+ *   → 给出「你是不是想写 X」能一步到位。
+ */
+function findUnknownManifestKeys(doc: Record<string, unknown>): string[] {
+  const unknown: string[] = []
+  for (const key of Object.keys(doc)) {
+    if (KNOWN_MANIFEST_KEYS.has(key)) continue
+    unknown.push(key)
+  }
+  return unknown
+}
+
+/** 猜用户是不是想写某个已知键（编辑距离 ≤ 2） */
+function suggestManifestKey(key: string): string | null {
+  let best: string | null = null
+  let bestDist = Infinity
+  for (const known of KNOWN_MANIFEST_KEYS) {
+    const d = editDistance(key.toLowerCase(), known.toLowerCase())
+    if (d < bestDist) {
+      bestDist = d
+      best = known
+    }
+  }
+  return bestDist <= 2 ? best : null
+}
+
+/** 简易编辑距离（Levenshtein）—— 只用于拼写提示，不需要性能 */
+function editDistance(a: string, b: string): number {
+  if (a === b) return 0
+  if (!a.length) return b.length
+  if (!b.length) return a.length
+  let prev = Array.from({ length: b.length + 1 }, (_, i) => i)
+  for (let i = 1; i <= a.length; i++) {
+    const cur = [i]
+    for (let j = 1; j <= b.length; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1
+      cur[j] = Math.min(prev[j]! + 1, cur[j - 1]! + 1, prev[j - 1]! + cost)
+    }
+    prev = cur
+  }
+  return prev[b.length]!
+}
+
 function normalizeManifest(doc: Record<string, unknown>, path: string): ScenarioManifest {
   const required = ['id', 'name', 'version']
   for (const k of required) {
@@ -624,7 +1074,411 @@ function normalizeManifest(doc: Record<string, unknown>, path: string): Scenario
   if (!Array.isArray(doc.steps) || doc.steps.length === 0) {
     throw new Error(`场景清单没有 steps: ${path}`)
   }
-  return doc as unknown as ScenarioManifest
+
+  // ★★★★★ 第四十二轮：未知键在**加载期**报错（不再静默忽略）★★★★★
+  //
+  //   ★★★ 为什么这必须做（实测确认）：
+  //     拼错的配置键 → 加载不报错 → 配置**永久失效** →
+  //     场景作者以为防护生效了，实际没有 → R19 的形态。
+  //     12 个场景 × 4 个配置段 = 48 个拼错机会。
+  const unknown = findUnknownManifestKeys(doc)
+  if (unknown.length > 0) {
+    const lines = unknown.map((k) => {
+      const hint = suggestManifestKey(k)
+      return hint
+        ? `  - 「${k}」—— 你是想写「${hint}」吗？`
+        : `  - 「${k}」—— 场景清单不认识这个字段`
+    })
+    throw new Error(
+      `场景清单有无法识别的字段: ${path}\n` +
+      `${lines.join('\n')}\n` +
+      `  → 拼错的配置项会被**静默忽略**，看起来配了、实际没生效。\n` +
+      `  → 已知字段：${[...KNOWN_MANIFEST_KEYS].join('、')}`,
+    )
+  }
+
+  // ★★★★★ 第四十五轮：**嵌套字段**的取值白名单校验 ★★★★★
+  //
+  //   ★★★ 为什么顶层键校验不够：
+  //     `KNOWN_MANIFEST_KEYS` 只管**顶层键**——
+  //     于是嵌套字段全是自由落体：
+  //       - `outputs[].preview: dows`（拼错）→ 加载期不报错
+  //         → 落进默认的 `changes` 渲染器 → **静默降级**
+  //       - `capabilities[].kind: dows` → 落进 `does` 的默认分支 → 静默降级
+  //       - `inputs[].type: flie` → 加载期已修（第四十三轮加 enum 时漏改）
+  //
+  //   ★ 第四十五轮审计实测：`translate` 声明了 `preview: translate`
+  //     而渲染器**没有这个分支** → 界面**没有任何预览**，
+  //     而**加载期一声不吭**。
+  //     → 这类「拼错 / 写了但没实现」必须**在加载期暴露**。
+  assertNestedFieldValues(doc, path)
+
+  // ★★★★★ 第五十轮：解析并校验 `session:` 段 ★★★★★
+  const session = parseSessionDecl(doc['session'], path)
+  const manifest = doc as unknown as ScenarioManifest
+  if (session) manifest.session = session
+
+  return manifest
+}
+
+/**
+ * ★★★★★ 解析 `session:` 段（会话投影声明）★★★★★
+ *
+ * ★★ 为什么必须**严格校验**：
+ *   第四十六轮的纪律 —— 拼错的配置会被**静默忽略**，
+ *   场景作者以为配了投影，实际没有 →
+ *   用户说「再改第二段」时系统听不懂，且**没有任何报错**。
+ *
+ * ★★ 校验的项：
+ *   - 必须是对象
+ *   - `from` 必填（从哪个产出物取）
+ *   - `path` / `titleField` 若给了必须是字符串
+ *   - `ordinalBase` 若给了必须是整数
+ *   - 键名必须已知（拼错即报错）
+ */
+const SESSION_KEYS = new Set([
+  'from', 'path', 'titleField', 'ordinalBase', 'unitNoun',
+  // ★★★★★ 第五十轮：「按单元重跑」的入口 ★★★★★
+  'replayStep',
+])
+
+function parseSessionDecl(
+  raw: unknown,
+  manifestPath: string,
+): ScenarioManifest['session'] | undefined {
+  if (raw === undefined || raw === null) return undefined
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error(`场景清单的 session 段必须是对象: ${manifestPath}`)
+  }
+  const d = raw as Record<string, unknown>
+
+  for (const k of Object.keys(d)) {
+    if (!SESSION_KEYS.has(k)) {
+      throw new Error(
+        `场景清单的 session 段里有未知的键「${k}」: ${manifestPath}\n` +
+        `  → 允许的键：${[...SESSION_KEYS].join('、')}\n` +
+        `  → 拼错的键会被静默忽略 = 空承诺（第四十六轮的教训）。`,
+      )
+    }
+  }
+
+  const from = String(d['from'] ?? '').trim()
+  if (!from) {
+    throw new Error(
+      `场景清单的 session 段缺少 from: ${manifestPath}\n` +
+      `  → from 是「从哪个产出物取可寻址单元」，例：from: translated`,
+    )
+  }
+
+  const out: NonNullable<ScenarioManifest['session']> = { from }
+
+  if (d['path'] !== undefined) {
+    const p = String(d['path'] ?? '').trim()
+    if (!p) {
+      throw new Error(`场景清单的 session.path 不能是空串: ${manifestPath}`)
+    }
+    out.path = p
+  }
+
+  if (d['titleField'] !== undefined) {
+    const t = String(d['titleField'] ?? '').trim()
+    if (!t) {
+      throw new Error(`场景清单的 session.titleField 不能是空串: ${manifestPath}`)
+    }
+    out.titleField = t
+  }
+
+  if (d['ordinalBase'] !== undefined) {
+    const n = d['ordinalBase']
+    if (typeof n !== 'number' || !Number.isInteger(n)) {
+      throw new Error(`场景清单的 session.ordinalBase 必须是整数: ${manifestPath}`)
+    }
+    out.ordinalBase = n
+  }
+
+  if (d['replayStep'] !== undefined) {
+    const rs = String(d['replayStep'] ?? '').trim()
+    if (!rs) {
+      throw new Error(`场景清单的 session.replayStep 不能是空串: ${manifestPath}`)
+    }
+    out.replayStep = rs
+  }
+
+  if (d['unitNoun'] !== undefined) {
+    const u = String(d['unitNoun'] ?? '').trim()
+    if (!u) {
+      throw new Error(`场景清单的 session.unitNoun 不能是空串: ${manifestPath}`)
+    }
+    out.unitNoun = u
+  }
+
+  return out
+}
+
+/**
+ * ★★★★★ 嵌套字段的取值白名单校验（第四十五轮新增）★★★★★
+ *
+ * ## ★★★ 为什么必须有这一层
+ *
+ * 顶层键校验（`KNOWN_MANIFEST_KEYS`）能挡住「字段名拼错」，
+ * 但挡不住「**取值**拼错」——
+ * 而取值拼错的后果是**静默降级**：界面看起来正常，只是少了一部分。
+ *
+ * ## ★★ 判据
+ *
+ * 一个字段的取值如果**只能**是某个枚举里的几个值，
+ * 那它就该有白名单 —— 因为「枚举之外的取值」一定是写错了，
+ * 而不是「想表达某种新意思」。
+ */
+function assertNestedFieldValues(doc: Record<string, unknown>, path: string): void {
+  const problems: string[] = []
+
+  // ── outputs[].preview ──
+  // ★ 白名单由**类型**派生（第四十七轮）——
+  //   之前这里是手写的字符串数组，而 `types.ts` 的联合类型是另一份 →
+  //   两者会漂移（第四十五轮加 translate 时就漂移过一次）。
+  const PREVIEW_KINDS = new Set<string>(PREVIEW_KIND_VALUES)
+  const outputs = Array.isArray(doc['outputs']) ? (doc['outputs'] as Record<string, unknown>[]) : []
+  outputs.forEach((o, i) => {
+    if (!o || typeof o !== 'object') return
+    const pv = o['preview']
+    if (pv !== undefined && !PREVIEW_KINDS.has(String(pv))) {
+      problems.push(
+        `  - outputs[${i}].preview: ${String(pv)} —— 只能是 ${PREVIEW_KIND_VALUES.join(' / ')}`,
+      )
+    }
+    // ── outputs[].role ──
+    const rl = o['role']
+    if (rl !== undefined && !OUTPUT_ROLES.includes(String(rl) as (typeof OUTPUT_ROLES)[number])) {
+      problems.push(
+        `  - outputs[${i}].role: ${String(rl)} —— 只能是 ${OUTPUT_ROLES.join(' / ')}`,
+      )
+    }
+    // ── outputs[].kind ──
+    const kd = o['kind']
+    if (kd !== undefined && !['json', 'text', 'docx'].includes(String(kd))) {
+      problems.push(`  - outputs[${i}].kind: ${String(kd)} —— 只能是 json / text / docx`)
+    }
+  })
+
+  // ── capabilities[].kind ──
+  const CAP_KINDS = new Set(['does', 'not', 'guard'])
+  const caps = Array.isArray(doc['capabilities']) ? (doc['capabilities'] as Record<string, unknown>[]) : []
+  caps.forEach((c, i) => {
+    if (!c || typeof c !== 'object') return
+    const k = c['kind']
+    if (k !== undefined && !CAP_KINDS.has(String(k))) {
+      problems.push(`  - capabilities[${i}].kind: ${String(k)} —— 只能是 does / not / guard`)
+    }
+  })
+
+  // ── inputs[].type ──
+  const IN_TYPES = new Set(['file', 'text', 'enum'])
+  const inputs = Array.isArray(doc['inputs']) ? (doc['inputs'] as Record<string, unknown>[]) : []
+  inputs.forEach((inp, i) => {
+    if (!inp || typeof inp !== 'object') return
+    const t = inp['type']
+    if (t !== undefined && !IN_TYPES.has(String(t))) {
+      problems.push(`  - inputs[${i}].type: ${String(t)} —— 只能是 file / text / enum`)
+    }
+  })
+
+  // ── privacy ──
+  const pv = doc['privacy']
+  if (pv !== undefined && !['local-only'].includes(String(pv))) {
+    problems.push(`  - privacy: ${String(pv)} —— 本产品只支持 local-only`)
+  }
+
+  // ── outputs[] 的角色一致性（第四十七轮新增）──
+  //
+  // ★★★ 为什么要有这一条：
+  //   「哪个是主产出」现在是**声明**（`role: primary`）——
+  //   → 但如果声明得**矛盾**（两个 primary、或一个都没有），
+  //     前端会静默按顺序兜底 → 用户看到的又是错位的产出。
+  //   → 所以矛盾必须在**加载期**暴露。
+  //
+  // ★ 注意「一个都没有」是**合法**的（老场景包不声明 role）：
+  //   缺省按顺序兜底 → 第一个是 primary。
+  const outList = Array.isArray(doc['outputs'])
+    ? (doc['outputs'] as Record<string, unknown>[])
+    : []
+  const declaredPrimary = outList.filter(
+    (o) => o && typeof o === 'object' && o['role'] === 'primary',
+  )
+  if (declaredPrimary.length > 1) {
+    problems.push(
+      `  - 有 ${declaredPrimary.length} 个产出声明了 role: primary —— 只能有一个`,
+    )
+  }
+
+  if (problems.length > 0) {
+    throw new Error(
+      `场景清单有无法识别的取值: ${path}\n` +
+      `${problems.join('\n')}\n` +
+      `  → 拼错的取值会**静默降级**（界面看起来正常，只是少了一部分）。\n` +
+      `  → 例如 preview 写错 → 落进默认渲染器 → 预览空白且没有任何报错。`,
+    )
+  }
+}
+
+/**
+ * ★★★★★ foreach 的 body 只允许 `llm` / `script`（第四十一轮新增）★★★★★
+ *
+ * ## ★★★ 这个校验拦下的是什么
+ *
+ * `types.ts` 的 `ForEachStep.body` 注释早就写明了这条规则，
+ * 但注释**不是校验** —— 场景作者照着直觉写就会中招。
+ *
+ * ### ① body 里放 `branch` → **分支静默失效，且流程报成功**
+ *
+ * 实测（真实 Runner 路径，第四十一轮探针）：
+ * ```
+ *   期望工具调用： ["pathTravel", "pathOffice"]        ← 每项只走一条路
+ *   实际工具调用： ["pathTravel", "pathOffice", "pathTravel", "pathOffice"]
+ *   ok = true                                            ← ★ 流程报成功
+ * ```
+ *
+ * 根因：`applyBranch()` 改写的是**顶层队列**，
+ * 而 foreach 的 body 是另一个队列（`runForEach` 里逐个 `runStep`），
+ * body 里的 branch 分支只登记了值、**从不改写任何队列**
+ * → body 里的所有步骤**全都执行** → 分支的互斥性彻底消失。
+ *
+ * ★★ 为什么这比「报错失败」危险得多：
+ *   报错失败 → 用户知道出事了；
+ *   报成功 → 用户拿到一份**结构完整但内容全错**的结果。
+ *   票据录入场景会产出「每张发票都填了所有类别的表」，金额科目全错，
+ *   而界面显示「完成」。
+ *
+ * ### ② body 里嵌套 `foreach` → 「跑了多少步」无法估算
+ *
+ * 预算的 `maxSteps` 是按「场景声明的步骤数」估的，
+ * 嵌套后实际步数变成 N×M —— 场景作者写 `maxSteps: 200` 时
+ * 根本不知道实际会跑多少 → **预算失去意义**。
+ *
+ * ## ★★ 为什么不自动豁免，而是直接报错
+ *
+ * 项目在 `sanity.skip` 上已经确立了这条纪律：
+ * **关闭某个约束必须是「显式声明」，而不是引擎发现误伤就自动关**。
+ * → 同理：这里不做「智能降级」，直接告诉场景作者「这样写不对，为什么不对，怎么改」。
+ */
+function assertValidForEachBody(step: Step, forEachId: string, scenarioKey: string): void {
+  const type = step.type
+
+  if (type === 'branch') {
+    throw new Error(
+      `场景「${scenarioKey}」的 foreach 步骤「${forEachId}」里不能放 branch 步骤` +
+      `（branch 的 id 是「${step.id}」）。\n` +
+      `  → 原因：分支的「路径互斥」靠改写顶层步骤队列实现，` +
+      `而 foreach 的循环体是另一个队列 —— 放进去之后每项都会把所有分支都跑一遍，` +
+      `而且流程仍然显示成功。\n` +
+      `  → 改法：把「分类 → 走不同路」这层逻辑放到 foreach **外面**` +
+      `（先分类，再对每一类各起一个 foreach），` +
+      `或者在一个 llm 步骤里同时完成分类与处理。`,
+    )
+  }
+
+  if (type === 'foreach') {
+    throw new Error(
+      `场景「${scenarioKey}」的 foreach 步骤「${forEachId}」里不能嵌套 foreach` +
+      `（内层的 id 是「${step.id}」）。\n` +
+      `  → 原因：嵌套后实际执行步数变成「外层项数 × 内层项数」，` +
+      `而预算里的 maxSteps 是按声明步数估的 —— 嵌套会让预算失去意义` +
+      `（跑失控了也不会被拦住）。\n` +
+      `  → 改法：把两层循环拆成两个前后相继的 foreach，` +
+      `或者在一个 llm 步骤里一次处理完。`,
+    )
+  }
+}
+
+/**
+ * ★★★★★ 步骤级的**未知键校验**（第五十轮新增）★★★★★
+ *
+ * ★★★★ 为什么要有这一层（实测踩到的空承诺）：
+ *   我在 **LLM 步骤**上写了 `guard: { mode: none }`，
+ *   以为「分析产出短于表格 → 关掉内容守恒护栏」。
+ *   → 但 `guard` 是 **ForEachStep** 的字段，LLM 步骤**没有**它。
+ *   → 顶层键有白名单（第四十二轮），**步骤对象却没有** → 静默忽略。
+ *   → 场景照常能跑（内容守恒本来就在 foreach 里做），
+ *     但作者**以为配了开关，实际没有** → 空承诺。
+ *
+ * ★★ 白名单按**步骤类型**分（不同类型的字段不同）。
+ *   manifest 用 snake_case，TS 侧是 camelCase —— 两套都要认
+ *   （因为 `loadStep` 里两种写法都接受）。
+ */
+const STEP_KEYS: Record<string, Set<string>> = {
+  llm: new Set([
+    'id', 'type', 'label',
+    'system', 'user', 'schema',
+    'temperature', 'max_tokens', 'maxTokens',
+    'output',
+    'prompt_ref', 'promptRef', 'schema_ref', 'schemaRef', 'schema_name', 'schemaName',
+    'business_rules', 'businessRules',
+    'sanity',
+    // ★ `guard` **不属于** LLM 步骤 —— 它是 ForEachStep 的字段
+  ]),
+  script: new Set([
+    'id', 'type', 'label', 'tool', 'args',
+    'permission', 'output', 'requires_permission', 'requiresPermission',
+  ]),
+  branch: new Set([
+    'id', 'type', 'label',
+    // ★★ 必须照抄 `types.ts::BranchStep` 的真实字段 ★★
+    //   我第一版凭印象写成了 `condition`/`then`/`else` →
+    //   → **contract-review 场景直接加载失败**（我自己的白名单挡住了产品）。
+    //   → 教训：白名单是**契约**，必须对着契约写，不能凭印象。
+    'basedOn', 'based_on',
+    'branches',
+    'output',
+  ]),
+  foreach: new Set([
+    'id', 'type', 'label',
+    'items', 'item_var', 'itemVar',
+    'body', 'output',
+    'on_error', 'onError',
+    'max_item_retries', 'maxItemRetries',
+    'keep_going', 'keepGoing',
+    // ★ `guard` 只属于 foreach
+    'guard',
+  ]),
+}
+
+function assertValidStepKeys(step: Step, scenarioKey: string): void {
+  const type = String((step as { type?: unknown }).type ?? '')
+  const allowed = STEP_KEYS[type]
+  if (!allowed) return
+
+  const unknown = Object.keys(step as unknown as Record<string, unknown>).filter(
+    (k) => !allowed.has(k),
+  )
+  if (unknown.length === 0) return
+
+  const lines = unknown.map((k) => {
+    // ★ 给出「你是不是想写」的建议（与顶层的编辑距离提示同风格）
+    const hint = suggestManifestKey(k) ?? suggestStepKey(k, allowed)
+    return hint
+      ? `  - 「${k}」—— 你是想写「${hint}」吗？`
+      : `  - 「${k}」—— ${type} 步骤不认识这个字段`
+  })
+  throw new Error(
+    `场景「${scenarioKey}」里有步骤写了无法识别的字段:\n` +
+    `${lines.join('\n')}\n` +
+    `  → 拼错的字段会被**静默忽略**，看起来配了、实际没生效。\n` +
+    `  → ${type} 步骤允许的字段：${[...allowed].join('、')}`,
+  )
+}
+
+/** ★ 猜用户是不是想写某个步骤字段（编辑距离 ≤ 2） */
+function suggestStepKey(key: string, allowed: Set<string>): string | null {
+  let best: string | null = null
+  let bestDist = 3
+  for (const a of allowed) {
+    const d = editDistance(key, a)
+    if (d < bestDist) {
+      bestDist = d
+      best = a
+    }
+  }
+  return bestDist <= 2 ? best : null
 }
 
 async function loadStep(
@@ -632,6 +1486,23 @@ async function loadStep(
   source: ScenarioSource,
   scenarioKey: string,
 ): Promise<LoadedStep> {
+  // ★★★★★ 第五十轮：**步骤级的未知键也要报错** ★★★★★
+  //
+  //   ★★★ 实测踩到的空承诺（第五十轮建 table-analyze 场景时）：
+  //     我在 **LLM 步骤**上写了 `guard: { mode: none }`，
+  //     以为「分析产出短于表格 → 要关掉内容守恒护栏」。
+  //     → 但 `guard` 是 **ForEachStep** 的字段，LLM 步骤**没有**它。
+  //     → 而加载期**不校验步骤级未知键** → `guard: none` 被**静默忽略**。
+  //     → 场景能正常跑（因为内容守恒本来就在 foreach 里做），
+  //       但作者以为配了护栏开关，实际**没有**。
+  //     → 这就是「空承诺」的又一个形态：**配在了不存在的地方**。
+  //
+  //   ★★★ 为什么要现在修：
+  //     顶层键有白名单（第四十二轮），
+  //     但**嵌套的步骤对象没有** → 步骤作者有大量拼错机会。
+  //   → 判据与顶层一致：**拼错必须当场报错**，不能静默。
+  assertValidStepKeys(step, scenarioKey)
+
   if (step.type === 'foreach') {
     // ★★★★ 第二十八轮新增：foreach 的 body 也要走同一套解析
     //
@@ -648,6 +1519,33 @@ async function loadStep(
     const fe = step as ForEachStep
     const body: LoadedStep[] = []
     for (const s of fe.body ?? []) {
+      // ★★★★★ 第四十一轮：**加载期**校验 body 里允许的步骤类型 ★★★★★
+      //
+      //   ★★★ 为什么必须在这里拦（而不是让它在运行时静默失效）：
+      //
+      //     `types.ts` 的 `ForEachStep.body` 注释明文写着
+      //     「只能是 llm / script 步骤 —— **不能嵌套 foreach**，
+      //       **也不能有 branch**」。
+      //     但那是**注释**，不是**校验** —— 场景作者照着写就会中招。
+      //
+      //   ★★★ 实测（第四十一轮探针，真实 Runner 路径）：
+      //
+      //     foreach body 里放 branch + 两个分支目标步骤：
+      //       期望工具调用： ["pathTravel", "pathOffice"]
+      //       实际工具调用： ["pathTravel", "pathOffice", "pathTravel", "pathOffice"]
+      //       ok = true          ← ★★ 流程**报成功**
+      //
+      //     ★★ 这是本项目最危险的一类缺陷 ——「看起来对但其实错了」：
+      //       不报错、不警告、流程成功，
+      //       而每个循环项都**跑完了两条路**（分支的互斥性完全失效）。
+      //       → 票据录入场景会产出一张「每张发票都填了所有类别的表」，
+      //         金额和科目全错，**而界面显示「完成」**。
+      //
+      //   ★★ 为什么在**加载期**拦，而不是运行期：
+      //     运行期再拦 = 已经烧了 token、已经让用户等了；
+      //     加载期拦 = 一秒内报错，且错误信息能精确指出是哪个场景的哪个步骤。
+      //     → 场景作者在开发阶段就会撞到，而不是在用户手上。
+      assertValidForEachBody(s, fe.id, scenarioKey)
       body.push(await loadStep(s, source, scenarioKey))
     }
     return { ...fe, body } as LoadedStep

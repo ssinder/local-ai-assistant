@@ -16,18 +16,73 @@ triggers:
 # ★ 与 resume-rewrite 同档 —— 2B 模型够用（只判规则命中的条款）
 minRamGB: 6
 minModelTier: small
-backends: [cuda, vulkan, metal, cpu]
 
 # ★★ 输入预检 —— 合同比简历更怕「输入不完整」
 #   合同条款被截断 = 漏掉的风险条款 = 用户以为没问题
 preflight:
   minChars: 100
-  expectExtensions: [".txt", ".md", ".text"]
+  # ★ .docx 走 splitContractTool 内部分流（二进制解析），不经 readFileTool
+  #   —— 合同大多是 Word，不支持会被直接理解成「这软件不支持我的文件」
+  expectExtensions: [".txt", ".md", ".text", ".docx", ".pdf"]
   expectKeywords: ["第", "条", "合同", "甲方", "乙方"]
+
+# ★★★★★ 场景能力声明（第四十二轮新增）★★★★★
+ui:
+  tab: 审合同
+  title: 审查你的合同
+  runLabel: 开始审查
+  intro: 按条款逐条看，用固定的数值规则扫描常见风险，再逐条判断对你是否不利。
+  detailsTitle: 详细说明：规则怎么算、结论怎么核对
+  details: |
+    **不会做什么：**不改你的合同原文、不替你改条款、不编造原文里没有的条款。
+
+    **规则命中的风险一定会出现在报告里** —— 这部分是按数值算出来的，不是模型说的；模型判定的部分会标注理由，**你得自己核对**。
+
+    **这不是法律意见**：重大合同请找执业律师复核。
+
+inputs:
+  - name: file
+    type: file
+    label: 合同文件
+    required: true
+    # ★★★★ 第四十五轮修正：补上 .docx（第四十五轮审计发现）★★★★
+    #
+    #   ★★★ 为什么原来少了 .docx：
+    #     `accept`（前端文件卡片判「格式支持吗」）写的是 [.txt, .md]，
+    #     而同一份 manifest 的 `preflight.expectExtensions` 含 .docx，
+    #     且 `split_contract` **确实有 .docx 二进制解析路径**。
+    #     → **同一份 manifest 里两处声明互相矛盾**。
+    #     → 前端信 accept → 用户选 .docx 合同 → 卡片立刻红字
+    #       「不支持 .docx 格式」并**禁止运行**——
+    #       把一个后端完全支持的功能挡在了门外。
+    #
+    #   ★ 判据：**支持哪些格式**只能有一处真相 ——
+    #     界面（accept）与引擎（expectExtensions）必须一致。
+    accept: [".txt", ".md", ".docx", ".pdf"]
+    hint: 可以用 Word 文件，也可以用文本文件。合同会用「第 X 条」切开逐条看。
+        注意：PDF 需要是「能选中复制文字」的那种 —— 扫描件和设计软件导出的图片版 PDF 读不出文字。
+
+outputs:
+  - name: report
+    role: primary
+    label: 审查完成，结果已保存到：
+    file: 合同审查报告.json
+    kind: json
+    preview: contract-report
+    previewTitle: 审查结果速览
+
+capabilities:
+  - kind: does
+    text: 按条款逐条看，扫描常见风险并给出谈判建议
+  - kind: not
+    text: 不改你的合同原文、不替你改条款、不编造条款
+  - kind: guard
+    text: 规则命中的风险一定出现，模型判定会标注理由让你核对
 
 steps:
   # ── 1. 读合同 + 按条切开（脚本，确定性）──────────────────
   - id: read_contract
+    label: 读取合同
     type: script
     tool: split_contract
     args:
@@ -44,6 +99,7 @@ steps:
   #   ★ 规则命中项在后面的汇总步骤里是**必须照抄**的，
   #     模型无权改写 —— 这是本场景可信度的来源。
   - id: scan_rules
+    label: 按规则逐条扫描
     type: script
     tool: scan_contract_rules
     args:
@@ -60,6 +116,7 @@ steps:
   #     「找到第 4 条的完整正文」是确定性定位，不是理解任务。
   #     让模型做定位 = 让它可能找到别的条款 = 风险张冠李戴。
   - id: collect_flagged
+    label: 汇总可疑条款
     type: script
     tool: collect_flagged_clauses
     args:
@@ -87,6 +144,7 @@ steps:
   #     deep_review 的 prompt 变量解析不了 → 流程失败。
   #   → 指向路径的**第一个步骤**，区间才会包含整条路径。
   - id: judge_risk
+    label: 判断风险等级
     type: branch
     basedOn: scan_rules.highCount
     branches:
@@ -95,6 +153,7 @@ steps:
 
   # ── 6a. 轻量路径：没有高危规则 ───────────────────────────
   - id: light_review
+    label: 快速审查
     type: llm
     system: 你是合同审查报告撰写者，只做客观汇总。
     prompt_ref: prompts/summarize_light.tmpl
@@ -152,6 +211,7 @@ steps:
   #   ★ 两条路径的 export 都写到同一个 {{output.path}}，
   #     但只有一条会执行 —— 互斥路径保证了这一点。
   - id: export_light
+    label: 保存审查结果
     type: script
     tool: write_file
     args:
@@ -175,6 +235,7 @@ steps:
   #     合理性校验判定「输出没有任何内容」→ **整个流程失败**。
   #     → 所以它必须**只在精查路径里跑**。
   - id: analyze_clauses
+    label: 逐条分析条款
     type: llm
     system: 你是合同条款分析器，只按给定条款原文归类与判断，不创作。
     prompt_ref: prompts/analyze.tmpl
@@ -296,6 +357,9 @@ steps:
           }
 
   - id: deep_review
+
+    label: 逐条深度审查
+
     type: llm
     system: 你是合同审查报告撰写者，确定性命中项必须照抄。
     prompt_ref: prompts/summarize.tmpl
@@ -395,6 +459,7 @@ steps:
 
   # ── 精查路径的导出 ────────────────────────────────────────
   - id: export_deep
+    label: 保存审查结果
     type: script
     tool: write_file
     args:

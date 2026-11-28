@@ -1,0 +1,33 @@
+# ★ 场景契约 —— 「我期望什么」的声明
+#
+# ★ 通用契约套件自动遍历所有场景包并验证这里的声明。
+#   → 加一个新场景的测试成本 = 写这一个文件。
+
+expect:
+  # 步骤数（不含 foreach body 里的步骤）
+  steps: 7
+
+  outputs:
+    - name: translated
+      kind: text
+      preview: false
+      file: true
+    - name: segments
+      kind: json
+      preview: true
+      file: true
+
+  inputs:
+    - name: file
+      type: file
+      required: true
+    - name: target_lang
+      type: enum
+      required: true
+
+  usesForeach: true
+  hasBusinessRules: true
+  # ★ 翻译场景必须**显式关闭**内容守恒护栏 ——
+  #   翻译产出天然短于/长于原文，用默认阈值必然被拦。
+  #   → 这条声明本身就是「护栏下沉机制」的可执行验证。
+  guardMode: none

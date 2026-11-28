@@ -468,3 +468,116 @@ function defaultUnzip(data: Uint8Array): Record<string, Uint8Array> {
   }
   return fflateModule.unzipSync(data)
 }
+
+// ─────────────────────────────────────────────────────────────
+// ★★★★ 定点回写（第三十九轮）—— 保留原 .docx 的全部格式
+// ─────────────────────────────────────────────────────────────
+
+/** 回写所需的 zip 能力（由 getFflate() 提供，便于测试注入） */
+export interface DocxZipDeps {
+  unzipSync: (d: Uint8Array) => Record<string, Uint8Array>
+  zipSync: (f: Record<string, Uint8Array>) => Uint8Array
+  strToU8: (s: string) => Uint8Array
+}
+
+/** 段落 index → 润色后文本（只回写列出的段落，其余原样） */
+export type DocxReplacements = Record<number, string>
+
+/** 文本 → XML 转义（与 decodeXmlEntities 严格互逆） */
+function encodeXmlEntities(s: string): string {
+  return s
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;')
+}
+
+/**
+ * ★★ 把一段润色后的纯文本写进 `<w:p>` 块的第一个 `<w:t>`，
+ *    其余 `<w:t>` 清空 —— 保留所有 run 的 `<w:rPr>` 样式。
+ *
+ * ★ 为什么这样而不是「删掉所有 run 重建」：
+ *   一个段落常被 Word 切成多个 run（比如「**粗体**正常」是两个 run），
+ *   每个 run 有自己的字体/颜色/加粗。重建会全部丢失。
+ *   → 只改文字、不动结构，是最保守也最安全的做法。
+ *
+ * ★ 换行处理：纯文本里的 `\n` 转成 `</w:t><w:br/><w:t>` ——
+ *   既表达换行，又保持在同一个 run 的样式作用域内。
+ */
+export function replaceParagraphText(pXml: string, newText: string): string {
+  const escaped = encodeXmlEntities(newText).replace(/\n/g, '</w:t><w:br/><w:t>')
+  // ★ 独立检查（不用带 g 的正则 lastIndex，避免状态污染）
+  if (!/<w:t\b[^>]*>/.test(pXml)) {
+    // 段落里一个 <w:t> 都没有（极端情况）→ 在 </w:p> 前插入一个
+    return pXml.replace(/<\/w:p>/, `<w:r><w:t>${escaped}</w:t></w:r></w:p>`)
+  }
+  let first = true
+  return pXml.replace(/(<w:t\b[^>]*>)([\s\S]*?)(<\/w:t>)/g, (_all, open: string, _old: string, close: string) => {
+    if (first) {
+      first = false
+      return `${open}${escaped}${close}`
+    }
+    // ★ 其余 run 的文本清空，但保留 <w:t> 标签本身与其属性（xml:space 等）
+    return `${open}${close}`
+  })
+}
+
+/**
+ * ★★★★ 对原 .docx 定点回写段落文本 —— 保留全部格式。
+ *
+ * @param bytes  原 .docx 字节
+ * @param replacements 段落序号 → 新文本（只回写列出的段落）
+ * @param deps   zip 能力（getFflate() 提供）
+ * @returns 新的 .docx 字节（其他 ZIP 成员原样打包回去）
+ *
+ * ★ 不变量（每条都有测试）：
+ *   1. 未列出的段落字节**完全不变**
+ *   2. 非正文成员（styles.xml / 页眉 / 图片）**完全不变**
+ *   3. 被替换段落的样式标签（<w:pPr>/<w:rPr>）**完整保留**
+ *   4. 替换文本经过 XML 转义（不会破坏 XML 结构）
+ */
+export function rewriteDocxParagraphs(
+  bytes: Uint8Array,
+  replacements: DocxReplacements,
+  deps: DocxZipDeps,
+): Uint8Array {
+  if (!bytes || bytes.length === 0) throw new Error('Word 文件是空的（0 字节）')
+  const indices = Object.keys(replacements)
+  if (indices.length === 0) return bytes // 没有要改的 → 原样返回（不重建 zip）
+
+  let files: Record<string, Uint8Array>
+  try {
+    files = deps.unzipSync(bytes)
+  } catch (e) {
+    throw new Error(`Word 文档解压失败：${e instanceof Error ? e.message : String(e)}`)
+  }
+  const doc = files['word/document.xml']
+  if (!doc) throw new Error('这个 Word 文件里没有正文（word/document.xml）')
+
+  const xml = new TextDecoder('utf-8').decode(doc)
+  // ★ 按 <w:p> 切，记录每段的完整块（含标签）—— 与 splitDocxParagraphs 同一正则，
+  //   保证「解析时的 index」与「回写时的 index」严格对应。
+  const re = /(<w:p(?:\s[^>]*)?>)([\s\S]*?)(<\/w:p>)/g
+  let idx = 0
+  const newXml = xml.replace(re, (full, open: string, inner: string, close: string) => {
+    idx++
+    const text = replacements[idx]
+    if (text === undefined) return full // 未列出 → 原样，一个字节都不动
+    const block = `${open}${inner}${close}`
+    return replaceParagraphText(block, text)
+  })
+
+  // ★ 校验：请求的每个 index 都真的命中了一个段落（否则是内部对齐 bug，不能静默）
+  const requested = indices.map(Number).filter((n) => Number.isInteger(n) && n >= 1)
+  if (idx < Math.max(...requested)) {
+    throw new Error(
+      `Word 文档只有 ${idx} 段，但改动记录引用了第 ${Math.max(...requested)} 段\n` +
+      '  → 这是段落对齐错误，已中止回写（不会生成损坏的文件）。',
+    )
+  }
+
+  // ★ 只替换 document.xml，其他成员原样打包回去
+  files['word/document.xml'] = deps.strToU8(newXml)
+  return deps.zipSync(files)
+}

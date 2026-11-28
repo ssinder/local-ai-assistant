@@ -12,7 +12,7 @@
  * 用法：
  *   node --experimental-strip-types scripts/test_model_compat_probe.ts
  */
-import { readFileSync } from 'node:fs'
+import { readFileSync, existsSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { spawn, type ChildProcess } from 'node:child_process'
 import {
@@ -22,7 +22,31 @@ import {
 } from '../app/src/orchestrator/model-compat.ts'
 
 const ROOT = resolve(import.meta.dirname, '..')
-const LLAMA = '/tmp/llamatest/llama-b12038/llama-server'
+
+// ★ 二进制路径可配置：优先环境变量 → 项目内 sidecar 目录 → 旧的开发临时路径。
+//   绝不写死到某一台机器的 /tmp —— 外部用户 clone 后 `npm test` 会在这里 ENOENT 崩掉。
+const LLAMA = (() => {
+  if (process.env.LLAMA_SERVER) return process.env.LLAMA_SERVER
+  const candidates = [
+    resolve(ROOT, 'app/src-tauri/binaries/llama-server'),
+    resolve(ROOT, 'app/src-tauri/binaries/llama-server.exe'),
+    '/tmp/llamatest/llama-b12038/llama-server',
+  ]
+  return candidates.find((p) => existsSync(p)) ?? candidates[0]
+})()
+
+// ★ 真机探测是「有引擎才跑」的增强测试，不是纯逻辑单测。
+//   CI / 外部用户没有 llama-server 与模型文件时优雅跳过，避免把整条 npm test 链弄红。
+function resolveModel(file: string): string | null {
+  const candidates = [
+    resolve(ROOT, file),
+    resolve(ROOT, 'models', file),
+    resolve(ROOT, '.models', file),
+  ]
+  return candidates.find((p) => existsSync(p)) ?? null
+}
+
+const HAS_ENGINE = existsSync(LLAMA)
 const SCHEMA = JSON.parse(
   readFileSync(resolve(ROOT, 'app/scenarios/resume-rewrite/schemas/profile.json'), 'utf8'),
 )
@@ -92,9 +116,20 @@ function check(name: string, cond: boolean, detail = '') {
   }
 }
 
+if (!HAS_ENGINE) {
+  console.log(`\n[skip] 真机兼容性探测：未找到 llama-server（${LLAMA}）。`)
+  console.log('       这是增强测试，不是纯逻辑单测；提供 LLAMA_SERVER 环境变量或放置模型后会自动启用。')
+}
+
 for (const c of CASES) {
+  if (!HAS_ENGINE) break
   console.log(`\n=== ${c.label} ===`)
-  const path = resolve(ROOT, c.file)
+  const modelPath = resolveModel(c.file)
+  if (!modelPath) {
+    console.log(`    [skip] 未找到模型 ${c.file}（可放在项目根 / models/ / .models/）`)
+    continue
+  }
+  const path = modelPath
   let srv: ChildProcess | null = null
   const port = 8420 + Math.floor(Math.random() * 100)
   const host = `http://127.0.0.1:${port}`

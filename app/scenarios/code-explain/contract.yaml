@@ -1,0 +1,33 @@
+# ★ 场景契约 —— 「我期望什么」的声明
+#
+# ★ 通用契约套件自动遍历所有场景包并验证这里的声明。
+#   → 加一个新场景的测试成本 = 写这一个文件。
+#
+# ★★★ 这个场景是**框架通用性的验收靶子**（第五十轮）：
+#   按第 52 号教训 —— 框架通用性靠新场景撞出来，不靠推理。
+#   它撞的新边界：
+#     ① 输入形态：代码文件（.py/.js/... 而非 .txt/.md/.docx）
+#     ② 产出形态：纯文本解释（非结构化 JSON）
+#     ③ 护栏：内容守恒必须**显式关闭**（解释天然短于代码）
+#        → 与 translate 形成对照：同一机制的第二次验证
+#     ④ 业务规则：跨字段的「不编造标识符」检查
+
+expect:
+  # 步骤数（不含 foreach body 里的步骤）
+  steps: 5
+
+  outputs:
+    - name: explanation
+      kind: text
+      preview: true
+      file: true
+
+  inputs:
+    - name: file
+      type: file
+      required: true
+
+  usesForeach: true
+  hasBusinessRules: true
+  # ★ 解释产出天然短于代码 → 必须显式关闭内容守恒护栏
+  guardMode: none

@@ -34,6 +34,8 @@ import { BUILTIN_TOOLS } from '../app/src/orchestrator/tools.ts'
 import { loadScenario } from '../app/src/orchestrator/manifest-loader.ts'
 import { nodeFileIO, nodeScenarioSource } from './test_host.ts'
 import { initFflate, makeDocx } from './docx-fixture.ts'
+// ★★★ Word 回写产物验证（第三十九轮）
+import { getFflate, parseDocx } from '../app/src/orchestrator/docx-tools.ts'
 import type { RunnerEvent } from '../app/src/orchestrator/runner.ts'
 
 const PORT = Number(process.env.E2E_PORT ?? 8399)
@@ -144,6 +146,8 @@ writeFileSync(paperPath, makeDocx(DOCX_PARAS))
 const outPath = join(workdir, '润色结果.txt')
 // ★ 改动报告路径（第二十九轮新增）—— 论文场景的附加产出
 const reportPath = join(workdir, '改动报告.txt')
+// ★★★ Word 回写稿（第三十九轮）—— 必须独立于 .txt 产物，否则会覆盖润色稿
+const docxOutPath = join(workdir, '润色结果.docx')
 
 const scenario = await loadScenario('paper-polish', {
   source: nodeScenarioSource(SCENARIOS_ROOT),
@@ -164,7 +168,7 @@ const runner = new Runner({
   tools: BUILTIN_TOOLS,
   io: nodeFileIO(),
   input: { file: paperPath },
-  output: { path: outPath, reportPath },
+  output: { path: outPath, reportPath, docxPath: docxOutPath },
   grantedPaths: [workdir],
   modelTier: 'small',
   onProgress: (m) => {
@@ -345,6 +349,27 @@ section('§5 可观测性')
     !!usage && usage.llmCalls > 0,
     usage ? `${usage.llmCalls} 次调用 / ${usage.tokens} tokens / ${usage.steps} 步` : '无')
   console.log(`  ⓘ 耗时 ${(elapsed / 1000).toFixed(1)}s`)
+}
+
+section('§6 Word 回写产物（第三十九轮）')
+{
+  const exists = existsSync(docxOutPath)
+  check('★★★ 回写稿已生成', exists, docxOutPath)
+  if (exists) {
+    const deps = await getFflate()
+    const bytes = new Uint8Array(readFileSync(docxOutPath))
+    let reparsed: ReturnType<typeof parseDocx> = []
+    try {
+      reparsed = parseDocx(bytes, deps.unzipSync)
+      check('★★ 回写稿仍是合法 docx（可重新解析）', reparsed.length > 0)
+      check('★★ 回写稿的段落数 = 原段落数', reparsed.length === DOCX_PARAS.length,
+        `回写 ${reparsed.length} / 原 ${DOCX_PARAS.length}`)
+      check('★★★ 参考文献段落未被改写（非正文原样保留）',
+        reparsed.filter((p) => p.body.includes('参考文献') || p.kind === 'reference').length > 0)
+    } catch (e) {
+      check('★★ 回写稿仍是合法 docx（可重新解析）', false, String(e))
+    }
+  }
 }
 
 // ═══════════════════════════════════════════════════════════

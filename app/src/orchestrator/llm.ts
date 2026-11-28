@@ -96,9 +96,24 @@ export interface ChatOptions {
   schemaName?: string
   temperature?: number
   maxTokens?: number
-  /** 是否流式 */
+  /**
+   * ★★★ 是否流式（第四十轮接线）
+   *
+   * 默认 **true** —— 流式不影响结果，只影响「用户等多久才看到第一个字」。
+   * ★ 只有两种情况该关掉：
+   *   ① 宿主没有实现流式（Node 测试/e2e）—— 此时自动回退，不需显式关
+   *   ② 调试时想看完整响应体
+   */
   stream?: boolean
-  /** 流式回调 */
+  /**
+   * ★★★ 流式回调 —— 每收到一块增量文本就调一次（第四十轮接线）
+   *
+   * ## 这是「普通设备流畅」的关键一环
+   *
+   * 论文场景逐段处理（30 段 = 30 次调用），单段最坏 ~14.5s。
+   * ★ 没有这个回调，用户盯着静止的界面 14 秒 → 以为卡死 → 去点关闭。
+   * ★ 有了它，首 token 在 0.3–1.5s 内到达，用户立刻看到「模型在写」。
+   */
   onToken?: (chunk: string) => void
   /**
    * ★ 是否自动把 schema 的 description 渲染进 prompt。
@@ -114,6 +129,24 @@ export interface ChatResult {
   /** 结构化输出（已 JSON.parse） */
   value?: unknown
   error?: string
+  /**
+   * ★★★★ 失败类别（第四十轮新增）—— **结构化信号，不是文案**
+   *
+   * ## 为什么必须结构化
+   *
+   * 上层（runner.ts）需要区分两种**用户处置方式完全不同**的失败：
+   *   - `transport` → 模型服务本身出错（连不上 / 超时 / HTTP 5xx）
+   *     → 用户该做的是「检查引擎是否启动」「等一会儿再试」
+   *   - `output` → 模型**有响应**，但内容不合格（截断 / 空 / JSON 坏 / 校验不过）
+   *     → 用户该做的是「缩短输入」「换更大的模型」
+   *
+   * ★★ 如果靠**匹配错误文案**来区分，就会踩本项目反复踩的坑：
+   *   文案随 llama.cpp / reqwest 版本变化 → 判定悄悄失效，
+   *   而失效的表现是「错误码归类错了」，**没有任何测试会变红**。
+   *   → 所以这里由**知道真相的那一层**（llm.ts）打标，
+   *     上层只读标，不猜。
+   */
+  errorKind?: ChatErrorKind
   /** 思考内容长度 —— 非思考型模型应为 0 */
   reasoningLength: number
   finishReason?: string
@@ -122,6 +155,14 @@ export interface ChatResult {
   /** 服务端上报的生成速度 */
   tokensPerSecond?: number
 }
+
+/**
+ * ★ 失败类别
+ *
+ * - `transport`：请求本身失败（连不上、超时、HTTP 错误、解析不了响应）
+ * - `output`：模型有响应，但产出不可用（截断、空内容、JSON 不合法）
+ */
+export type ChatErrorKind = 'transport' | 'output'
 
 /**
  * 统一处理代理：本地请求必须绕过系统代理
@@ -179,7 +220,24 @@ export class LLMClient {
       baseUrl: options.baseUrl.replace(/\/+$/, ''),
       apiKey: options.apiKey,
       model: options.model ?? 'local',
-      timeoutMs: options.timeoutMs ?? 120_000,
+      // ★★★★ 第四十轮修正：超时口径**统一到 transport**
+      //
+      //   改前有三处不一致：
+      //     llm.ts 自己的 opts.timeoutMs  → 120s（且**没人设置它**）
+      //     transport.timeoutMs          → 120s（且**没人消费它**）
+      //     Rust 侧 reqwest timeout      → 180s
+      //
+      //   → `transport.timeoutMs` 是个「声明了但没人用」的字段，
+      //     而真正生效的 Rust 侧是 180s。
+      //   → 前端按 120s 判超时、Rust 还在等 —— 用户看到超时，
+      //     但引擎那边其实还在跑。
+      //
+      //   现在：**transport 的超时是唯一真相源**；
+      //   没有 transport 时（Node 测试 / Web 预览）才用 120s 兜底。
+      timeoutMs:
+        options.timeoutMs ??
+        options.transport?.timeoutMs ??
+        120_000,
       maxRetries: options.maxRetries ?? 2,
       modelTier: options.modelTier ?? 'medium',
       allowReasoning: options.allowReasoning ?? false,
@@ -273,9 +331,36 @@ export class LLMClient {
       //
       // ★ 端点不变量已经保证 baseUrl 是回环地址 —— 这里再查一次，
       //   因为 transport 那条路虽然由 Rust 兜底，但前端也该守住。
-      const data = this.opts.transport
-        ? await this.opts.transport.post(body)
-        : await this.fetchDirect(body)
+      //
+      // ★★★★ 第四十轮：**优先走流式**，失败自动回退到非流式。
+      const wantStream = opts.stream !== false && !!opts.onToken
+      const transport = this.opts.transport
+
+      let data: unknown
+      if (wantStream && transport?.postStream) {
+        try {
+          data = await transport.postStream(body, opts.onToken!)
+        } catch (e) {
+          // ★★★ 流式失败**不致命** —— 回退到非流式重发一次。
+          //   理由：流式多一层 SSE 解析，出错面更大；
+          //         绝不能因为流式坏了就让功能整个不可用。
+          // ★ 注意：这会造成一次重复推理（浪费 token），
+          //   但「浪费一次」远好过「拿不到结果」。
+          const fallbackErr = e as Error
+          // ★ 只有「流式专属」的错误才回退；
+          //   认证失败、引擎未运行这类错误重发也没用，直接失败。
+          if (!isRetryableStreamError(fallbackErr)) {
+            throw fallbackErr
+          }
+          data = await (transport
+            ? transport.post(body)
+            : this.fetchDirect(body))
+        }
+      } else {
+        data = transport
+          ? await transport.post(body)
+          : await this.fetchDirect(body)
+      }
 
       const choice = (data as Record<string, any>).choices?.[0]
       const message = choice?.message ?? {}
@@ -303,6 +388,8 @@ export class LLMClient {
       // 而不是拿一个空 content 去解析 JSON。
       if (!this.opts.allowReasoning && reasoningLength > 0) {
         result.ok = false
+        // ★ 思考内容 = **配置问题**（模型/启动参数），不是「内容不合格」
+        result.errorKind = 'output'
         result.error =
           `模型产生了 ${reasoningLength} 字思考内容（content 可能为空）。` +
           `请确认 sidecar 启动参数包含 --reasoning off，且所用模型是非思考型。`
@@ -329,6 +416,8 @@ export class LLMClient {
       //   只有「既没思考也没内容」才报「空内容」。
       if (!content.trim()) {
         result.ok = false
+        // ★ 空内容 = 模型**没产出可用东西** → output 类
+        result.errorKind = 'output'
         result.error =
           reasoningLength > 0
             ? `模型只返回了思考内容（${reasoningLength} 字），实际输出为空。` +
@@ -342,6 +431,8 @@ export class LLMClient {
       // ★ 输出被截断要单独识别 —— 重试提示不同（见 chatWithRetry）
       if (result.finishReason === 'length') {
         result.ok = false
+        // ★ 截断 = 模型**有响应但没说完** → output 类
+        result.errorKind = 'output'
         // ★★★★ 第二十一轮修正：报错必须说**实际生效的** max_tokens
         //
         // ★★★ 为什么这是一个真实缺陷（而且很危险）：
@@ -373,6 +464,8 @@ export class LLMClient {
         const parsed = parseLooseJSON(content)
         if (parsed === null) {
           result.ok = false
+          // ★ JSON 不合法 = **有响应但格式不对** → output 类
+          result.errorKind = 'output'
           result.error = `JSON 解析失败: 原始输出: ${content.slice(0, 200)}`
         } else {
           result.value = parsed
@@ -384,6 +477,9 @@ export class LLMClient {
         ok: false,
         content: '',
         error: (e as Error).message,
+        // ★ 请求本身失败（连不上 / 超时 / HTTP 错误 / 响应解析不了）
+        //   → transport 类。这是「模型服务出错」与「内容不合格」的分界线。
+        errorKind: 'transport',
         reasoningLength: 0,
         latencyMs: Date.now() - t0,
       }
@@ -411,6 +507,49 @@ export class LLMClient {
     }
     return last!
   }
+}
+
+/**
+ * ★★ 判断「流式失败」是否值得回退到非流式重试
+ *
+ * ## 为什么要分类
+ *
+ * 流式路径比非流式多两层风险：
+ *   ① SSE 分帧解析（`\n\n` 边界、`data:` 前缀、`[DONE]` 哨兵）
+ *   ② 长连接中途断开
+ *
+ * ★ 但**不是所有失败都值得重试** ——
+ *   「引擎未运行」「401 鉴权失败」这类错误重发一次的结果完全一样，
+ *   只是白白多等 180 秒（超时上限）。
+ *
+ * ## 分类依据
+ *
+ * | 错误 | 回退？ | 理由 |
+ * |---|---|---|
+ * | 网络中断 / 连接重置 / 流式解析失败 | ✅ | 非流式可能成功 |
+ * | 引擎未运行 | ❌ | 重发同样跑不起来 |
+ * | 401 鉴权失败 | ❌ | key 不对，重发没用 |
+ * | 模型未加载 | ❌ | 同上 |
+ *
+ * ★ 判定原则：**「重发有可能成功」才回退**。
+ *   拿不准就**不回退** —— 回退的成本是浪费一次推理 + 一次等待。
+ */
+function isRetryableStreamError(err: Error): boolean {
+  const msg = (err?.message ?? '').toLowerCase()
+  // 明确不可重试的错误
+  const fatal = [
+    '引擎未运行',
+    '401',
+    '鉴权',
+    'api key',
+    '未启动',
+    '不是本机地址',
+  ]
+  if (fatal.some((k) => msg.includes(k))) {
+    return false
+  }
+  // 其余（网络类、解析类）都值得试一次非流式
+  return true
 }
 
 /**

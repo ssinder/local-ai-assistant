@@ -1,0 +1,35 @@
+# ★ 场景契约 —— 「我期望什么」的声明
+#
+# ★ 通用契约套件自动遍历所有场景包并验证这里的声明。
+#   → 加一个新场景的测试成本 = 写这一个文件。
+
+expect:
+  # 步骤数（不含 foreach body 里的步骤）
+  steps: 7
+
+  outputs:
+    - name: polished_paper
+      kind: text
+      preview: false
+      file: true
+    - name: change_report
+      kind: text
+      preview: true
+      file: true
+    - name: docx_rewritten
+      kind: docx
+      preview: false
+      file: true
+
+  inputs:
+    - name: file
+      type: file
+      required: true
+
+  usesForeach: true
+  hasBusinessRules: true
+  # ★ 论文润色走**默认**的内容守恒护栏（mode: preserve）——
+  #   「产出长度应与原文接近」对「润色」是不变式。
+  #   → 与 translate 的 `none` 形成对照：
+  #     同一个护栏，两种场景声明，两种结果。
+  guardMode: preserve

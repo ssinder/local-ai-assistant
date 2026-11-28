@@ -17,7 +17,6 @@ triggers:
 #   旧值 minMemoryGB: 8 是按 4B 模型定的，已过时。
 minRamGB: 6
 minModelTier: small
-backends: [cuda, vulkan, metal, cpu]
 
 # ★★ 输入预检配置（第十八轮新增）
 #   流程开始前先检查输入 —— 空文件 / 截断 / 乱码不该进流程。
@@ -27,13 +26,62 @@ preflight:
   # 少于这个有效字符数 → 判定为输入无效
   minChars: 30
   # 期望文件后缀（不匹配只警告，不阻断）
-  expectExtensions: [".txt", ".md", ".text"]
+  # ★ .docx 由 readFileTool 按扩展名分流解析（第三十八轮）——
+  #   简历大多是 Word，不支持会被理解成「这软件不支持我的文件」
+  expectExtensions: [".txt", ".md", ".text", ".docx", ".pdf"]
   # 期望包含的关键词（一个都找不到 → 警告，可能选错文件）
   expectKeywords: ["工作", "教育", "项目", "学历", "公司"]
+
+# ★★★★★ 场景能力声明（第四十二轮新增）★★★★★
+#   ★ 这些声明让前端**不用改一行代码**就能渲染这个场景的界面。
+#   ★ 以前 tab 名、按钮文案、输入表单、产出文件名全写死在前端 ——
+#     加一个场景要改 6 个文件。
+
+ui:
+  tab: 改简历
+  title: 改写你的简历
+  runLabel: 开始改写
+  intro: 按你填的目标岗位调整措辞和重点，让经历更贴合招聘方关注点。
+  detailsTitle: 详细说明：输出格式与护栏怎么工作
+  details: |
+    **不会做什么：**不编造你原文里没有的经历、公司、学校或数字。
+    检查发现凭空生成的内容会被拦下并重新处理。
+
+    **关于格式：**支持 `.txt` / `.md` / `.docx`，结果另存为 `.json`；
+    不会改动你的原文件。
+
+inputs:
+  - name: file
+    type: file
+    label: 简历文件
+    required: true
+    accept: [".txt", ".md", ".docx", ".pdf"]
+    hint: 选好后会需要授权这个文件所在的文件夹 —— 应用只能读你授权过的位置。
+  - name: target_role
+    type: text
+    label: 你想投什么岗位
+    required: true
+    placeholder: 例如：后端开发工程师
+    hint: AI 会按这个岗位来调整简历的措辞和重点。
+
+outputs:
+  - name: rewritten
+    label: 改写完成，结果已保存到：
+    file: 简历改写结果.json
+    kind: json
+
+capabilities:
+  - kind: does
+    text: 按目标岗位调整措辞和重点
+  - kind: not
+    text: 不编造原文里没有的经历、公司、学校或数字
+  - kind: guard
+    text: 凭空生成的内容会被拦下并重新处理
 
 steps:
   # ── 1. 读取文件（脚本，确定性）─────────────────────────────
   - id: read_resume
+    label: 读取简历文件
     type: script
     tool: read_file
     args:
@@ -45,6 +93,7 @@ steps:
   #   prompt_ref 是唯一指令来源 —— system 只放一句角色设定，
   #   避免两处措辞漂移（历史上 rewrite.tmpl 就比 extract.tmpl 少一条约束）。
   - id: extract_profile
+    label: 整理你的经历
     type: llm
     system: 你是简历信息抽取器，只复制原文，不创作。
     prompt_ref: prompts/extract.tmpl
@@ -162,6 +211,7 @@ steps:
 
   # ── 3. 按岗位改写（模型 + 约束解码）────────────────────────
   - id: rewrite
+    label: 按目标岗位改写
     type: llm
     system: 你是简历改写专家，只重组表达，不编造事实。
     prompt_ref: prompts/rewrite.tmpl
@@ -221,6 +271,7 @@ steps:
   #     「段落数」是针对 Markdown/文本产出物的判据，
   #     对 JSON 无意义（整个 JSON 通常就是一段）。
   - id: export
+    label: 保存改写结果
     type: script
     tool: write_file
     args:

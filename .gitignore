@@ -90,6 +90,10 @@ tmp/
 # 被挪出 git 扫描目录的残留 lock / stale 文件
 # ★ .git/refs/heads/ 下的残留会被 git 当成「分支」，必须挪走
 /.git/stale-locks/
+# Python（脚本语法校验/运行产生的字节码缓存）
+__pycache__/
+*.pyc
+
 # Node
 node_modules/
 app/dist/
@@ -167,3 +171,19 @@ app/src-tauri/target-*/
 # 探测用临时文件
 /probe.txt
 /app/src-tauri/probe.txt
+
+# ★ 第五十轮：preview.html 的单独构建产物（验证界面时用，不入库）
+.tmp-preview-dist/
+app/.tmp-preview-dist/
+
+# ★ WorkBuddy 本地工作区数据（第五十轮加）
+#   —— `.workbuddy/memory/` 是**助手自己的工作记忆**，
+#      含开发过程记录与本机路径，**不是产品的一部分**。
+#   → 不入版本库：既避免泄漏本机路径，也让仓库只保留产品本身。
+.workbuddy/
+
+# ★ 手动体验用的临时素材（第五十轮加）
+#   —— 应用打开时为了让用户能真的试，临时造的样例文件。
+#   → 不是产品的一部分（产品自带 `app/scenarios/_demo-invoice/` 做演示），
+#     且每次内容可能不同 → 不入版本库。
+试用文件/

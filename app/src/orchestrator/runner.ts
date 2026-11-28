@@ -47,6 +47,7 @@ import { parseLooseJSON, stripCodeFence } from './model-compat.ts'
 import { BudgetGuard, resolveBudget, type BudgetOptions, type BudgetUsage } from './budget.ts'
 import {
   classifyFailure,
+  isTimeoutError,
   realSleep,
   type FailureClassification,
   type Sleeper,
@@ -55,8 +56,10 @@ import type { LLMClient } from './llm.ts'
 import { exceedsCeiling, type ModelTier } from './tier.ts'
 import { isBudgetErrorCode as sharedIsBudgetErrorCode } from './error-codes.ts'
 import { extractProducedText as sharedExtractProducedText } from './produced-text.ts'
+import { looksLikeFilePath } from './paths.ts'
 import type { FileIO } from './host.ts'
 import type {
+  BackendKind,
   BranchStep,
   ForEachStep,
   LLMStep,
@@ -184,6 +187,39 @@ export interface RunnerOptions {
    */
   exposeOutputs?: string[]
 
+  /**
+   * ★★★★★ 只处理**第 N 个单元**（第五十轮新增）★★★★★
+   *
+   * ★★★ 这是让「再改一下第二段」**真的能执行**的机制：
+   *   会话层已经能定位到「第 2 段」（`session-context.ts`），
+   *   但**定位 ≠ 执行** —— 用户以为改好了，其实什么都没发生。
+   *
+   * ★★ 语义：
+   *   设了它 → 场景里**指定的 foreach 步骤**只处理第 N 项，
+   *   其他项**沿用上一次的产出**（不重跑，省 token），
+   *   最后把第 N 项的新产出**替换**进结果。
+   *
+   * ★★ 判据（为什么由会话层传、而不是场景自己决定）：
+   *   「用户指的是第几项」是**运行时的事实**，
+   *   而「哪个步骤负责处理单元」是**场景声明的**（`session.replayStep`）。
+   *   → 两者分开，各自负责自己那部分。
+   */
+  onlyUnit?: {
+    /** 序号（从 1 开始） */
+    ordinal: number
+    /** 负责处理单元的 foreach 步骤 id */
+    stepId: string
+    /**
+     * ★ 上一次该步骤的产出（用来**沿用**未重跑的那几项）
+     *
+     * ★★ 为什么必须由调用方提供：
+     *   「沿用旧产出」这件事，引擎自己**不知道**上一轮跑成了什么样
+     *   （Runner 是无状态的，每次 run 都是新的）。
+     *   → 会话层持有上一轮结果 → 由它传进来。
+     */
+    previous?: unknown
+  }
+
   // ── 第十八轮新增：可配置的校验环节 ──────────────────────
   //
   // ★ 设计原则：**默认值是「开」**。
@@ -271,6 +307,31 @@ export interface RunnerOptions {
   strictCapability?: boolean
 
   /**
+   * ★★★★ 设备**物理内存总量**（GB）（第四十轮新增）
+   *
+   * ★ 用于场景 manifest 的 `minRamGB` 门槛检查 ——
+   *   之前这个字段在三个场景的 manifest 里都写了，但**零消费**，
+   *   4GB 机器不会被拦，一路跑到引擎被系统杀掉。
+   *
+   * ★ 用**总量**不用可用内存：可用内存随用户开了几个程序剧烈波动，
+   *   拿它做门槛会让同一台机器时而能跑时而不能跑。
+   *
+   * ★ 缺省 = 不做这项检查（调用方没有硬件信息时）。
+   */
+  totalMemoryGB?: number
+
+  /**
+   * ★★★★★ 设备**实际使用的计算后端**（第五十轮新增）
+   *
+   * ★ 用途：与场景 manifest 的 `backends:` 声明比对 ——
+   *   场景可以声明「这个场景至少要显卡」，不匹配时给出明确提醒。
+   *
+   * ★★ 缺省 = 不知道 → **不做**这项检查（而不是「一律拒绝」）。
+   *   与 `totalMemoryGB` 同一套语义：缺省 = 无约束。
+   */
+  currentBackend?: BackendKind
+
+  /**
    * ★★★ 失败画像策略（第二十二轮新增）
    *
    * ★ 作用：决定「该不该重试」「要不要退避」。
@@ -322,9 +383,63 @@ export interface RunnerEvent {
     | 'check_pass'
     | 'check_warn'
     | 'check_fail'
+    /**
+     * ★★★★ 第四十轮新增：**模型正在逐字生成**
+     *
+     * ★ 这个事件**不进入进度列表**（那是给人看「做到哪一步了」），
+     *   而是驱动界面上的「正在生成…」实时预览区。
+     *   → 翻译层见 `scenario-bridge.ts::translateEvent`。
+     */
+    | 'llm_delta'
   stepId?: string
   message?: string
   detail?: string
+  /**
+   * ★★★★★ 第四十一轮新增：**结构化错误码**（可选）
+   *
+   * ★★★ 为什么必须给事件加错误码：
+   *   翻译层（`scenario-bridge.ts::translateEvent`）此前只能靠
+   *   **事件文案**判断「这次失败是哪一类」——
+   *   而 `check_fail` 这一种事件类型下有**六种完全不同的失败语义**
+   *   （预算超了 / 天花板破了 / 输入没过 / 内容不合格 / …），
+   *   它们全被翻译成同一句「结果没通过检查，已拦下」。
+   *
+   *   → 4GB 机器跑合同审查，用户看到的是「不会给你一份不合格的结果」
+   *     → 用户会去检查**内容质量**，而真正要做的是**关掉占内存的程序**。
+   *     → **建议完全指错方向**。
+   *
+   * ★★ 靠文案匹配的两个致命问题：
+   *   ① 文案会变（改个措辞就失效）
+   *   ② 失效**不会让任何测试变红** —— 表现只是「建议指错了方向」
+   *
+   * → 解法：让**产出点**打上码，翻译层按码查表。
+   *   这与第四十轮的 `ChatResult.errorKind` 是同一条纪律：
+   *   **用结构化信号，不用文案匹配**。
+   */
+  code?: string
+  /**
+   * ★★★★★ 第四十一轮新增：**终态标记**（不是错误码）★★★★★
+   *
+   * ★★★ 为什么要与 `code` 分开：
+   *   `code` 是**错误码** —— 它的语义是「失败了，原因是 X」，
+   *   而错误码是一份**封闭的白名单**（`error-codes.json`），
+   *   TS 与 Rust 共用同一份字节。
+   *   → 白名单之外的码会被归一成 `OTHER`（隐私兜底，诊断信息丢失）。
+   *
+   *   而「成功」与「降级交付」**不是错误** ——
+   *   它们是流程的**正常终态**，根本不该进白名单。
+   *   → 混用 `code` 会污染白名单，
+   *     而守卫（`test_error_code_coverage.ts`）会立刻报「产出点不在白名单内」。
+   *
+   * ★★ 那个报错不是误报 —— 它**正确地**提醒我：
+   *   「你往错误码的位置塞了一个不是错误码的东西。」
+   *   → 正确的修法是**分开两个字段**，而不是把排除表越写越长。
+   *
+   * - `'ok'`      → 全部完成
+   * - `'degraded'`→ 部分完成（前面的结果可用）
+   * - `'failed'`  → 失败（真正的错误码在 `code` 里）
+   */
+  outcome?: 'ok' | 'degraded' | 'failed'
 }
 
 /**
@@ -386,10 +501,17 @@ export class Runner {
       maxRetries: options.maxRetries ?? 2,
       confirm: options.confirm,
       onProgress: options.onProgress,
+      // ★★★★★ 第五十轮：只处理第 N 个单元（会话层）★★★★★
+      //   ★★ 注意：这里是**逐字段手写**的（不是 `...options`），
+      //     → 新加字段忘了复制 = 静默失效（实测踩到：
+      //       只Unit 传进来了但 opts.onlyUnit 是 undefined）。
+      onlyUnit: options.onlyUnit,
       budget: options.budget ?? {},
       modelTier: options.modelTier ?? 'small',
       tierCeiling: options.tierCeiling,
       strictCapability: options.strictCapability ?? false,
+      totalMemoryGB: options.totalMemoryGB,
+      currentBackend: options.currentBackend,
       failurePolicy: options.failurePolicy === undefined ? DEFAULT_FAILURE_POLICY : options.failurePolicy,
       sleep: options.sleep ?? realSleep,
     }
@@ -401,11 +523,109 @@ export class Runner {
   }
 
   /**
-   * 执行整个场景。
+   * ★★★★★ 执行整个场景 —— **异常安全的公共入口**（第四十一轮新增）★★★
    *
-   * @param onEvent 事件回调（UI 用来显示进度）
+   * ## ★★★ 为什么必须有这一层
+   *
+   * 第四十轮实测抓到一个真实缺陷：**`run()` 内部有路径会 `throw`**，
+   * 而这些 `throw` **绕过了 `fail()`** —— 于是同时丢三样东西：
+   *
+   *   ① **用量上报**（`scenario-bridge.ts` 的 `reportUsage` 走不到）
+   *      → 这次失败运行在「使用统计」里**彻底消失**
+   *      → 用户和开发者都看不到「这个场景失败过」
+   *   ② **诊断轨迹**（`onTrace` 走不到）
+   *      → 诊断面板是空的，或显示的是**上一次**运行的轨迹
+   *   ③ **`scenario_end` 终止事件**
+   *      → 进度条永远停在那里 → 用户以为软件卡死了
+   *
+   * 实测复现（真实 contract-review 场景，把分支目标改成不存在的步骤）：
+   * ```
+   *   抛出异常？ 是: 分支指向了不存在的步骤「NO_SUCH_STEP」
+   *   scenario_end？ ★★★ 无
+   *   事件: step_start → step_ok → step_start → step_ok → step_start → step_ok → step_start → step_ok
+   * ```
+   *
+   * ★★★ 这正是项目铁律「**异常路径也会丢数据**」的又一个实例：
+   *   凡是「函数末尾统一上报/落盘」的设计，
+   *   前面的每条 early-return 都要检查 —— 绕过它 = 静默丢数据。
+   *
+   * ## ★★ 修法：把异常转成**标准 RunResult**，而不是让它逃出去
+   *
+   * 不是简单加个 try/catch 就完事 —— 关键是转成**和「跑起来了但失败」
+   * 完全相同形状的结果对象**，让上层（桥接层）的统一通路照常工作：
+   *   - `ok: false`
+   *   - `error: { code, message }`（带错误码，不是一句 `String(e)`）
+   *   - `usage`（已经消耗的预算照常统计）
+   *   - **补发 `scenario_end` 事件**（前端进度条才不会永远转）
+   *
+   * ★ 顺带修掉 `applyBranch` 抛错时**错误码缺失**的问题：
+   *   原来的异常是裸 `Error` → 没有 `errorCode` → 上层只能归一成 `STEP_EXCEPTION`。
    */
   async run(
+    scenario: LoadedScenario,
+    onEvent?: (e: RunnerEvent) => void,
+  ): Promise<RunResult> {
+    const t0 = Date.now()
+    try {
+      return await this.runInner(scenario, onEvent)
+    } catch (e) {
+      // ★★★ 走到这里 = 引擎内部有一条**没被 fail() 兜住**的路径。
+      //   它不该让整个运行「人间蒸发」——
+      //   而要变成一次**看得见的失败**。
+      const err = e as Error & { errorCode?: string }
+      const code = err.errorCode ?? 'STEP_EXCEPTION'
+      const message = err.message ?? String(e)
+
+      // ★ 补发终止事件 —— 否则前端的进度条会永远转下去
+      try {
+        onEvent?.({
+          type: 'scenario_end',
+          // ★ 第四十一轮：带上错误码 + 终态标记
+          code,
+          outcome: 'failed',
+          message: '场景执行失败',
+          detail: `[${code}] ${message}`,
+        })
+      } catch {
+        /* UI 回调异常不能影响主流程 */
+      }
+
+      return {
+        // ★★★★ 第五十轮修正：兜底块**自己**不能崩 ★★★★
+        //
+        //   ★★★ 为什么必须修（真机 e2e 抓到）：
+        //     原来的写法是 `scenarioId: scenario.manifest.id` ——
+        //     而「兜底块」存在的意义是「处理任何异常」，
+        //     包括 **scenario 本身畸形**的情况。
+        //     → 一旦 scenario.manifest 是 undefined，
+        //       兜底块**自己也抛异常** →
+        //       整个错误变成**未捕获异常**（用户看到白屏，而不是错误提示）。
+        //   → 这违背了「兜底必须比被兜底的更可靠」这条原则。
+        //
+        //   ★★ 修法：取值全部**防御式**，
+        //     拿不到就用降级值（scenarioId 用字符串常量兜底）。
+        scenarioId: scenario?.manifest?.id ?? 'unknown',
+        ok: false,
+        steps: [],
+        finalValue: undefined,
+        totalLatencyMs: Date.now() - t0,
+        // ★ usage 照常统计 —— 已经烧掉的 token 不能因为异常而不算数
+        usage: this.budget?.getUsage(),
+        error: { code, message },
+      }
+    }
+  }
+
+  /**
+   * ★ 场景执行的**内部实现** —— 真正的步骤循环在这里。
+   *
+   * ★★ 为什么把它单独拆出来：
+   *   异常兜底需要包住**整个**执行过程，
+   *   而 `run()` 本身还有一段「预算解析 + emit 定义」的前置逻辑，
+   *   那些逻辑抛错同样要被兜住。
+   *   → 拆成两层：`run()`（兜底）+ `runInner()`（实现）。
+   */
+  private async runInner(
     scenario: LoadedScenario,
     onEvent?: (e: RunnerEvent) => void,
   ): Promise<RunResult> {
@@ -456,6 +676,8 @@ export class Runner {
     if (budgetErr) {
       emit({
         type: 'check_fail',
+        // ★ 第四十一轮：带上结构化错误码 → 翻译层按码查表，不再靠文案匹配
+        code: 'BUDGET_CONFIG_INVALID',
         message: '预算配置无效，已中止',
         detail: budgetErr,
       })
@@ -488,6 +710,16 @@ export class Runner {
       strict: this.opts.strictCapability,
       // ★ 第二十七轮：设备档位天花板 —— 超出即阻断
       tierCeiling: this.opts.tierCeiling,
+      // ★★★★ 第四十轮：物理内存门槛（manifest 的 minRamGB）
+      //   之前是空承诺 —— 三个场景都声明了 minRamGB: 6，但没人消费。
+      minRamGB: scenario.manifest.minRamGB,
+      totalMemoryGB: this.opts.totalMemoryGB,
+      // ★★★★★ 第五十轮：计算后端约束（manifest 的 excludeBackends）★★★★★
+      //   之前是空承诺 —— 四个场景都声明了 backends，但没人消费。
+      //   → 现在接上：场景可以声明「这个场景在纯 CPU 上别跑」，
+      //     命中时**警告**（不阻断 —— CPU 也能跑，只是慢）。
+      excludedBackends: scenario.manifest.excludeBackends,
+      currentBackend: this.opts.currentBackend,
     })
     if (!cap.ok) {
       // ★★★ 天花板被突破时，错误码要**区分开**（第二十七轮新增）★★★
@@ -498,6 +730,10 @@ export class Runner {
         exceedsCeiling(this.opts.modelTier, this.opts.tierCeiling)
       emit({
         type: 'check_fail',
+        // ★ 第四十一轮：能力类失败**必须能与其他失败区分开**
+        //   → 用户该做的是「关掉占内存的程序」或「换更小的模型」，
+        //     而不是「检查内容质量」。
+        code: isCeiling ? 'TIER_CEILING_EXCEEDED' : 'CAPABILITY_INSUFFICIENT',
         message: isCeiling
           ? '当前模型超出这台电脑的能力，已中止'
           : '当前设备配置不足以运行这个场景，已中止',
@@ -538,6 +774,8 @@ export class Runner {
     if (!pre.ok) {
       emit({
         type: 'check_fail',
+        // ★ 第四十一轮：输入问题 → 用户该做的是「换个文件」
+        code: 'PREFLIGHT_FAILED',
         message: '输入检查未通过，已中止',
         detail: pre.issues.map((i) => i.message).join('; '),
       })
@@ -590,6 +828,8 @@ export class Runner {
       if (budgetViolation) {
         emit({
           type: 'check_fail',
+          // ★ 第四十一轮：撞预算 → 用户该做的是「缩短输入 / 换更轻的场景」
+          code: budgetViolation.code,
           message: '超出运行预算，已停止',
           detail: budgetViolation.message,
         })
@@ -689,13 +929,16 @@ export class Runner {
           .filter((r) => r.ok && r.value !== undefined)
           .map((r) => ({ stepId: r.stepId, value: r.value })),
         {
-          inputText: this.extractInputText(),
+          // ★ 第四十一轮：传入上游步骤产出（那才是真正的原文）
+          inputText: this.extractInputText(stepValues),
           scenarioId: scenario.manifest.id,
         },
       )
       if (!audit.ok) {
         emit({
           type: 'check_fail',
+          // ★ 第四十一轮：一致性失败 → 内容不合格 → 该换模型或改内容
+          code: 'AUDIT_FAILED',
           message: '结果一致性检查未通过',
           detail: audit.issues.map((i) => i.message).join('; '),
         })
@@ -720,7 +963,10 @@ export class Runner {
       }
     }
 
-    emit({ type: 'scenario_end', message: '场景执行完成' })
+    // ★ 第四十一轮：成功路径显式标终态
+    //   → 翻译层靠它区分「全部完成」（绿）vs「失败」vs「降级交付」
+    //   ★ 用 `outcome` 而不是 `code` —— 成功不是错误码
+    emit({ type: 'scenario_end', outcome: 'ok', message: '场景执行完成' })
 
     // ★★★ 可观测性指标（第二十二轮新增）★★★
     //
@@ -823,12 +1069,24 @@ export class Runner {
 
     // 内容层检查 —— 只有当 input 里**直接带了文本**时才做
     //（比如调用方直接把简历正文塞进 input.raw_text 的场景）
-    const text = this.extractInputText()
+    //
+    // ★★★★ 第四十一轮修正：这里**不能**用 `extractInputText()` ★★★★
+    //
+    //   ★★★ 为什么：
+    //     `extractInputText()` 的职责是「给 sanity / audit 找**比对基准**」，
+    //     它会**排除文件路径**（路径不是正文）。
+    //     而这里的职责不同：「**input 里有没有直接带的正文**」——
+    //     如果 input 里只有 `{file: 路径, target_role: '后端开发工程师'}`，
+    //     那么「最长的非路径字符串」是 `target_role`（7 个字），
+    //     → 它会被当成正文去查「内容只有 7 个字，少于下限 30」→ **误报**。
+    //
+    //   ★★ 这就是「**一个函数被两处用，含义却不同**」的典型后果：
+    //     修好一处，另一处就坏了 —— 而报错还指向完全不相干的地方。
+    //
+    //   → 修法：这里**只认「input 里明确带着正文」**的情况。
+    //     判据是「有一段**不像路径**、且足够长**的文本」。
+    const text = this.extractInlineBodyText()
     if (text === undefined) return { ok: true, issues: [] }
-
-    // ★ 路径长度不等于正文长度 —— 别把路径当正文查
-    const looksLikePath = text === this.opts.input?.['file']
-    if (looksLikePath) return { ok: true, issues: [] }
 
     const fileName = typeof this.opts.input?.['file'] === 'string'
       ? (this.opts.input['file'] as string)
@@ -949,11 +1207,16 @@ export class Runner {
       //
       // ★★ 修法：优先取 `budgetCode`，没有再退回通用码。
       const budgetCode = (e as Error & { budgetCode?: string }).budgetCode
+      // ★★★★ 第四十轮：也读 `errorCode`
+      //   工具未注册 / 用户拒绝权限 / 工具执行失败 ——
+      //   这三类都有**各自专属**的诊断文案（见 diagnostic-view.ts），
+      //   压成 `STEP_EXCEPTION` 就等于把「能自诊断」变成「不能自诊断」。
+      const explicitCode = (e as Error & { errorCode?: string }).errorCode
       return {
         stepId: step.id,
         ok: false,
         error: {
-          code: budgetCode ?? 'STEP_EXCEPTION',
+          code: budgetCode ?? explicitCode ?? 'STEP_EXCEPTION',
           message: (e as Error).message,
         },
         attempts: 1,
@@ -1047,6 +1310,50 @@ export class Runner {
       }
     }
 
+    // ★★★★★ 第四十一轮：**运行期**兜底 —— body 里出现 branch 就地拒绝 ★★★★★
+    //
+    //   ★★★ 为什么已经有加载期校验，还要这一层：
+    //     加载期校验（manifest-loader）覆盖的是「从 YAML 加载的场景」——
+    //     而 Runner 是**公开 API**，场景包可以从任何地方构造
+    //     （测试、脚本、未来可能的第三方场景包）。
+    //     → 只靠加载期 = 「换个入口就绕过」。
+    //
+    //   ★★★ 为什么必须在**运行期**拦（而不是让 branch 静默失效）：
+    //     实测：body 里放 branch + 两个分支目标步骤 →
+    //       工具调用 ["pathTravel","pathOffice","pathTravel","pathOffice"]
+    //       ok = true            ← ★★ 流程**报成功**
+    //     每项都跑完了两条路，产出「每张发票都填了所有类别的表」，
+    //     金额科目全错，而界面显示「完成」。
+    //     → 这是本项目最危险的一类缺陷：**看起来对但其实错了**。
+    //
+    //   ★★ 两条防线都要有：
+    //     加载期 → 场景作者**开发时**就撞到，报错精确、没烧 token
+    //     运行期 → 万一绕过加载期，**绝不静默产出错误结果**
+    const badBody = step.body.find((b) => b.type === 'branch' || b.type === 'foreach')
+    if (badBody) {
+      return {
+        stepId: step.id,
+        ok: false,
+        error: {
+          code: 'FOREACH_BODY_INVALID',
+          message:
+            `步骤「${step.id}」的循环体里不允许出现 ${badBody.type} 步骤` +
+            `（id 是「${badBody.id}」）。\n` +
+            (badBody.type === 'branch'
+              ? `  → 原因：分支靠改写顶层步骤队列实现，循环体是另一个队列 —— ` +
+                `放进去之后每项都会把所有分支都跑一遍，而且流程仍显示成功。\n` +
+                `  → 改法：把「分类 → 走不同路」放到循环外面` +
+                `（先分类，再对每一类各起一个循环）。`
+              : `  → 原因：嵌套循环后实际步数变成「外层项数 × 内层项数」，` +
+                `预算里的 maxSteps 就失去意义了。\n` +
+                `  → 改法：把两层循环拆成两个前后相继的循环。`),
+        },
+        attempts: 1,
+        latencyMs: Date.now() - t0,
+        degraded: false,
+      }
+    }
+
     const itemVar = step.itemVar ?? 'item'
     const results: unknown[] = []
     const keepGoing = step.onError === 'keepGoing'
@@ -1059,6 +1366,52 @@ export class Runner {
 
     for (let i = 0; i < items.length; i++) {
       const item = items[i]
+
+      // ★★★★★ 第五十轮：**只处理目标单元**（会话层的「再改一下第二段」）★★★★★
+      //
+      //   ★★★ 为什么必须在引擎里做，而不是「先跑完再挑一个」：
+      //     30 段的论文重跑第 2 段 → 完整跑要 30 次模型调用；
+      //     而只跑第 2 段 → **1 次调用**。
+      //     → 省 token、省时间 = 用户体验的根本差别。
+      //
+      //   ★★ 未重跑的那几项**沿用上一次的产出**（不重新计算）：
+      //     否则结果会是「第 2 段新的 + 其余旧的」，
+      //     而旧的那些是**模型重新生成的**（浪费且不一致）。
+      //     → 沿用 = 结果与上一轮**完全一致**，只有第 2 段变了。
+      const onlyUnit = this.opts.onlyUnit
+      if (onlyUnit && onlyUnit.stepId === step.id) {
+        const targetIdx = onlyUnit.ordinal - 1
+        if (i !== targetIdx) {
+          // ★ 沿用上一轮的这项产出
+          //
+          // ★★ 关键：**原样保留对象**，不能提取文本 ——
+          //   foreach 的产出是**结构化对象**（如 `{解释, 关键点}`），
+          //   而 `extractProducedText` 只返回**字符串** →
+          //   → 沿用后结果变成纯文本 → 结构丢了 → 下游拿不到字段。
+          //   → ★ 第一版就是这么写的 → 沿用完全失效（6 次调用而不是 1 次）。
+          const prev = Array.isArray(onlyUnit.previous)
+            ? onlyUnit.previous[i]
+            : undefined
+          if (prev !== undefined && prev !== null && prev !== '') {
+            results.push(prev)
+            emit({
+              type: 'step_start',
+              stepId: step.id,
+              message: `沿用第 ${i + 1} / ${items.length} 项（上次的结果）`,
+              detail: '这次只重跑你指定的那一项',
+            })
+            emit({
+              type: 'step_ok',
+              stepId: step.id,
+              message: `沿用第 ${i + 1} 项`,
+            })
+            continue
+          }
+          // ★★ 拿不到上一轮的产出 → **不能假装沿用**
+          //   （那会产出「空项」，而空项会被下游当成真的结果）
+          //   → 老实跑这一项。
+        }
+      }
 
       // ★★★ 预算检查点 —— 在**每一轮**之前（不是只在 foreach 之前）
       //
@@ -1079,7 +1432,10 @@ export class Runner {
             message:
               budgetViolation.message +
               `\n  → 已完成 ${i} / ${items.length} 项。` +
-              `\n  → 论文太长时，可以先拆成几份分别处理。`,
+              // ★ 第四十七轮：文案**去掉场景语义** ——
+              //   「论文太长」是**论文场景**的事，而这里是**通用引擎**。
+              //   → 换成人人能懂的通用表述。
+              `\n  → 内容太长时，可以先拆成几份分别处理。`,
           },
           attempts: 1,
           latencyMs: Date.now() - t0,
@@ -1097,6 +1453,32 @@ export class Runner {
       let itemOk = true
       let lastErr = ''
       let lastValue: unknown = undefined
+
+      // ★★★★ 第四十轮新增：**循环内进度事件**
+      //
+      // ## 为什么必须有（这是一个真实的体验缺陷）
+      //
+      // foreach 循环体内部原本**不发出任何进度事件** ——
+      // 用户在界面上只看到一次「正在润色段落…」，
+      // 然后在**整个循环结束前**屏幕一动不动。
+      //
+      // 实测规模（本机 2B 模型 ~110 tok/s）：
+      //   单段最坏 1600 tokens ÷ 110 tok/s ≈ 14.5s
+      //   30 段论文 → 最坏 **7.3 分钟**的完全无反馈等待
+      //
+      // → 「普通设备流畅」不只是「跑得快」，还有「**别让人以为卡死了**」。
+      //
+      // ## 为什么发「每项一次」而不是「每次 LLM 调用一次」
+      //
+      // 每项只发一条，30 段 = 30 条进度 ——
+      // 不刷屏，且能明确告诉用户「第几段 / 共几段」。
+      // ★ 更细的粒度（每 token）留给流式输出（见 llm.ts 的 onDelta）。
+      emit({
+        type: 'step_start',
+        stepId: step.id,
+        message: `处理第 ${i + 1} / ${items.length} 项`,
+        detail: itemPreview(item),
+      })
 
       for (const bodyStep of step.body) {
         // ★ body 里的每个步骤都要计入全局步骤数
@@ -1177,7 +1559,7 @@ export class Runner {
       //     正常润色（同义改写、调整语序）长度波动在 ±15% 以内；
       //     而「悄悄重写论点」必然伴随 >40% 的长度变化。
       //     → 40% 在「允许正常润色」与「拦住悄悄重写」之间留足余量。
-      const guard = this.checkItemPreserved(item, lastValue)
+      const guard = this.checkItemPreserved(item, lastValue, step.guard)
       if (guard) {
         if (!keepGoing) {
           return {
@@ -1280,7 +1662,32 @@ export class Runner {
    *   ★★★ 修法：产出文本由**统一函数**提取（extractProducedText），
    *     护栏与聚合都用它 —— 一处定义，不再有「一处认字符串、一处不认」的分叉。
    */
-  private checkItemPreserved(item: unknown, produced: unknown): string | null {
+  private checkItemPreserved(
+    item: unknown,
+    produced: unknown,
+    guardCfg?: { mode?: 'preserve' | 'none' | 'ratio'; maxRatio?: number },
+  ): string | null {
+    // ★★★★★ 第四十一轮：护栏**可以由场景显式关闭** ★★★★★
+    //
+    //   ★★★ 为什么需要这个开关（第四十一轮实测）：
+    //     这条护栏的判据是「润色」的语义 —— 产出长度应与原文接近。
+    //     而摘要 / 提炼 / 翻译 / 分类这四类场景，
+    //     **产出天然短于原文** → 被拦是必然的。
+    //
+    //     实测：长文摘要（800 字 → 25 字摘要）被判
+    //     `FOREACH_ITEM_GUARD_FAILED`，流程直接失败。
+    //     而护栏在**引擎层**、场景包**没有开关** →
+    //     场景作者唯一出路是改引擎源码。
+    //
+    //   ★★ `none` 必须**显式声明**（与 `sanity.skip` 同一纪律）：
+    //     自动豁免 = 约束会在某些时候自动失效，且没人知道。
+    if (guardCfg?.mode === 'none') return null
+
+    const maxRatio =
+      guardCfg?.mode === 'ratio' && typeof guardCfg.maxRatio === 'number' && guardCfg.maxRatio > 0
+        ? guardCfg.maxRatio
+        : 0.4
+
     const text = extractProducedText(produced)
     if (text === null) return null
     if (!item || typeof item !== 'object' || Array.isArray(item)) return null
@@ -1301,14 +1708,17 @@ export class Runner {
     if (oLen === 0) return null
 
     // ★ 产出为空 —— 原文内容丢失（这是最严重的一种）
-    if (pLen === 0) return '润色结果为空 —— 原文内容丢失'
+    //   ★ 第四十七轮：文案**去掉场景语义** ——
+    //     「润色结果」是**润色场景**的说法，而这条护栏住在**通用引擎**里，
+    //     摘要 / 提炼 / 翻译 / 分类场景都会走到这里。
+    if (pLen === 0) return '产出为空 —— 原文内容丢失'
 
     const ratio = Math.abs(pLen - oLen) / oLen
-    if (ratio > 0.4) {
+    if (ratio > maxRatio) {
       return (
-        `润色后长度偏离原文 ${(ratio * 100).toFixed(0)}%` +
-        `（原文 ${oLen} 字 → 润色后 ${pLen} 字），超过允许的 40%` +
-        ` —— 这不是润色，是重写了内容`
+        `产出长度偏离原文 ${(ratio * 100).toFixed(0)}%` +
+        `（原文 ${oLen} 字 → 产出 ${pLen} 字），超过允许的 ${(maxRatio * 100).toFixed(0)}%` +
+        ` —— 这不是「改写」，是重写了内容`
       )
     }
     return null
@@ -1324,9 +1734,18 @@ export class Runner {
   ): Promise<unknown> {
     const tool = this.opts.tools[step.tool]
     if (!tool) {
-      throw new Error(
+      // ★★★★ 第四十轮：产出 `TOOL_NOT_FOUND` 错误码
+      //
+      // ★ 之前这里只 `throw new Error(...)`，
+      //   上层 catch 把它压成 `STEP_EXCEPTION`（「某一步执行出错」）——
+      //   **诊断信息丢失**：用户看到的是笼统提示，
+      //   而真相是「场景配置里写了一个不存在的工具名」。
+      //   → 这是**场景作者**能修的问题，必须让错误码指向它。
+      const err = new Error(
         `未注册的工具「${step.tool}」—— 场景「${scenario.manifest.id}」的步骤「${step.id}」无法执行`,
-      )
+      ) as Error & { errorCode?: string }
+      err.errorCode = 'TOOL_NOT_FOUND'
+      throw err
     }
 
     // 权限门禁
@@ -1336,10 +1755,16 @@ export class Runner {
       }`
       const ans = await this.opts.confirm(q, ['允许', '拒绝'])
       if (ans !== '允许') {
-        throw new Error(`用户拒绝了步骤「${step.id}」的权限请求`)
+        // ★★★★ 第四十轮：产出 `CANCELLED` 错误码
+        //   「用户拒绝了」与「步骤执行失败」是**完全不同**的事 ——
+        //   前者用户知道是自己点的，后者用户会以为是软件坏了。
+        const err = new Error(`用户拒绝了步骤「${step.id}」的权限请求`) as Error & {
+          errorCode?: string
+        }
+        err.errorCode = 'CANCELLED'
+        throw err
       }
     }
-
     // 模板渲染
     const vars = this.buildVars(scenario, stepValues, stepOutputs, loopCtx)
     const rendered: Record<string, unknown> = {}
@@ -1392,15 +1817,39 @@ export class Runner {
     }
     this.budget.recordToolCall(step.tool, rendered)
 
-    return tool(rendered, {
-      grantedPaths: this.opts.grantedPaths,
-      // ★★★ 文件 IO 宿主透传（第十九轮）—— 工具代码在两种宿主下完全相同
-      io: this.opts.io,
-      confirm: this.opts.confirm,
-      onProgress: this.opts.onProgress,
-      // ★ 输入预检配置传给工具 —— 读文件类工具据此做内容完整性检查
-      preflight: this.opts.preflight ?? scenario.preflight,
-    })
+    // ★★★★ 第四十轮：产出 `TOOL_FAILED` 错误码
+    //
+    // ★ 为什么工具抛错要单独归类：
+    //   「工具执行失败」与「步骤执行出错」对用户的意义完全不同 ——
+    //     前者：文件读不到 / 路径没授权 / 目录不存在
+    //           → 用户该检查的是**文件**，换个文件或授权目录就行
+    //     后者：泛指一切异常，用户无从下手
+    //   → 压成 STEP_EXCEPTION = 把「能自诊断」变成「不能自诊断」。
+    //
+    // ★★★ 为什么必须在这里包一层、而不是让上层 catch 兜：
+    //   上层 catch 也会捕到这个异常，但它**分不清**
+    //   「工具抛的」与「模板渲染抛的」「预算检查抛的」。
+    //   → 只有**调用发生的那一层**知道真相。
+    try {
+      return await tool(rendered, {
+        grantedPaths: this.opts.grantedPaths,
+        // ★★★ 文件 IO 宿主透传（第十九轮）—— 工具代码在两种宿主下完全相同
+        io: this.opts.io,
+        confirm: this.opts.confirm,
+        onProgress: this.opts.onProgress,
+        // ★ 输入预检配置传给工具 —— 读文件类工具据此做内容完整性检查
+        preflight: this.opts.preflight ?? scenario.preflight,
+      })
+    } catch (e) {
+      // ★ 已经有明确错误码的（预算类）原样保留，不覆盖
+      const existing = (e as Error & { errorCode?: string; budgetCode?: string })
+      if (existing.errorCode || existing.budgetCode) throw e
+      const err = new Error(
+        `步骤「${step.id}」调用的工具「${step.tool}」执行失败：${(e as Error).message}`,
+      ) as Error & { errorCode?: string }
+      err.errorCode = 'TOOL_FAILED'
+      throw err
+    }
   }
 
   // ── LLM 步骤 ───────────────────────────────────────────────
@@ -1430,6 +1879,33 @@ export class Runner {
       throw new Error(
         `步骤「${step.id}」的 prompt 模板变量未解析: ${rendered.missing.join('、')}\n` +
         `  → 检查 manifest 的 input/output 声明与上游步骤的 output 名。`,
+      )
+    }
+
+    // ★★★★★ 渲染 **system** 提示词（第四十五轮新增）★★★★★
+    //
+    //   ★★★ 为什么原来 system 不渲染，是个**真实的能力缺口**：
+    //     `user` 一直是模板渲染的（`{{input.xxx}}` / `{{steps.x.value}}`），
+    //     而 `system` 是**字面量** → 场景作者一旦需要「按输入改变角色设定」
+    //     （比如「翻译成日文」），就**只能写在 user 里**。
+    //
+    //   ★★ 而这恰恰会造成**静默失效**：
+    //     翻译场景的 user prompt 写了「翻译成 {{input.target_lang}}」，
+    //     system 却写死「翻译成英文」→
+    //     **system 的优先级高于 user** → 模型服从 system →
+    //     用户选「日文」，出来的还是英文。
+    //     → 用户看到的症状与「输入根本没被消费」**完全一样**，
+    //       但根因在**另一个地方** → 只查 prompt 模板查不出来。
+    //
+    //   ★ 修法：**让 system 也能用声明的输入** —— 这是**通用能力**，
+    //     不是为翻译场景开的后门。
+    const renderedSystem = step.system
+      ? renderTemplate(step.system, vars)
+      : { text: step.system ?? '', missing: [] as string[] }
+    if (renderedSystem.missing.length) {
+      throw new Error(
+        `步骤「${step.id}」的 system 模板变量未解析: ${renderedSystem.missing.join('、')}\n` +
+        `  → 检查 manifest 的 input/output 声明。`,
       )
     }
 
@@ -1463,6 +1939,21 @@ export class Runner {
 
     // ★★ 生效的重试次数 —— 覆盖优先于全局设置（第二十八轮新增）
     const maxRetries = maxRetriesOverride ?? this.opts.maxRetries
+
+    // ★★★★ 第四十轮：最后一次失败的**结构化类别**（第四十轮新增）
+    //
+    // ★ 为什么需要单独记一个变量：
+    //   重试循环里可能先后遇到不同性质的问题 ——
+    //   比如第 1 次是「输出截断」（output 类），
+    //   第 2 次引擎挂了（transport 类）。
+    //   → 最终要给用户哪个错误码，取决于**最后一次**到底发生了什么。
+    //
+    // ★★ 为什么不能用「文案匹配」来判定：
+    //   上层拿到的 `r.errorKind` 是 llm.ts（知道真相的那一层）打上的标。
+    //   如果改用文案匹配，llama.cpp / reqwest 换版本就会悄悄失效，
+    //   而失效的表现是「错误码归类错了」—— 没有任何测试会变红。
+    //   → 这正是本项目要消灭的「看起来对但其实错了」。
+    let lastErrorKind: 'transport' | 'output' | undefined = undefined
 
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       attempts = attempt + 1
@@ -1500,6 +1991,8 @@ export class Runner {
         emit({
           type: 'check_fail',
           stepId: step.id,
+          // ★ 第四十一轮：同上（LLM 调用前撞预算）
+          code: llmViolation.code,
           message: '超出运行预算，已停止',
           detail: llmViolation.message,
         })
@@ -1518,13 +2011,40 @@ export class Runner {
         }
       }
 
+      // ★★★★ 第四十轮：接上流式回调
+      //
+      //   每次收到增量文本就 emit 一个 `llm_delta` 事件，
+      //   前端据此做「正在生成…」的实时反馈。
+      //
+      // ★ 为什么放在 runner 而不是 llm.ts 里直接改 UI：
+      //   llm.ts 是**纯逻辑层**，不知道「进度事件」这回事；
+      //   runner 才是「编排 + 观测」层。
+      //   → 保持「纯函数层不从编排层取函数」的边界（见引擎纪律第 6 条）。
+      //
+      // ★ 为什么要节流：
+      //   小模型 ~110 tok/s → 每秒 110 个 delta 事件。
+      //   30 段论文 = 3300 个事件 → 全部塞进进度列表会把界面撑爆。
+      //   → 按**时间**节流（≥200ms 才发一次），保证 UI 不被高频事件淹没。
+      let lastDeltaEmit = 0
       const r = await this.opts.llm.chat({
-        system: step.system,
+        system: renderedSystem.text,
         user,
         schema: step.resolvedSchema,
         schemaName: step.schemaName,
         temperature: step.temperature,
         maxTokens,
+        stream: true,
+        onToken: (chunk: string) => {
+          const now = Date.now()
+          if (now - lastDeltaEmit < 200) return
+          lastDeltaEmit = now
+          emit({
+            type: 'llm_delta',
+            stepId: step.id,
+            message: '正在生成…',
+            detail: chunk.slice(0, 120),
+          })
+        },
       })
 
       // ★★★ token 记账（第二十二轮新增）★★★
@@ -1537,6 +2057,8 @@ export class Runner {
       if (!r.ok) {
         lastErr = r.error ?? '未知错误'
         lastIssues = [{ path: '$', message: lastErr, level: 'error' }]
+        // ★★★★ 记住这次的失败类别（transport / output）
+        lastErrorKind = r.errorKind
 
         // ★★★★ 第二十一轮修正：截断重试必须**真的改变请求** ★★★★★
         //
@@ -1658,7 +2180,8 @@ export class Runner {
             ...(step.sanity?.skip ?? []),
           ],
           // ★ 原始输入要传进来：比例检查与断言检查都依赖它
-          inputText: this.extractInputText(),
+          // ★ 第四十一轮：同时传入上游步骤产出（真正文在步骤产出里）
+          inputText: this.extractInputText(stepValues),
         })
         if (!sanity.ok) {
           lastIssues = sanity.issues.length
@@ -1710,20 +2233,75 @@ export class Runner {
     })
     const isConfigFailure = failedProfile.profile === 'config'
 
+    // ★★★★ 第四十轮：产出 `LLM_ERROR` / `TIMEOUT` ★★★★
+    //
+    // ★★★ 四个失败形态的**处置建议完全不同**，必须分开：
+    //
+    //   | 形态                    | 错误码            | 用户该做什么           |
+    //   |-------------------------|-------------------|------------------------|
+    //   | 配置错（4xx/引擎没起）  | CONFIG_FAILED     | 启动引擎 / 改配置     |
+    //   | 等太久                  | TIMEOUT           | 缩短输入 / 换小模型    |
+    //   | 服务临时故障（5xx 等）   | LLM_ERROR         | 等一等（已自动重试过） |
+    //   | 内容不合格              | VALIDATION_FAILED | 换模型 / 改输入        |
+    //
+    // ★★★ 为什么 `LLM_ERROR` 只覆盖「**已重试过仍失败**的服务侧故障」：
+    //   「引擎没启动」虽然也是服务侧问题，但它的正确处置是**启动引擎**
+    //   （= CONFIG_FAILED 的语义，见 failure-profile.ts 的注释）——
+    //   而 `LLM_ERROR` 的语义是「服务端临时故障，重试也没用，去看看是不是引擎崩了」。
+    //   → 两者的文案不同，**不能混**。
+    //
+    // ★★★ 为什么 `LLM_ERROR` **不能**覆盖 output 类（截断/空/JSON 坏）：
+    //   那是「模型**有响应**，只是内容不合格」——
+    //   用户会以为引擎坏了，去查引擎，而引擎好得很。
+    //   → 那是 VALIDATION_FAILED 的语义。
+    //
+    // ★★ 判定顺序：先超时 → 再配置 → 再服务临时故障 → 最后才落到内容不合格。
+    const isTimeout = isTimeoutError(lastErr)
+    // ★ 「服务侧故障」= 失败画像是 transient（5xx / 连接重置 / 超时）
+    //   且**不是** output 类（模型有响应但内容不合格）。
+    const isServiceFailure =
+      failedProfile.profile === 'transient' && lastErrorKind !== 'output'
+
+    let errorCode: string
+    let errorMessage: string
+    if (isTimeout) {
+      errorCode = 'TIMEOUT'
+      errorMessage =
+        `步骤「${step.id}」等待模型响应超时。\n` +
+        `最后一次的问题：\n` +
+        lastIssues.map((i) => `  - ${i.path}: ${i.message}`).join('\n') +
+        `\n  → 这台电脑处理得有点慢。\n` +
+        `  → 可以试试：缩短输入内容、关掉其他占内存的程序，或换一个更小的模型档位。`
+    } else if (isConfigFailure) {
+      errorCode = 'CONFIG_FAILED'
+      errorMessage =
+        `步骤「${step.id}」失败：${failedProfile.reason}。\n` +
+        `最后一次的问题：\n` +
+        lastIssues.map((i) => `  - ${i.path}: ${i.message}`).join('\n') +
+        `\n  → 这类问题重试也没用，请检查本地模型服务是否已启动、模型档位是否匹配。`
+    } else if (isServiceFailure) {
+      errorCode = 'LLM_ERROR'
+      errorMessage =
+        `步骤「${step.id}」调用本地模型失败：${failedProfile.reason}。\n` +
+        `最后一次的问题：\n` +
+        lastIssues.map((i) => `  - ${i.path}: ${i.message}`).join('\n') +
+        `\n  → 已经重试 ${maxRetries} 次仍未成功。\n` +
+        `\n  → 请确认本地模型服务还在运行（引擎崩溃或被系统杀掉都会这样）。`
+    } else {
+      errorCode = 'VALIDATION_FAILED'
+      errorMessage =
+        `步骤「${step.id}」重试 ${maxRetries} 次仍未通过校验。\n` +
+        `最后一次的问题：\n` +
+        lastIssues.map((i) => `  - ${i.path}: ${i.message}`).join('\n') +
+        (lastErr ? `\n模型返回：${lastErr.slice(0, 300)}` : '')
+    }
+
     return {
       stepId: step.id,
       ok: false,
       error: {
-        code: isConfigFailure ? 'CONFIG_FAILED' : 'VALIDATION_FAILED',
-        message: isConfigFailure
-          ? `步骤「${step.id}」失败：${failedProfile.reason}。\n` +
-            `最后一次的问题：\n` +
-            lastIssues.map((i) => `  - ${i.path}: ${i.message}`).join('\n') +
-            `\n  → 这类问题重试也没用，请检查本地模型服务是否已启动、模型档位是否匹配。`
-          : `步骤「${step.id}」重试 ${maxRetries} 次仍未通过校验。\n` +
-            `最后一次的问题：\n` +
-            lastIssues.map((i) => `  - ${i.path}: ${i.message}`).join('\n') +
-            (lastErr ? `\n模型返回：${lastErr.slice(0, 300)}` : ''),
+        code: errorCode,
+        message: errorMessage,
       },
       attempts,
       latencyMs: Date.now() - t0,
@@ -1790,9 +2368,26 @@ export class Runner {
 
     const targetIdx = queue.findIndex((s) => s.id === target)
     if (targetIdx < 0) {
-      throw new Error(
-        `分支指向了不存在的步骤「${target}」（可跳转的步骤: ${queue.map((s) => s.id).join('、')}）`,
-      )
+      // ★★★ 第四十一轮：给这个异常挂上**错误码**（第四十轮新增的挂码机制）
+      //
+      //   ★ 为什么必须挂：
+      //     裸 `Error` 没有 `errorCode` → 上层只能归一成 `STEP_EXCEPTION`
+      //     （「某一步执行出错」）→ 用户看完**不知道该干嘛**。
+      //     而这个失败的原因非常明确：**场景配置写错了**（分支目标拼错）。
+      //     → 用户该做的是「改场景配置」，不是「重试」或「换模型」。
+      //
+      //   ★ 错误码叫什么：
+      //     用 `CONFIG_FAILED`（场景配置问题）而不是新增一个码 ——
+      //     白名单是 TS/Rust 共享的一份表，新增码要同时改两边 + 补文案 + 补行为测试，
+      //     而「场景配置错了」与「引擎没启动」在**用户该做什么**上是同一类：
+      //     都得去检查配置，不是重试能解决的。
+      const err = new Error(
+        `分支指向了不存在的步骤「${target}」（可跳转的步骤: ${queue.map((s) => s.id).join('、')}）\n` +
+        `  → 这是场景配置里的笔误（分支目标写错了）。\n` +
+        `  → 请检查场景 manifest 里这个分支指向的步骤 id 是否拼写正确。`,
+      ) as Error & { errorCode?: string }
+      err.errorCode = 'CONFIG_FAILED'
+      throw err
     }
 
     // 候选区：cursor 之后、下一个 branch 之前
@@ -1858,12 +2453,95 @@ export class Runner {
    *   场景不同，承载原文的字段名不一样
    *   （input.file / input.raw_text / input.content / input.text …），
    *   猜名字会漏。取最长的字符串更稳。
+   *
+   * ★★★★★ 第四十一轮修正：**排除文件路径** ★★★★★
+   *
+   * ★★★ 原实现有个致命缺陷：
+   *   它取「最长的字符串」—— 而在真实场景里，`input` 里**只有文件路径**：
+   *     { file: '/Users/张三/Desktop/我的毕业论文.docx', target_role: '后端开发工程师' }
+   *   → 取到的是**路径**，不是正文。
+   *
+   * ★★★ 后果（实测第四十一轮）：
+   *   ① `checkNoFabricatedAssertions`（结论性断言检查）拿路径当「原文」比对
+   *      → 论文里本来就有的「必然」被当成「模型凭空加的断言」→ **误伤**
+   *   ② `checkOutputScale`（产出规模检查）拿路径当基准（31 字 < 200 阈值）
+   *      → **这条检查从上线至今从未真正生效过**
+   *
+   * ★★ 为什么原来没被发现：
+   *   `preflight()` 里已经有同样的判据（`looksLikePath` → 跳过检查），
+   *   但 `extractInputText()` **没有**做这个判断 ——
+   *   → 同一件事两处实现，其中一处是错的（R19 的形态）。
+   *
+   * ★★ 修法（不是「加个排除表」）：
+   *   路径的形态是**可判定的**（绝对路径 / 含路径分隔符 / 有扩展名），
+   *   而正文的形态**不会**是这样 → 用形态判定，不靠字段名黑名单。
+   *
+   * ★★ 同时保留「上游步骤产出」作为正文来源：
+   *   正文其实是 `read_file` / `split_paper` 读出来的，在**步骤产出**里，
+   *   不在 `input` 里 → 优先用那个（那才是真正的原文）。
    */
-  private extractInputText(): string | undefined {
+  /**
+   * ★★★★ 从 `input` 里取「**直接带的正文**」（第四十一轮新增）★★★★
+   *
+   * ## ★★★ 与 `extractInputText()` 的区别（这是关键）
+   *
+   * | | `extractInputText()` | `extractInlineBodyText()`（本方法） |
+   * |---|---|---|
+   * | 用途 | 给 sanity / audit 找**比对基准** | 判断「input 里有没有直接带的正文」 |
+   * | 来源 | input + **上游步骤产出** | **只有** input |
+   * | 排除路径 | ✅ | ✅ |
+   * | 长度下限 | 无（取「最长的」） | **有**（短于 30 字不算正文） |
+   *
+   * ★★★ 为什么必须有长度下限：
+   *   `input` 里除了路径，还有用户填的小字段（目标岗位、邮箱…）。
+   *   这些**不是正文**，但它们是「非路径的字符串」——
+   *   → 不设下限的话，「后端开发工程师」会被当成正文去查内容质量 → 误报。
+   *
+   * ★★ 与 `preflightParams` 的分工：
+   *   参数层查「参数对不对」（路径是不是绝对路径、有没有穿越）；
+   *   内容层查「内容够不够」—— 只在**真的有正文**时才查。
+   */
+  private extractInlineBodyText(): string | undefined {
     const input = this.opts.input ?? {}
     let best: string | undefined
     for (const v of Object.values(input)) {
       if (typeof v !== 'string') continue
+      if (looksLikeFilePath(v)) continue
+      if (!best || v.length > best.length) best = v
+    }
+    // ★ 短于 30 字 → 那是用户填的小字段，不是正文
+    if (best === undefined || best.trim().length < 30) return undefined
+    return best
+  }
+
+  private extractInputText(stepValues?: Record<string, unknown>): string | undefined {
+    const input = this.opts.input ?? {}
+    let best: string | undefined
+
+    // ★★★★ 第四十一轮：**优先用上游步骤的产出** ★★★★
+    //
+    //   ★★★ 为什么这才是「真正的原文」：
+    //     `input` 里只有**文件路径**与用户填的小字段（如目标岗位），
+    //     而**文档正文**是 `read_file` / `split_paper` 读出来的，
+    //     存在于**步骤产出**里。
+    //     → 只看 `input` 的话，正文永远拿不到，
+    //       于是「结论性断言检查」与「产出规模检查」的基准都是错的。
+    //
+    //   ★★ 优先顺序：上游步骤产出（真正文） > input 里的非路径文本。
+    if (stepValues) {
+      for (const v of Object.values(stepValues)) {
+        const t = typeof v === 'string' ? v : extractProducedText(v)
+        if (typeof t !== 'string') continue
+        if (t.trim().length === 0) continue
+        if (!best || t.length > best.length) best = t
+      }
+    }
+
+    for (const v of Object.values(input)) {
+      if (typeof v !== 'string') continue
+      // ★★★ 跳过「看起来像文件路径」的字符串 ——
+      //   路径不是正文，拿它当基准毫无意义（见上方注释）。
+      if (looksLikeFilePath(v)) continue
       if (!best || v.length > best.length) best = v
     }
     return best
@@ -1976,6 +2654,10 @@ export class Runner {
       if (d) {
         emit?.({
           type: 'scenario_end',
+          // ★ 第四十一轮：降级交付有**自己的终态标记**
+          //   → 翻译层据此给「部分完成」而不是绿色的「全部完成」
+          //   ★ 用 `outcome` 而不是 `code` —— 降级不是错误码
+          outcome: 'degraded',
           message: '已停止，但前面的结果仍然可用',
           detail: d.message,
         })
@@ -1996,6 +2678,9 @@ export class Runner {
 
     emit?.({
       type: 'scenario_end',
+      // ★ 第四十一轮：失败带上真实错误码 + 终态标记
+      code,
+      outcome: 'failed',
       message: '场景执行失败',
       detail: `[${code}] ${message}`,
     })
@@ -2198,3 +2883,45 @@ export function extractProducedText(
  *   护栏、聚合、溯源三者对「产出是什么」的判断必须一致。
  */
 export { extractChangeMeta } from './produced-text.ts'
+
+/**
+ * ★★★★ 取循环项的一段短预览 —— 给进度事件用（第四十轮新增）
+ *
+ * ## 为什么需要
+ *
+ * foreach 的进度事件只说「第 3 / 30 项」，用户不知道**在处理什么**。
+ * 给一句原文开头，用户能立刻确认「对，是这段」。
+ *
+ * ## 安全边界
+ *
+ * ★ 只取**前 40 个字符**，且：
+ * - 换行替换成空格（避免撑坏单行布局）
+ * - 截断后加省略号
+ *
+ * ★★★ 但**这个字符串会进界面** —— 必须确认它不会被当成
+ * 「要落盘或上报的数据」。
+ * → 进度事件只存在于内存中的 `state.scenario.progress`，
+ *   usage 统计只落盘**指标数字**，不落盘事件内容。
+ *   → 与「隐私红线：产出物只在内存里回传」一致。
+ */
+function itemPreview(item: unknown): string | undefined {
+  // 常见形态：{ body: '...' }（论文段落）、{ text: '...' }、纯字符串
+  let text: string | undefined
+  if (typeof item === 'string') {
+    text = item
+  } else if (item && typeof item === 'object') {
+    const rec = item as Record<string, unknown>
+    for (const key of ['body', 'text', 'content', '正文', '内容']) {
+      const v = rec[key]
+      if (typeof v === 'string' && v.trim()) {
+        text = v
+        break
+      }
+    }
+  }
+  if (!text) return undefined
+
+  const flat = text.replace(/\s+/g, ' ').trim()
+  if (!flat) return undefined
+  return flat.length > 40 ? flat.slice(0, 40) + '…' : flat
+}

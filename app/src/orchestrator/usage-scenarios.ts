@@ -30,10 +30,20 @@
  */
 
 /** ★ 场景 id → 用户看得懂的名字 */
+/**
+ * ★ 场景中文名的**兜底表**（第四十七轮：场景包优先）
+ *
+ * ★★★ 为什么要留这张表：
+ *   场景包已经在 `ui.tab` 里声明了自己的名字（「改简历」「审合同」…），
+ *   那才是**唯一真相源** —— 但这张表**没有 translate**，
+ *   → 用量统计里 translate 显示成英文 id。
+ *   → 现在：优先用场景包声明的，这张表只做兜底。
+ */
 const SCENARIO_LABELS: Record<string, string> = {
   'resume-rewrite': '简历改写',
   'contract-review': '合同审查',
   'paper-polish': '论文润色',
+  translate: '翻译',
 }
 
 /** ★ 拿场景的中文名；没登记的原样返回 */
@@ -60,6 +70,8 @@ export interface ScenarioUsage {
  *   用户不关心精确值，关心的是「量级」。
  *   → 1.2万 / 3456 两种表达，按大小自动选。
  */
+import { plainBudgetHit, plainTokenUsage } from '../ui/plain-language.ts'
+
 export function formatTokens(n: number): string {
   const v = Number.isFinite(n) ? n : 0
   if (Math.abs(v) >= 10000) {
@@ -119,17 +131,26 @@ export function renderScenarioRow(g: ScenarioUsage): string {
   const runs = num(g.runs)
   const rate = runs > 0 ? Math.round((num(g.successfulRuns) / runs) * 100) : 0
 
-  // ★ 撞预算的次数要**显眼** —— 它是「这个场景预算配低了」的信号
+  // ★★★★★ 第四十九轮：token → 人话，撞预算 → 说清后果 ★★★★★
+  //
+  //   ★★★ 为什么：
+  //     「token」是**计费单位**，不是**信息** ——
+  //     普通用户看到「平均 2.5 万 token」不知道该做什么。
+  //     → 改成「平均 2.5 万字」（**大概的规模**，能理解）。
+  //
+  //   ★★ 「撞预算」是**内部机制**（token 用超了）：
+  //     用户需要知道的是「处理量太大被缩短了」（**后果**），
+  //     而不是「预算被撞了」（**机制**）。
   const budgetFlag =
     num(g.budgetHits) > 0
-      ? `<span class="usage-scn-warn">撞预算 ${num(g.budgetHits)} 次</span>`
+      ? `<span class="usage-scn-warn">${plainBudgetHit(num(g.budgetHits))}</span>`
       : ''
 
   return (
     `<div class="usage-scn-row">` +
     `<span class="usage-scn-name">${label}</span>` +
     `<span class="usage-scn-stat">${runs} 次 · 成功 ${rate}%</span>` +
-    `<span class="usage-scn-stat">平均 ${formatTokens(num(g.avgTokensPerSuccess))} token</span>` +
+    `<span class="usage-scn-stat">平均 ${plainTokenUsage(num(g.avgTokensPerSuccess))}</span>` +
     `<span class="usage-scn-stat">平均 ${formatSeconds(num(g.avgLatencyMs))}</span>` +
     budgetFlag +
     `</div>`

@@ -19,7 +19,6 @@ triggers:
 #     （全文重写是 2B 模型做不到的事，也是本场景最不该做的事。）
 minRamGB: 6
 minModelTier: small
-backends: [cuda, vulkan, metal, cpu]
 
 # ★★ 输入预检 —— 论文比简历更怕「输入不完整」
 #   论文被截断 = 后半段没被润色 = 用户以为全文都处理过了
@@ -30,7 +29,7 @@ preflight:
   #   .docx 走的是二进制解析路径（splitPaperTool 内部分流），
   #   不经过 readFileTool —— 但扩展名在这里统一声明，
   #   让场景作者一眼能看出「这个场景接受哪些格式」。
-  expectExtensions: [".txt", ".md", ".text", ".docx"]
+  expectExtensions: [".txt", ".md", ".text", ".docx", ".pdf"]
   # ★ 关键词只做「全部找不到才警告」—— 论文题材千变万化，
   #   不能像合同那样要求「甲方乙方」这种固定词。
   expectKeywords: ["研究", "方法", "结果", "结论", "分析", "本文"]
@@ -53,6 +52,72 @@ budget:
   maxRepeatCalls: 3
   perToolCallCap: 20
 
+# ★★★★★ 场景能力声明（第四十二轮新增）★★★★★
+ui:
+  tab: 润色论文
+  title: 润色你的论文
+  runLabel: 开始润色
+  intro: 逐段调整语言表达 —— 用词、语序、句式和标点。
+  detailsTitle: 详细说明：输出格式、护栏怎么工作
+  details: |
+    **不会做什么：**不改你的论点、不改任何数字和公式、不改参考文献、不加任何原文没有的内容。
+
+    **如果检查发现内容变化过大**，这一段会被判定为不合格并重新处理，
+    实在改不成就会停下来告诉你 —— **不会**给你一份「看着通顺但内容被改过」的结果。
+
+    **关于 Word 文件：**结果会另存为 `.txt`，方便你逐段核对后再贴回 Word —— 我们不会直接改写你的原文件。
+
+    **会给你两份文件：**一份是润色后的论文，另一份是**改动报告** —— 逐段列出「哪一段改了什么、原文是什么、改后是什么」，方便你直接对照，也能转给导师解释。
+
+inputs:
+  - name: file
+    type: file
+    label: 论文文件
+    required: true
+    accept: [".docx", ".txt", ".md", ".pdf"]
+    hint: 可以用 Word 文件，也可以用文本文件。逐段润色语言表达，不会改动你的论点、数据和引文。
+        注意：PDF 需要是「能选中复制文字」的那种 —— 扫描件读不出文字。
+
+outputs:
+  - name: polished_paper
+    role: primary
+    label: 润色完成，结果已保存到：
+    file: 论文润色结果.txt
+    kind: text
+  - name: change_report
+    role: extra
+    label: 逐段改动对照：
+    file: 论文改动报告.txt
+    kind: text
+    preview: changes
+    previewTitle: 逐段改动对照
+  # ★★★★★ Word 回写稿（第三十九轮的能力，第四十五轮补声明）★★★★★
+  #
+  #   ★★★ 为什么必须声明：
+  #     `main.ts` 用 `outputs[].kind === 'docx'` **反推**要写的 Word 文件名
+  #     → 以前这里没声明 → `docxOutputFile = ''` → `docxPath = ''`
+  #     → 而模板把**空串**当成「成功解析」（`missing = []`，不报错）
+  #     → `export_docx` 拿到空路径 → 报「路径必须是绝对路径: 」
+  #     → **Word 回写这条链路 100% 不可达**，而且前面的 .txt 润色稿已导出，
+  #       用户看到的却是「执行失败」。
+  #
+  #   ★★ 而 e2e_docx 一直是绿的 —— 因为它**手动传了** docxPath，
+  #     没有走产品那条「从 manifest 派生」的路径。
+  #     → 这是「测试与产品必须用同一个实现」的经典反例。
+  - name: docx_rewritten
+    role: extra
+    label: 保留原格式的 Word 回写稿：
+    file: 论文润色结果.docx
+    kind: docx
+
+capabilities:
+  - kind: does
+    text: 调整用词、语序、句式和标点
+  - kind: not
+    text: 不改论点、不改数字公式、不改参考文献
+  - kind: guard
+    text: 改动过大或数字被改，这段会被拦下重做
+
 steps:
   # ── 1. 读论文 + 分块 + 统计（脚本，100% 确定性）────────────
   #   ★★★ 这一步是整个场景的架构基石：
@@ -62,6 +127,7 @@ steps:
   #   ★ 而且它决定了「哪些段落能碰到模型」：
   #     只有正文段落进 bodyIndexes —— 标题/参考文献/图表标题**模型碰不到**。
   - id: split_paper
+    label: 拆分论文段落
     type: script
     tool: split_paper
     args:
@@ -98,6 +164,7 @@ steps:
   #     而用户**不知道**（产出物看起来是完整的）。
   #     → 这正是我们一路在消灭的「看起来对但其实错了」。
   - id: polish_paragraphs
+    label: 逐段润色
     type: foreach
     items: paper_split.bodyParagraphs
     itemVar: paragraph
@@ -108,6 +175,7 @@ steps:
     output: polished_paragraphs
     body:
       - id: polish_one
+        label: 润色这一段
         type: llm
         system: 你是学术论文的语言润色助手，只调整表达，不改变内容。
         prompt_ref: prompts/polish.tmpl
@@ -208,6 +276,7 @@ steps:
   #     是**结构性保证**，不是「指望模型听话」。
   #   ★★ 如果让模型输出整篇论文，上面三条全都变成「祈祷」。
   - id: assemble_paper
+    label: 把润色结果拼回全文
     type: script
     tool: assemble_paper
     args:
@@ -229,6 +298,7 @@ steps:
   #     混进论文正文会破坏论文格式，而且用户要能**单独**核对。
   #     → 独立的 .txt，用户可以并排对照。
   - id: change_report
+    label: 生成改动对照报告
     type: script
     tool: build_change_report
     args:
@@ -243,6 +313,7 @@ steps:
   #     read-after-write 只证明「字节写进去了」，
   #     accept 才证明「内容做对了」。
   - id: export
+    label: 保存润色稿
     type: script
     tool: write_file
     args:
@@ -258,6 +329,7 @@ steps:
   #   ★★★ 路径从 output.path 派生（把扩展名换成 .改动报告.txt），
   #     这样用户不用多点一次、也不用自己起名。
   - id: export_report
+    label: 保存改动报告
     type: script
     tool: write_file
     args:
@@ -267,3 +339,24 @@ steps:
         minChars: 20
     permission: write
     requiresPermission: true
+
+  # ── 7. 回写 Word（第三十九轮）─────────────────────────────
+  #   ★ 只对 .docx 输入生效；.txt 输入时工具会优雅跳过（manifest 无条件语法）。
+  #   ★ 不是生成新文档，而是对原 .docx 定点替换正文段落文字 ——
+  #     样式、编号、页眉页脚、图片、参考文献域全部保留。
+  #   ★ 与文本润色稿并存：一个是可直接交稿的 Word，一个是便于逐段核对的 txt。
+  - id: export_docx
+    label: 回写到 Word 文件
+    type: script
+    tool: export_docx
+    args:
+      source: "{{input.file}}"
+      path: "{{output.docxPath}}"
+      paragraphs: "{{steps.split_paper.value.paragraphs}}"
+      polished: "{{steps.polish_paragraphs.value}}"
+    permission: write
+    requiresPermission: true
+    # ★ 第四十五轮补：声明这个步骤的产出名
+    #   → 与 `outputs[].name: docx_rewritten` 对上
+    #   → 加载期的严格校验（产出名必须与步骤 output 对得上）才能通过
+    output: docx_rewritten

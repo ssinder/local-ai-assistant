@@ -179,7 +179,7 @@ def run(model):
         except Exception: srv.kill()
 
 if __name__=="__main__":
-    models = sys.argv[1:] or ["/Users/jung/Desktop/work/agent/qwen3.5-0.8b-q4km.gguf"]
+    models = sys.argv[1:] or [os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "qwen3.5-0.8b-q4km.gguf")]
     for m in models:
         if os.path.exists(m):
             run(m)

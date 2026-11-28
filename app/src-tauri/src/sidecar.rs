@@ -19,6 +19,8 @@ use std::process::Stdio;
 
 use serde::Serialize;
 use tauri::Manager;
+// ★ 引擎启动进度（第三十七轮）—— 复用 Tauri Channel，与下载进度同一机制
+use tauri::ipc::Channel;
 
 // ★ 硬件分档与错误分类已抽到 hw.rs —— 那里可以独立编译测试
 //   （本文件依赖 tauri/serde/tokio/reqwest，没有完整 Cargo 工程就无法验证）。
@@ -26,6 +28,32 @@ use tauri::Manager;
 use crate::hw::{
     classify_start_error, error_hint, port_available, Backend, HardwareTier,
 };
+
+/// 引擎启动进度事件。
+///
+/// ★ 为什么不给百分比：模型加载的真实进度无法从 /health 拿到，
+///   编一个百分比会「看着精确实则假」—— 对小白不如老实说阶段 + 已等待秒数。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineStartProgress {
+    /// preparing / spawning / loading / ready / failed
+    pub phase: String,
+    /// 面向小白的一句话
+    pub message: String,
+    /// 已等待秒数（仅 loading 阶段有意义）
+    pub waited_secs: u64,
+}
+
+/// 推送进度（Channel 在前端关闭时 send 会失败 —— 吞掉，绝不影响启动本身）。
+pub fn emit_progress(ch: Option<&Channel<EngineStartProgress>>, phase: &str, message: &str, waited: u64) {
+    if let Some(ch) = ch {
+        let _ = ch.send(EngineStartProgress {
+            phase: phase.to_string(),
+            message: message.to_string(),
+            waited_secs: waited,
+        });
+    }
+}
 
 /// sidecar 配置
 #[derive(Debug, Clone)]
@@ -195,16 +223,84 @@ impl SidecarManager {
         Ok(resource_dir.join("binaries").join(exe))
     }
 
+    /// ★★★ 引擎二进制的候选路径（供能力探测用，不依赖 Tauri AppHandle）
+    ///
+    /// ## 为什么需要它
+    ///
+    /// `backend_usable` 必须在「**还没启动引擎**」的时候就能给出来 ——
+    /// 用户在「你的电脑」卡片上就该看到真实的后端能力，
+    /// 而不是启动失败之后才知道。
+    ///
+    /// 而 `resolve_binary` 需要 `AppHandle`（拿资源目录），
+    /// 在纯函数式的硬件探测路径上拿不到。
+    ///
+    /// ## 探测顺序
+    ///
+    /// 1. 开发态：`app/src-tauri/binaries/`（源码树里的 sideload 目录）
+    /// 2. 打包态：Tauri 资源目录下的 `binaries/`
+    ///
+    /// ★ 两个都找不到 → 返回 `None` → 上层按「只有 CPU」保守处理。
+    pub fn candidate_binary_paths() -> Vec<PathBuf> {
+        let exe = if cfg!(target_os = "windows") {
+            "llama-server.exe"
+        } else {
+            "llama-server"
+        };
+
+        let mut paths = Vec::new();
+
+        // 1. 源码树（dev 态）：从 CARGO_MANIFEST_DIR 推算
+        //    app/src-tauri/ → app/src-tauri/binaries/
+        if let Ok(manifest) = std::env::var("CARGO_MANIFEST_DIR") {
+            let p = PathBuf::from(&manifest).join("binaries").join(exe);
+            if p.exists() {
+                paths.push(p);
+            }
+        }
+
+        // 2. 当前工作目录向上找（源码运行时 cwd 通常是 app/ 或 app/src-tauri/）
+        if let Ok(cwd) = std::env::current_dir() {
+            let mut dir: Option<&Path> = Some(cwd.as_path());
+            // 最多向上找 4 层，够覆盖 app/ → app/src-tauri/ 的层级
+            for _ in 0..4 {
+                let cur = match dir {
+                    Some(d) => d,
+                    None => break,
+                };
+                let p = cur.join("binaries").join(exe);
+                if p.exists() && !paths.contains(&p) {
+                    paths.push(p);
+                }
+                // 命中 src-tauri/binaries 就停
+                let p2 = cur.join("src-tauri").join("binaries").join(exe);
+                if p2.exists() && !paths.contains(&p2) {
+                    paths.push(p2);
+                }
+                dir = cur.parent();
+            }
+        }
+
+        paths
+    }
+
 
 /// 启动 llama-server
-pub async fn start(&self, app: &tauri::AppHandle, cfg: SidecarConfig) -> Result<SidecarStatus, String> {
+pub async fn start(
+    &self,
+    app: &tauri::AppHandle,
+    cfg: SidecarConfig,
+    progress: Option<&Channel<EngineStartProgress>>,
+) -> Result<SidecarStatus, String> {
     // 已有实例则先停掉
     self.stop().await;
+
+    emit_progress(progress, "preparing", "正在检查运行环境…", 0);
 
     // 端口检查
     if !port_available(cfg.port) {
         let msg = format!("端口 {} 已被占用，请释放后重试", cfg.port);
         self.set_error("PORT_CONFLICT", &msg);
+        emit_progress(progress, "failed", &msg, 0);
         return Err(msg);
     }
 
@@ -212,6 +308,7 @@ pub async fn start(&self, app: &tauri::AppHandle, cfg: SidecarConfig) -> Result<
     if !binary.exists() {
         let msg = format!("推理引擎不存在: {}", binary.display());
         self.set_error("MODEL_LOAD_FAILED", &msg);
+        emit_progress(progress, "failed", &msg, 0);
         return Err(msg);
     }
 
@@ -241,8 +338,12 @@ pub async fn start(&self, app: &tauri::AppHandle, cfg: SidecarConfig) -> Result<
         *self.child.lock().unwrap() = Some(child);
         *self.config.lock().unwrap() = Some(cfg.clone());
 
-        // 等待健康检查通过
-        let ok = wait_healthy(cfg.port, std::time::Duration::from_secs(60)).await;
+        // ★★★ 真正耗时的是这里：llama-server 加载 1.28GB 模型到内存，
+        //   /health 轮询期间必须让用户看到「还活着」（否则以为卡死）。
+        emit_progress(progress, "loading", "正在把模型加载进内存，第一次会慢一些…", 0);
+
+        // 等待健康检查通过 —— 每过一秒推一次已等待时间
+        let ok = wait_healthy(cfg.port, std::time::Duration::from_secs(60), progress).await;
         if !ok {
             // ★ 进程已经退出 → 直接给出退出码与 stderr 尾部，而不是笼统的「超时」
             let (exit_hint, stderr_tail) = self.diagnose_exit().await;
@@ -262,9 +363,11 @@ pub async fn start(&self, app: &tauri::AppHandle, cfg: SidecarConfig) -> Result<
                 }
             );
             self.set_error(code, &msg);
+            emit_progress(progress, "failed", &msg, 60);
             return Err(msg);
         }
 
+        emit_progress(progress, "ready", "引擎已就绪", 0);
         let status = SidecarStatus {
             running: true,
             pid,
@@ -408,17 +511,23 @@ pub async fn start(&self, app: &tauri::AppHandle, cfg: SidecarConfig) -> Result<
         match cfg {
             Some(c) => {
                 eprintln!("sidecar 已崩溃，尝试重启");
-                self.start(app, c).await
+                // ★ 自动重启没有前端在等待进度 —— 传 None
+                self.start(app, c, None).await
             }
             None => Err("sidecar 未运行且无配置可重启".into()),
         }
     }
 }
 
-/// 健康检查轮询
-async fn wait_healthy(port: u16, timeout: std::time::Duration) -> bool {
+/// 健康检查轮询（带进度：每秒推一次「已等待 N 秒」）
+async fn wait_healthy(
+    port: u16,
+    timeout: std::time::Duration,
+    progress: Option<&Channel<EngineStartProgress>>,
+) -> bool {
     let start = std::time::Instant::now();
     let url = format!("http://127.0.0.1:{port}/health");
+    let mut last_reported_sec: u64 = 0;
     while start.elapsed() < timeout {
         if let Ok(client) = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(2))
@@ -430,6 +539,19 @@ async fn wait_healthy(port: u16, timeout: std::time::Duration) -> bool {
                     return true;
                 }
             }
+        }
+        // ★ 只在秒数变化时推，避免 500ms 一轮刷屏
+        let sec = start.elapsed().as_secs();
+        if sec > last_reported_sec {
+            last_reported_sec = sec;
+            let msg = if sec <= 3 {
+                "正在加载模型…".to_string()
+            } else if sec <= 12 {
+                format!("模型还在加载中（已等待 {sec} 秒）")
+            } else {
+                format!("加载时间比平时长（已等待 {sec} 秒），请再耐心等一下")
+            };
+            emit_progress(progress, "loading", &msg, sec);
         }
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     }
@@ -490,6 +612,161 @@ pub fn total_memory_gb() -> u32 {
         }
     }
     16 // 保守默认值
+}
+
+/// ★★★★ 探测「本机**实际具备**的后端能力」
+///
+/// ## 为什么需要这个函数（第四十轮新增）
+///
+/// `detect_backend()` 回答的是「**这台机器**有什么」，
+/// 而产品真正要回答的是「**这台机器 + 我们发下去的二进制**能跑什么」。
+///
+/// ★★★ 这两者在 Windows 上**会不一致**，而且是一等公民级的缺陷：
+///
+/// | 来源 | Windows 核显机器 |
+/// |---|---|
+/// | `detect_backend()` | `Vulkan`（因为没有 nvidia-smi 就走 Vulkan 分支）|
+/// | 实际下发的二进制 | `win-cpu-x64`（**纯 CPU**）|
+/// | 用户看到的界面 | 「Vulkan 计算方式」|
+/// | **实际跑的速度** | **CPU 速度（慢 3–10 倍）**|
+///
+/// → 代码**声称**用 GPU 加速，**实际**是纯 CPU 推理。
+///   这不是「慢一点」，是**对用户撒谎** —— 而且用户无从察觉。
+///
+/// ## 修复方式（三处配合，缺一不可）
+///
+/// 1. **产物分发**：setup 脚本按后端下载对应产物
+///    （`win-vulkan-x64` / `win-cpu-x64`），见 `scripts/setup_sidecar_binaries.py`。
+/// 2. **能力校验**：本函数读取引擎二进制**自报的后端**，
+///    与 `detect_backend()` 求交集 —— 只有**两者都支持**的后端才算可用。
+/// 3. **如实上报**：`backend_usable` 不再硬编码 `true`。
+///
+/// ## ★★ 为什么用 `--list-devices` 而不是 `--version`
+///
+/// ★ 第一版实现用 `--version` 解析 `backends:` 段 ——
+///   **实测证明这是错的**：
+///
+/// ```text
+/// $ llama-server --version
+/// version: 0.8.0-dev (build 12038, commit a7a490a49)
+/// built with AppleClang 21.0.0.21000101 for Darwin arm64
+/// ```
+///
+/// **根本没有 `backends:` 这一段。**
+/// （这个假设是从别的工具的输出格式想当然来的，
+///   被本项目的测试当场抓出来 —— 如果不写测试，这段代码会一直错下去，
+///   而 `backend_usable` 会永远返回 `false`，界面永远显示「后端不可用」。）
+///
+/// 而 `--list-devices` 是 llama.cpp **官方**的设备列举机制，输出稳定：
+///
+/// ```text
+/// $ llama-server --list-devices
+/// Available devices:
+///   MTL0: Apple M4 Pro (16384 MiB, 16383 MiB free)
+///   BLAS: Accelerate (0 MiB, 0 MiB free)
+/// ```
+///
+/// → 设备名前缀 `MTL` = Metal、`Vulkan` = Vulkan、`CUDA` = CUDA。
+///   CPU 永远可用（llama.cpp 必编）。
+///
+/// ## 降级策略
+///
+/// 探测失败（文件不存在 / 命令起不来）→ 返回 `None`，
+/// 调用方**保守地**当作「不可用」。
+/// ★ 宁可少报能力，也不要多报 —— 多报会让用户以为有 GPU 加速。
+pub fn probe_actual_backends(binary: &Path) -> Option<Vec<Backend>> {
+    if !binary.exists() {
+        return None;
+    }
+
+    let out = std::process::Command::new(binary)
+        .arg("--list-devices")
+        .output()
+        .ok()?;
+
+    // llama-server 把设备列表打到 stdout 或 stderr，两个都读
+    let mut text = String::from_utf8_lossy(&out.stdout).to_string();
+    text.push('\n');
+    text.push_str(&String::from_utf8_lossy(&out.stderr));
+
+    let upper = text.to_uppercase();
+
+    // ★ 只看「Available devices:」之后的部分 ——
+    //   之前的行可能有构建信息，不能拿来判断。
+    let devices_section = match upper.find("AVAILABLE DEVICES:") {
+        Some(idx) => &upper[idx..],
+        // ★ 认不出设备段 → 认为没有 GPU 设备（保守）
+        None => return Some(vec![Backend::Cpu]),
+    };
+
+    let mut result = Vec::new();
+    if devices_section.contains("MTL") || devices_section.contains("METAL") {
+        result.push(Backend::Metal);
+    }
+    if devices_section.contains("VULKAN") {
+        result.push(Backend::Vulkan);
+    }
+    if devices_section.contains("CUDA") {
+        result.push(Backend::Cuda);
+    }
+    // ★ CPU 永远可用（llama.cpp 必编 CPU 后端）
+    result.push(Backend::Cpu);
+    Some(result)
+}
+
+/// ★★ 该后端在**当前实际二进制**下能不能用
+///
+/// ★ 这才是 `backend_usable` 的真实含义 —— 不是「检测到了」，
+///   而是「**这个二进制里真的编进去了**」。
+pub fn backend_usable_for(binary: &Path, wanted: Backend) -> bool {
+    // ★ 二进制压根不存在 → 一律不可用。
+    //   「引擎没装」和「引擎能用 CPU」是两件事 ——
+    //   说「CPU 可用」会让用户以为至少能跑，实际启动就会失败。
+    if !binary.exists() {
+        return false;
+    }
+    match probe_actual_backends(binary) {
+        Some(list) => list.contains(&wanted),
+        // ★ 探测失败 → 保守：判不可用
+        //   （GPU 加速是「有则更好」，误报会让用户以为很快，实际很慢）
+        None => false,
+    }
+}
+
+/// ★★★★ 「本机检测到的后端」在**实际二进制**下是否真的可用
+///
+/// ★★★ 这是给 `DeviceProfile.backend_usable` 用的**唯一入口**。
+///
+/// ## 为什么要有这一层间接
+///
+/// `detect_backend()` 说的是「机器有什么」，
+/// `backend_usable_for()` 说的是「某个具体二进制支不支持某后端」——
+/// 而**发下去的到底是哪个二进制，取决于打包与 setup 脚本**。
+///
+/// 这三件事必须求交集才能得到诚实的答案：
+/// ```
+/// 可用 = 机器支持 ∩ 二进制支持
+/// ```
+///
+/// ## 找不到二进制时
+///
+/// 找不到 → 保守返回 `false`（除非检测到的就是 CPU）。
+/// ★ 理由：找不到引擎二进制，用户马上就会看到「引擎不存在」的报错 ——
+///   在那之前告诉他「GPU 可用」毫无意义。
+pub fn detect_backend_usable() -> bool {
+    let wanted = detect_backend();
+
+    // CPU 永远可用（前提是二进制存在）—— 但如果二进制压根不存在，
+    // 那也不能说「可用」。
+    let candidates = SidecarManager::candidate_binary_paths();
+    if candidates.is_empty() {
+        return false;
+    }
+
+    // 任一候选二进制支持该后端即算可用
+    candidates
+        .iter()
+        .any(|p| backend_usable_for(p, wanted))
 }
 
 /// ★ 检测可用后端
@@ -702,5 +979,113 @@ mod tests {
         c.memory_margin_mb = 0;
         let args2 = build_llama_args(&c);
         assert!(!has_flag(&args2, "--models-memory-margin"));
+    }
+
+    // ══════════════════════════════════════════════════════════
+    // ★★★★ 第四十轮：后端能力探测（Windows 撒谎缺陷）
+    // ══════════════════════════════════════════════════════════
+
+    /// ★★ 解析 llama.cpp `--list-devices` 的设备列表
+    ///
+    /// 真实输出格式（实测 macOS arm64 / b12038）：
+    /// ```text
+    /// Available devices:
+    ///   MTL0: Apple M4 Pro (16384 MiB, 16383 MiB free)
+    ///   BLAS: Accelerate (0 MiB, 0 MiB free)
+    /// ```
+    #[test]
+    fn parses_devices_from_list_devices_output() {
+        let exe = write_fake_version_exe(
+            "Available devices:\n  MTL0: Apple M4 Pro (16384 MiB, 16383 MiB free)\n  BLAS: Accelerate (0 MiB, 0 MiB free)\n",
+        );
+        let backends = probe_actual_backends(&exe).expect("应能解析");
+        assert!(backends.contains(&Backend::Metal));
+        assert!(backends.contains(&Backend::Cpu));
+        assert!(!backends.contains(&Backend::Vulkan));
+    }
+
+    /// ★★ Vulkan 产物（Windows 核显）必须被认出来
+    #[test]
+    fn detects_vulkan_backend() {
+        let exe = write_fake_version_exe(
+            "Available devices:\n  Vulkan0: NVIDIA GeForce RTX 3060 (12288 MiB, 12000 MiB free)\n",
+        );
+        let backends = probe_actual_backends(&exe).expect("应能解析");
+        assert!(backends.contains(&Backend::Vulkan));
+        assert!(!backends.contains(&Backend::Metal));
+    }
+
+    /// ★★★★ 核心不变式：**纯 CPU 产物绝不能被当成 Vulkan 可用**
+    ///
+    /// 这是第四十轮缺陷的直接回归测试。
+    /// 原来 `backend_usable` 硬编码 `true`，
+    /// 于是「检测到 Vulkan + 实际是 CPU 产物」会静默通过。
+    #[test]
+    fn cpu_binary_is_not_usable_as_vulkan() {
+        let exe = write_fake_version_exe(
+            "Available devices:\n  CPU: 12 threads\n",
+        );
+        assert!(!backend_usable_for(&exe, Backend::Vulkan));
+        assert!(!backend_usable_for(&exe, Backend::Metal));
+        assert!(backend_usable_for(&exe, Backend::Cpu));
+    }
+
+    /// ★★ 反向：Vulkan 产物**应该**被当成 Vulkan 可用
+    ///
+    /// ★ 与上一条成对 —— 只测「CPU 不是 Vulkan」会漏掉
+    /// 「判定函数一律返回 false」这种过度保守的错误实现。
+    #[test]
+    fn vulkan_binary_is_usable_as_vulkan() {
+        let exe = write_fake_version_exe(
+            "Available devices:\n  Vulkan0: Intel UHD Graphics (2048 MiB, 2000 MiB free)\n",
+        );
+        assert!(backend_usable_for(&exe, Backend::Vulkan));
+    }
+
+    /// ★★ 认不出设备段时保守降级为 CPU（而不是空列表）
+    #[test]
+    fn unknown_device_output_falls_back_to_cpu() {
+        let exe = write_fake_version_exe("some totally unrelated output\n");
+        let backends = probe_actual_backends(&exe).expect("应能解析");
+        assert_eq!(backends, vec![Backend::Cpu]);
+    }
+
+    /// ★★ 二进制不存在时，探测失败 → 一律不可用
+    #[test]
+    fn missing_binary_is_not_gpu_usable() {
+        let missing = PathBuf::from("/nonexistent/llama-server");
+        assert!(!backend_usable_for(&missing, Backend::Vulkan));
+        assert!(!backend_usable_for(&missing, Backend::Metal));
+        // ★ CPU 也判不可用 —— 因为连二进制都没有
+        //   （保守：引擎根本没装，谈不上「CPU 可用」）
+        assert!(!backend_usable_for(&missing, Backend::Cpu));
+    }
+
+    /// ★★ 写一个只输出指定文本的假可执行文件
+    ///
+    /// 用 shell 脚本而不是二进制 —— 跨平台且足够表达「--list-devices 的输出」。
+    /// ★ 只在 unix 上生效；Windows CI 跳过（`cfg(unix)`）。
+    #[cfg(unix)]
+    fn write_fake_version_exe(output: &str) -> PathBuf {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!(
+            "laa-fake-ver-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("llama-server");
+        let mut f = std::fs::File::create(&path).unwrap();
+        // 用单引号包住 payload，避免内容里的引号/反引号破坏脚本
+        write!(f, "#!/bin/sh\ncat <<'LAA_EOF'\n{}\nLAA_EOF\n", output).unwrap();
+        drop(f);
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).unwrap();
+        path
     }
 }

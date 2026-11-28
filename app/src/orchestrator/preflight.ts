@@ -29,6 +29,8 @@
 import type { ValidationIssue } from './guard.ts'
 import { collectStrings, effectiveLength } from './sanity-internal.ts'
 import { exceedsCeiling, tierAtLeast, TIER_ORDER, type ModelTier } from './tier.ts'
+import type { BackendKind } from './types.ts'
+import { backendLabel } from './backend-label.ts'
 
 export interface CheckResult {
   ok: boolean
@@ -86,6 +88,61 @@ export interface CapabilityCheckOptions {
   /** 场景声明的最低档位（缺省 = 不限制） */
   minModelTier?: ModelTier
   /**
+   * ★★★★ 场景声明的最低物理内存（GB）（第四十轮新增）
+   *
+   * ## 为什么必须接上（这是一个「空承诺」）
+   *
+   * 三个场景的 manifest 都写了 `minRamGB: 6`，
+   * 但**全项目零消费** —— 也就是说：
+   * 用户在 4GB 机器上点「改简历」，场景**不会拦**，
+   * 流程一路跑到 OOM 或输出被截断才失败。
+   *
+   * ★ 场景作者写这一行时以为「低配机器会被拦住」——
+   *   实际没有任何拦截发生。这正是「声明了不等于生效了」。
+   *
+   * ## 为什么它比 `minModelTier` 更该先查
+   *
+   * - `minModelTier`（模型够不够聪明）→ 档位不够只是「**可能**做不好」
+   * - `minRamGB`（内存够不够装下）→ 内存不够是「**必然**跑不完」
+   *
+   * → 后者的后果更确定、更硬 → **阻断**，不放宽。
+   */
+  minRamGB?: number
+  /**
+   * ★★★★★ 场景声明的**排除**的计算后端（第五十轮新增）
+   *
+   * ## 为什么是「排除」而不是「允许」（实测踩到的设计错误）
+   *
+   * 第一版做成「允许列表」，四个场景都写
+   * `backends: [cuda, vulkan, metal, cpu]` ——
+   * **包含全部四个后端 = 等于什么都不限制**，
+   * 而场景作者看到这一行会以为「我做了限制」。
+   * → 这就是「空承诺」的另一种形态：**约束存在但恒成立**。
+   *
+   * ★★ 「排除」语义：
+   *   - 缺省 = 不排除任何 = 默认无约束（安全）
+   *   - 写了才生效，且**每一次都是真约束**
+   *
+   * ★★ 缺省 = 不限制（与 `minModelTier` / `minRamGB` 一致的语义）。
+   */
+  excludedBackends?: BackendKind[]
+  /**
+   * ★★★★ 设备**实际使用的计算后端**（第五十轮新增）
+   *
+   * ★ 只有当场景声明了 `excludedBackends` 时才需要它。
+   * ★ 缺省 = 不知道 → 不做这项检查（而不是「一律拒绝」）。
+   */
+  currentBackend?: BackendKind
+  /**
+   * ★★★★ 设备**物理内存总量**（GB）（第四十轮新增）
+   *
+   * ★ 用**总量**而不是可用内存 ——
+   *   「可用内存」会随用户开了几个程序剧烈波动，
+   *   用它做门槛会导致同一台机器时而能跑时而不能跑（用户会疯）。
+   *   「总量」是设备固有属性，稳定。
+   */
+  totalMemoryGB?: number
+  /**
    * ★ 是否严格阻断（默认 false = 警告并继续）
    *
    * 场景作者认为「低于这个档位就完全没意义」时置 true。
@@ -112,6 +169,38 @@ export interface CapabilityCheckOptions {
  * @returns ok=false 表示应当阻断（仅 strict 模式或超出天花板）
  */
 export function checkCapability(opts: CapabilityCheckOptions): CheckResult {
+  // ★★★★ 第四十轮：物理内存门槛检查 —— **放在最前面**
+  //
+  // ★ 为什么它比天花板还靠前：
+  //   内存不够 → **必然**跑不完（模型装不下，进程会被杀）
+  //   天花板被突破 → 整机卡死（难受但能跑完）
+  //   → 后果更确定的那个先查。
+  //
+  // ★ 为什么**直接阻断**（不走 strict 开关）：
+  //   与「档位不够只是可能做不好」不同 ——
+  //   内存不足是**物理上装不下**，没有任何「试试看」的价值。
+  //   让用户等 5 分钟然后看引擎被杀，是最差的体验。
+  if (
+    opts.minRamGB !== undefined &&
+    opts.totalMemoryGB !== undefined &&
+    opts.totalMemoryGB < opts.minRamGB
+  ) {
+    return {
+      ok: false,
+      issues: [
+        {
+          path: '$',
+          message:
+            `这个场景需要至少 ${opts.minRamGB} GB 内存，` +
+            `而这台电脑的总内存是 ${opts.totalMemoryGB} GB。\n` +
+            `  → 内存不够时引擎会中途被系统杀掉，跑完也拿不到结果。\n` +
+            `  → 建议：先关掉一些占内存的程序再试，或换一个更短的输入文件。`,
+          level: 'error',
+        },
+      ],
+    }
+  }
+
   // ★★★ 天花板检查优先（第二十七轮新增）★★★
   //
   // ★ 为什么要放在最前面：
@@ -134,6 +223,42 @@ export function checkCapability(opts: CapabilityCheckOptions): CheckResult {
             `  → 继续运行会让电脑严重卡顿，甚至卡死。\n` +
             `  → 建议：换一个更小的模型，或关掉其他占内存的程序后重新检测。`,
           level: 'error',
+        },
+      ],
+    }
+  }
+
+  // ★★★★★ 计算后端检查（第五十轮新增）★★★★★
+  //
+  // ★ 为什么放在内存检查**之后**、档位检查**之前**：
+  //   后端不兼容的后果是「**极慢**」（能跑，但 CPU 上逐段翻译要半小时），
+  //   而档位不够的后果是「**可能做不好**」——
+  //   → 两者都是「警告级」，但后端问题更**具体**（用户知道该换什么）。
+  //
+  // ★★ 为什么是 warning 而不是 error：
+  //   后端不兼容**不等于跑不了** —— CPU 也能跑，只是慢。
+  //   → 直接阻断 = 用户在自己 8GB 核显机器上被拦住用不了这个功能，
+  //     而那正是「面向普通设备」这个产品定位要照顾的人。
+  //   → 正确做法：**明确告知会很慢**，让用户自己决定。
+  //
+  // ★★★ 与「非法档位名要报错」的对比（为什么不一致）：
+  //   非法档位名 = **配置写错了** → 必须报错（换个模型也不解决拼写错误）
+  //   后端不匹配 = **配置是对的，只是这台机器不满足** → 警告
+  if (
+    opts.excludedBackends &&
+    opts.excludedBackends.length > 0 &&
+    opts.currentBackend &&
+    opts.excludedBackends.includes(opts.currentBackend)
+  ) {
+    return {
+      ok: true,
+      issues: [
+        {
+          path: '$',
+          message:
+            `这个场景在当前这台电脑的计算方式（${backendLabel(opts.currentBackend)}）上会跑得很慢。\n` +
+            `  → 你仍然可以继续，只是等待时间会长很多。`,
+          level: 'warning',
         },
       ],
     }
@@ -184,7 +309,7 @@ export function checkCapability(opts: CapabilityCheckOptions): CheckResult {
     `当前使用的模型档位是「${opts.currentTier}」，` +
     `而这个场景需要「${required}」或更高档位。\n` +
     `  → 继续运行可能因模型输出能力不足而失败，或输出质量明显下降。\n` +
-    `  → 建议：在「设置」里换一个更大的模型，或先换一个更短的文件试试。`
+    `  → 建议：在“已选模型”卡片点「换一个模型？」换更大的，或先换一个更短的文件试试。`
 
   // ★★★ issue 的级别必须与 `ok` 一致（第二十七轮修正）★★★
   //

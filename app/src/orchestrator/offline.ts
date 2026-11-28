@@ -272,6 +272,10 @@ export const TOOL_NETWORK_SCOPE: Record<string, ToolNetworkScope> = {
   // ★ 这次登记是被真机 e2e **逼出来的**：没登记 → 场景加载直接失败。
   // ★ 这正是白名单语义的价值：新增工具不可能「偷偷联网」。
   build_change_report: 'none',
+  // ★ Word 回写（第三十九轮）—— 纯本地读写：读原 .docx + 写回写稿，
+  //   不碰网络。★ 必须显式登记：白名单语义下没登记会被当成 network，
+  //   local-only 场景加载直接失败（这是白名单该有的行为，不是 bug）。
+  export_docx: 'none',
   // ★ 明确标注：这些工具连本机也是不允许的
   http_get: 'network',
   http_post: 'network',
@@ -297,10 +301,41 @@ export interface OfflineViolation {
 }
 
 /** 场景里够格做「离线检查」的最小结构 */
+/**
+ * ★★★★★ 离线检查要看的步骤（第四十二轮：支持嵌套）★★★★
+ *
+ * ★ 为什么要有 `body`：
+ *   `foreach` 的循环体里也可能有脚本步骤 ——
+ *   而**那些步骤同样受离线不变量约束**（第四十二轮修的漏洞）。
+ */
+export interface OfflineCheckableStep {
+  id: string
+  type: string
+  tool?: string
+  /** foreach 的循环体 */
+  body?: OfflineCheckableStep[]
+}
+
 export interface OfflineCheckableScenario {
   id: string
   privacy?: 'local-only' | 'local-with-download'
-  steps: Array<{ id: string; type: string; tool?: string }>
+  steps: OfflineCheckableStep[]
+  /**
+   * ★★★★★ 场景自带工具的网络能力声明（第四十二轮新增）★★★★*
+   *
+   * ★★★ 为什么需要它：
+   *   离线校验按**工具名**判定网络能力，
+   *   而 `TOOL_NETWORK_SCOPE` 是**平台工具**的白名单 ——
+   *   场景自带工具不在里面 → 「未登记 = 视为 network = 最危险」→ 误报。
+   *
+   * ★★ 语义（与白名单**完全一致**，不是开洞）：
+   *   - 声明了 `none` → 视为纯本地
+   *   - 声明了 `network` → 视为会联网
+   *   - **没声明** → 落到 `toolNetworkScope()` → 视为 `network`（最危险）
+   *
+   *   → 场景作者**忘了声明**照样会被拦住。
+   */
+  toolScopes?: Record<string, ToolNetworkScope>
 }
 
 /**
@@ -324,24 +359,64 @@ export function checkScenarioOffline(
   // 只有 local-only 才严格；local-with-download 本来就允许下载
   if (scenario.privacy !== 'local-only') return violations
 
+  // ★★★★★ 第四十二轮：**递归**检查 foreach.body ★★★★★
+  //
+  //   ★★★ 原来的漏洞（实测确认）：
+  //     这里只遍历 `scenario.steps`（**顶层**），
+  //     而 `foreach` 的 `body` 里的脚本步骤**完全没被检查**。
+  //
+  //     实测：`local-only` 场景在 `foreach.body` 里放 `http_get`
+  //           → `checkScenarioOffline` 返回**零 violations**
+  //           → 违反 SECURITY.md 里「local-only 场景不能有联网工具」这条承诺。
+  //
+  //   ★★ 为什么这在「场景可自带工具」之前就必须修：
+  //     场景包一旦能带工具，攻击面立刻扩大 ——
+  //     而这条承诺是本产品**唯一不可退让**的（数据不出本机）。
+  //     → 递归是唯一的正确解法：
+  //       「只查顶层」与「查全部」之间不能选中间值。
   for (const step of scenario.steps ?? []) {
-    if (step.type !== 'script') continue
-    const tool = step.tool
-    if (!tool) continue
+    collectNetworkViolations(step, scenario.id, violations, scenario.toolScopes)
+  }
 
-    const scope = toolNetworkScope(tool)
+  return violations
+}
+
+/**
+ * 递归收集一个步骤（及其 foreach 子步骤）里的联网工具
+ *
+ * ★ 与 `manifest-loader.ts` 里的步骤映射保持一致 ——
+ *   那边把 `foreach.body` 映射成 `type: 'script'` 的形式，
+ *   这里直接遍历原始结构，两边都覆盖 `body` 里的脚本步骤。
+ */
+function collectNetworkViolations(
+  step: OfflineCheckableStep,
+  scenarioId: string,
+  violations: OfflineViolation[],
+  toolScopes?: Record<string, ToolNetworkScope>,
+): void {
+  if (step.type === 'script') {
+    const tool = step.tool
+    if (!tool) return
+    // ★ 场景自带工具用**它自己声明的**能力；平台工具走全局白名单
+    const scope = toolScopes?.[tool] ?? toolNetworkScope(tool)
     if (scope === 'network') {
       violations.push({
         stepId: step.id,
         tool,
         reason:
-          `场景「${scenario.id}」声明为 local-only（数据不出本机），` +
+          `场景「${scenarioId}」声明为 local-only（数据不出本机），` +
           `但步骤「${step.id}」使用的工具「${tool}」有外网访问能力。`,
       })
     }
+    return
   }
 
-  return violations
+  // ★ foreach：检查它的循环体
+  if (step.type === 'foreach') {
+    for (const inner of step.body ?? []) {
+      collectNetworkViolations(inner, scenarioId, violations, toolScopes)
+    }
+  }
 }
 
 /**
@@ -352,10 +427,39 @@ export function assertScenarioOffline(
 ): void {
   const v = checkScenarioOffline(scenario)
   if (v.length > 0) {
+    // ★★★★ 第四十二轮：错误信息要**可操作** ★★★★
+    //
+    //   ★★★ 为什么：
+    //     「工具没在白名单里」对场景作者来说是一句**谜语** ——
+    //     他要自己猜「那我该怎么写」。
+    //   → 明确告诉他：这个工具是不是**他自己声明**的？
+    //     是 → 加 `network: none`（如果它确实不联网）
+    //     否 → 换个工具，或把 privacy 改成 local-with-download
+    const scenarioTools = v.filter((x) => scenario.toolScopes?.[x.tool] !== undefined)
+    const platformTools = v.filter((x) => scenario.toolScopes?.[x.tool] === undefined)
+
+    const hints: string[] = []
+    if (scenarioTools.length > 0) {
+      hints.push(
+        `  → 这些是**场景自带工具**，需要在 manifest 的 tools 段声明网络能力：\n` +
+        scenarioTools
+          .map((x) => `      ${x.tool}: network: none   # 如果它确实不联网`)
+          .join('\n'),
+      )
+    }
+    if (platformTools.length > 0) {
+      hints.push(
+        `  → 这些是**平台工具**，其网络能力是固定声明的；` +
+        `若确实需要联网，请把 privacy 改成 local-with-download。`,
+      )
+    }
+
     throw new Error(
       `场景「${scenario.id}」的离线声明与实际步骤不符：\n` +
       v.map((x) => `  - 步骤「${x.stepId}」：${x.reason}`).join('\n') +
-      `\n  → 要么去掉该步骤，要么把 privacy 改成 local-with-download。`,
+      `\n${hints.join('\n')}\n` +
+      `  → 背景：未知工具一律按「可能联网」处理（白名单语义），` +
+      `所以场景自带工具**必须显式声明**网络能力。`,
     )
   }
 }
@@ -433,5 +537,8 @@ export function buildOfflineBoundary(
  *   首页只放一句话，让不想读的人也能拿到关键信息。
  */
 export function buildPrivacyPromise(): string {
-  return '你的简历和文档只在这台电脑上处理，不会上传到任何服务器。'
+  // ★ 第四十七轮：文案**去掉场景语义** ——
+  //   「简历」是**简历场景**的事，但产品里还有论文、合同、翻译…
+  //   → 改成覆盖全部场景的表述。
+  return '你的文件只在这台电脑上处理，不会上传到任何服务器。'
 }

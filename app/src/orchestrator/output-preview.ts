@@ -35,13 +35,10 @@ export interface PreviewSpec {
 }
 
 /** ★ HTML 转义 —— 报告内容是**模型生成的**，必须转义后再进 DOM */
-export function escapeHtml(s: string): string {
-  return s
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-}
+// ★ 转义来自**唯一真相源** `orchestrator/html.ts`（第四十七轮）
+//   并 re-export 以兼容既有调用点（测试从这里 import escapeHtml）
+import { escapeHtml } from './html.ts'
+export { escapeHtml }
 
 /**
  * ★★★ 预览最多显示几个段落块
@@ -193,3 +190,157 @@ export function renderOutputPreview(
     `</details>`
   )
 }
+
+/**
+ * ★★★ 合同审查报告预览（第三十四轮新增）
+ *
+ * ★ 为什么单独一个函数、而不是扩展 renderOutputPreview：
+ *   合同报告是**结构化 JSON**（风险点数组 + 一一对应的建议），
+ *   而 renderOutputPreview 只处理「字符串 + 按行拆块的论文改动报告」。
+ *   硬塞进同一个函数会让两条路径互相污染 —— 展示层纪律是「形状不对就降级」，
+ *   分开两个纯函数各自断言，比一个多分支函数可靠。
+ *
+ * ★ 隐私 / 安全：报告内容是**模型生成的**，每个字段都 escapeHtml 后再进 DOM。
+ * ★ 展示层不抛错：形状不对一律返回空串，绝不让整个结果面板消失。
+ */
+const MAX_CONTRACT_RISKS = 5
+
+interface ContractRisk {
+  规则名称?: unknown
+  风险描述?: unknown
+  依据原文?: unknown
+  严重程度?: unknown
+}
+
+function asText(v: unknown): string {
+  return typeof v === 'string' ? v.trim() : ''
+}
+
+export function renderContractReportPreview(raw: unknown): string {
+  if (!raw || typeof raw !== 'object') return ''
+  const report = raw as Record<string, unknown>
+  const hasRisks = '风险点' in report
+  const hasSuggestions = '谈判建议' in report
+  const hasOverall = '总体评价' in report
+  // ★ 至少要有一个报告字段，才算「一份报告」；否则是形状不对（如 {}）
+  const looksLikeReport = hasRisks || hasSuggestions || hasOverall
+  const risks = Array.isArray(report['风险点']) ? (report['风险点'] as ContractRisk[]) : []
+  const suggestions = Array.isArray(report['谈判建议']) ? report['谈判建议'] : []
+  const overall = asText(report['总体评价'])
+
+  // ★ 第三十五轮：报告存在但内容全空 ≠ 形状不对。
+  //   形状不对（null / 字符串 / {}）→ 空串，不渲染；
+  //   但「报告合法、只是没结论」要给一句说明 ——
+  //   否则用户拿到空报告、界面只有一行路径，以为没跑成功。
+  if (!looksLikeReport) return ''
+  if (risks.length === 0 && !overall) {
+    return (
+      `<details class="preview" open>` +
+      `<summary>审查结果（没有可用结论）</summary>` +
+      `<div class="preview-body">` +
+      `这份报告里没有可展示的结论。可能是合同太短、或没有识别出条款。` +
+      `建议换一份更完整的合同再试 —— <strong>这不代表合同一定没有问题</strong>。` +
+      `</div></details>`
+    )
+  }
+
+  const severityClass = (s: string): string =>
+    s === '高' ? 'risk-high' : s === '中' ? 'risk-mid' : 'risk-low'
+
+  const shown = risks.slice(0, MAX_CONTRACT_RISKS)
+  const rows = shown.map((r, i) => {
+    if (!r || typeof r !== 'object') return ''
+    const name = asText(r['规则名称'])
+    const desc = asText(r['风险描述'])
+    const quote = asText(r['依据原文'])
+    const sev = asText(r['严重程度'])
+    const advice = asText(suggestions[i])
+    return (
+      `<div class="risk-row">` +
+      `<div class="risk-head"><span class="risk-sev ${severityClass(sev)}">${escapeHtml(sev || '未标')}</span>` +
+      `<b>${escapeHtml(name || `第 ${i + 1} 条`)}</b></div>` +
+      (desc ? `<div class="risk-desc">${escapeHtml(desc)}</div>` : '') +
+      (quote ? `<div class="risk-quote">合同原文：${escapeHtml(quote)}</div>` : '') +
+      (advice ? `<div class="risk-advice">建议：${escapeHtml(advice)}</div>` : '') +
+      `</div>`
+    )
+  }).join('')
+
+  const moreNote = risks.length > shown.length
+    ? `<div class="preview-more">还有 ${risks.length - shown.length} 条风险，完整内容见报告文件。</div>`
+    : ''
+  const overallHtml = overall ? `<div class="risk-overall">总体评价：${escapeHtml(overall)}</div>` : ''
+  const countText = risks.length > 0 ? `（发现 ${risks.length} 条风险）` : ''
+
+  return (
+    `<details class="preview" open>` +
+    `<summary>审查结果速览${countText}（点击可收起）</summary>` +
+    `<div class="preview-body">${overallHtml}${rows}${moreNote}</div>` +
+    `</details>`
+  )
+}
+
+/**
+ * ★★★★★ 纯文本产出预览器（第五十轮新增）★★★★★
+ *
+ * ═══════════════════════════════════════════════════════════════════
+ * 【它解决什么问题】
+ * ═══════════════════════════════════════════════════════════════════
+ *
+ * ★★★★ 第四十五轮 `translate` 缺陷的同族：
+ *   「产出是纯文本」的场景（代码解释 / 长文摘要 / 会议纪要…）
+ *   复用 `changes` 渲染器时，它按「【第 N 段】」标记分块，
+ *   而纯文本**没有这个标记** →
+ *   → `pickChangedBlocks` 返回空数组 → **预览空白且没有任何报错**。
+ *   → 用户看到「成功」但预览区什么都没有。
+ *
+ * ★★ 为什么加一个**通用**渲染器而不是给每个场景加一个：
+ *   所有纯文本场景的渲染需求完全一样：
+ *   「显示前若干行 + 说明完整内容在文件里」。
+ *   → 一个实现服务所有场景 = 不会漂移
+ *     （这正是第四十七轮审计的结论：同一语义只能有一个真相源）。
+ *
+ * ★★ 与 `changes` 的区别：
+ *   - `changes`：按「【第 N 段】」分块，每块是一个「改动」
+ *   - `text`：**不分块**，按行显示（纯文本没有天然的块结构）
+ */
+export function renderTextPreview(
+  spec: PreviewSpec | undefined,
+  outputs: Record<string, unknown> | undefined,
+): string {
+  if (!spec) return ''
+  const raw = outputs?.[spec.output]
+
+  // ★ 形状不对 → 空串（不渲染）——
+  //   与其它渲染器同一纪律：形状不对一律降级，绝不抛错。
+  if (typeof raw !== 'string' || !raw.trim()) return ''
+
+  const lines = raw.split('\n')
+  const shown = lines.slice(0, MAX_PREVIEW_LINES)
+  const truncated = lines.length > MAX_PREVIEW_LINES
+
+  const body = shown
+    .map((l) => `<div class="preview-line">${escapeHtml(l)}</div>`)
+    .join('')
+
+  const moreNote = truncated
+    ? `<div class="preview-more">还有 ${lines.length - MAX_PREVIEW_LINES} 行，完整内容见文件。</div>`
+    : ''
+
+  return (
+    `<details class="preview" open>` +
+    `<summary>${escapeHtml(spec.title)}（${lines.length} 行，点击可收起）</summary>` +
+    `<div class="preview-body">${body}${moreNote}</div>` +
+    `</details>`
+  )
+}
+
+/**
+ * ★ 纯文本预览最多显示几行
+ *
+ * ★ 为什么是 30：
+ *   纯文本没有块结构，只能按行截断。
+ *   30 行 ≈ 一屏多一点 —— 足够用户判断「解释得对不对」，
+ *   又不至于把结果区撑爆。
+ */
+const MAX_PREVIEW_LINES = 30

@@ -161,6 +161,20 @@ export interface StepContext {
 export interface LLMStep {
   id: string
   type: 'llm'
+  /**
+   * ★ 步骤的中文名（第四十七轮新增）—— 界面进度上显示的名字
+   *
+   * ★★★ 为什么要有这个字段：
+   *   步骤的中文名之前**硬编码在引擎里**（`scenario-bridge.ts::STEP_LABELS`），
+   *   → 加一个场景就要改引擎源码 → 「场景包是唯一真相源」的承诺**只兑现了一半**
+   *     （工具下沉了，文案没下沉）。
+   *   → 而且那张表**已经漏了 12 个步骤** → 界面上直接显示英文 id
+   *     （translate 场景的 read_doc / split_chunks / translate_segments 全是英文）。
+   *   → 现在：**场景包自己声明**，引擎只做兜底。
+   *
+   * ★ 缺省时退回引擎的 `STEP_LABELS`（老场景零行为变化）→ 再退回步骤 id。
+   */
+  label?: string
   /** 系统提示模板 */
   system: string
   /** 用户输入模板，支持 {{stepId.value}} 引用 */
@@ -212,6 +226,8 @@ export interface LLMStep {
 export interface ScriptStep {
   id: string
   type: 'script'
+  /** 步骤的中文名（第四十七轮新增）—— 详见 `LLMStep.label` */
+  label?: string
   /** 工具名，需在 Rust 能力层注册 */
   tool: string
   args: Record<string, unknown>
@@ -225,12 +241,35 @@ export interface ScriptStep {
 export interface BranchStep {
   id: string
   type: 'branch'
+  /** 步骤的中文名（第四十七轮新增）—— 详见 `LLMStep.label` */
+  label?: string
   /** 判定条件基于哪个步骤的输出 */
   basedOn: string
   /** 分支映射：条件值 -> 下一个步骤 id */
   branches: Record<string, string>
-  /** 置信度低于此阈值时询问用户 */
-  minConfidence?: number
+  /**
+   * ★★★★★ `minConfidence` 已删除（第五十轮）
+   *
+   * ★★★★ 为什么删而不是接线：
+   *   这个字段承诺「置信度低于此阈值时询问用户」，
+   *   但**分支依据的数据源里根本没有置信度** ——
+   *   `basedOn` 指向的是上游步骤的结构化输出，
+   *   那些输出里没有任何字段表示「模型有多确定」。
+   *   → 接线 = 要先给所有上游步骤都加上置信度字段，
+   *     那是**大改**且会让「置信度」变成一个**没有依据的数字**。
+   *   → 而「无法兑现的承诺」比「没有这个字段」更危险：
+   *     场景作者看到它会以为「低于 0.7 会问用户」，实际什么都不会发生。
+   *
+   * ★★ 判据（第四十六轮的纪律）：
+   *   留一个「写了却没生效」的字段 = 空承诺。
+   *   → 要么真正接线（且有真实数据支撑），要么删掉。
+   *   → 本项目选了删掉 —— 因为「置信度」在确定性流水线里
+   *     是个**没有来源的概念**。
+   *
+   * ★★ 将来若真要做「低置信度时问用户」，
+   *   正确形态是**在业务规则里产出显式的置信度**，
+   *   而不是靠引擎猜一个分数。
+   */
 }
 
 /**
@@ -276,6 +315,8 @@ export interface BranchStep {
 export interface ForEachStep {
   id: string
   type: 'foreach'
+  /** 步骤的中文名（第四十七轮新增）—— 详见 `LLMStep.label` */
+  label?: string
   /**
    * ★★★ 数据来源 —— 指向某个上游步骤的输出数组
    *
@@ -321,6 +362,43 @@ export interface ForEachStep {
    * 但这个字段的真正价值是：场景作者可以为「本就很长的段落」单独放宽。
    */
   maxItemRetries?: number
+  /**
+   * ★★★★★ 内容守恒护栏配置（第四十一轮新增）★★★★★
+   *
+   * ## ★★★ 为什么护栏要「下沉为场景声明」
+   *
+   * 第四十一轮实测抓出：内容守恒护栏住在**引擎层**，
+   * 而它的判据（「产出长度与原文的偏离不超过 40%」）
+   * 是**「润色」这个场景的语义** —— 被硬编码成了所有 foreach 场景的语义。
+   *
+   * 实测：长文摘要场景（800 字正文 → 25 字摘要）被判
+   * `FOREACH_ITEM_GUARD_FAILED`，流程直接失败。
+   * → 而摘要/提炼/分类/翻译这四类场景，**产出天然短于原文**，
+   *   被拦是必然的，不是意外。
+   *
+   * ★★★ 而场景包**没有开关** —— grep 全项目无 `itemGuard` / `preserve` 配置项。
+   * → 场景作者唯一出路是改引擎源码。
+   *
+   * ## ★★ 为什么 `none` 必须**显式声明**
+   *
+   * 沿用项目在 `sanity.skip` 上已确立的纪律：
+   * **关闭某个约束必须是「显式声明」，而不是引擎发现误伤就自动关**。
+   * → 自动豁免 = 约束会在某些时候自动失效（用户与场景作者都不知道）。
+   */
+  guard?: {
+    /**
+     * 护栏模式：
+     * - `'preserve'`（默认）—— 产出长度必须与原文接近（适合「改写/润色」）
+     * - `'none'` —— 关闭长度守恒（适合「摘要/提炼/翻译/分类」）
+     * - `'ratio'` —— 自定义阈值
+     */
+    mode?: 'preserve' | 'none' | 'ratio'
+    /**
+     * `mode: 'ratio'` 时的最大长度偏离比例（0~1）。
+     * 默认 0.4 —— 与原硬编码阈值一致。
+     */
+    maxRatio?: number
+  }
 }
 
 export type Step = LLMStep | ScriptStep | BranchStep | ForEachStep
@@ -336,6 +414,83 @@ export interface ScenarioManifest {
   /** 触发词 —— 场景路由靠它 */
   triggers: string[]
   /**
+   * ★★★★★ 触发词的**语境约束**（第五十轮新增）★★★★★
+   *
+   * ## 它解决什么问题
+   *
+   * ★★★★ 实测踩到的真实误选：
+   *   「解释一下闭包」被路由到**代码解释**（置信度 1.00 满格）。
+   *   ★ 根因：「解释一下」是**高度歧义**的句式 ——
+   *     它可以指代码、可以指概念、可以指合同条款。
+   *   ★★ 而它一旦命中，**独占性 = 1**（没有竞争场景）→
+   *     置信度直接满格 → **没有任何回落机会**。
+   *
+   * ★★★ 两条修法对比：
+   *   ① 把裸词从 triggers 里删掉 —— 治标，
+   *     下次遇到别的歧义词（懂一下、讲讲这个）还要再删一次。
+   *   ② **语境约束** —— 治本：
+   *     「解释一下」要成立，必须**同时**出现代码语境的词。
+   *
+   * ## 用法
+   *
+   * ```yaml
+   * triggers:
+   *     - 解释一下
+   *   triggerContext:
+   *     code: [代码, 函数, 脚本, 这段]   # 命中「解释一下」时，还必须有这些词之一
+   * ```
+   *
+   * ★ 语义：**触发词命中 + 语境词命中** → 才算这个场景的命中。
+   * ★ 语境词**任一命中**即可（不是全部）。
+   * ★ 没有声明 `triggerContext` 的触发词 → 行为不变（向后兼容）。
+   *
+   * ★★ 为什么放在**场景声明**里而不是引擎里：
+   *   「什么词算代码语境」是**场景特有的语义** ——
+   *   引擎不可能知道「函数」「脚本」对代码场景意味着什么，
+   *   而「函数」对合同场景可能意味着「合同里的函数条款」（不存在，但同理）。
+   *   → 与「界面由场景声明」「工具由场景声明」是同一条纪律。
+   */
+  triggerContext?: Record<string, string[]>
+  /**
+   * ★★★★★ 会话投影 —— 「能被指代的单元」 ★★★★★
+   *
+   * 用户跑完一次后会说「再改一下第二段」。
+   * → 场景要声明自己的**可指代单元**从哪来。
+   *
+   * ★ 可指代的单元与给用户看的产出是**两个不同的集合** ——
+   *   `from` 可以指向**不在 `outputs[]` 里**的中间产出
+   *   （如 foreach 的每块结果）。
+   */
+  session?: {
+    /** 从哪个产出物取（输出名） */
+    from: string
+    /** 取它的哪个字段（点路径）；缺省 = 产出物本身是数组 */
+    path?: string
+    /** 每个单元的标题字段（相对单个单元） */
+    titleField?: string
+    /** 序号起始（默认 1） */
+    ordinalBase?: number
+    /** 量词（默认「段」） */
+    unitNoun?: string
+    /**
+     * ★★★★★ 「按单元重跑」的入口（第五十轮新增）★★★★★
+     *
+     * ★★ 这是让「再改一下第二段」**真的能执行**的关键：
+     *   场景声明「哪个 foreach 步骤负责处理每个单元」。
+     *   → 引擎就能只重跑那一项，而不是重跑整个文件。
+     *
+     * ★★ 为什么由场景声明：
+     *   「每个单元是怎么算出来的」是**场景特有的知识** ——
+     *   引擎不可能知道「第二段」对应哪个步骤的第几项。
+     *
+     * ★ 例：
+     *   session:
+     *     from: chunk_explanations
+     *     replayStep: explain_chunks   ← 这个 foreach 负责处理每个单元
+     */
+    replayStep?: string
+  }
+  /**
    * ★ 最低物理内存需求 GB
    *
    * 语义说明：这是「能不能装下并跑动」的硬门槛，
@@ -344,11 +499,265 @@ export interface ScenarioManifest {
   minRamGB?: number
   /** ★ 最低可运行的模型档位（与 llm.ts 的 ModelTier 对齐） */
   minModelTier?: 'tiny' | 'small' | 'medium' | 'large'
-  /** ★ 是否要求有可用 GPU 后端（纯核显也算） */
-  requiresGpu?: boolean
-  /** ★ 允许的后端，缺省表示任意 */
-  backends?: BackendKind[]
+  /**
+   * ★★★★★ **排除**的计算后端（第五十轮新增 —— 从空承诺变成真约束）
+   *
+   * ★★★★ 为什么是「排除」而不是「允许」（实测踩到的设计错误）：
+   *   第一版做成「允许列表」（`allowedBackends`），
+   *   四个场景都写 `backends: [cuda, vulkan, metal, cpu]` ——
+   *   **包含全部四个后端 = 等于什么都不限制**，
+   *   但场景作者看到这一行会以为「我做了限制」。
+   *   → 这正是「空承诺」的另一种形态：**约束存在但恒成立**。
+   *
+   * ★★ 「排除」语义的好处：
+   *   - 缺省（不写）= 不排除任何 = **默认无约束**（安全）
+   *   - 写了才生效，且**每一次都是真���束**
+   *   → 与「未声明 = 最危险」的离线校验白名单语义一致。
+   *
+   * ★★ 消费点：
+   *   `preflight.ts::checkCapability` 的 `excludedBackends` ——
+   *   当前后端**在排除列表里**时**警告**（不是阻断：
+   *   CPU 也能跑，只是慢 —— 直接拦会让 8GB 核显用户用不了）。
+   *
+   * ★ 缺省 = 不限制。
+   */
+  excludeBackends?: BackendKind[]
   steps: Step[]
+
+  /**
+   * ★★★★★ 场景的**输入声明**（第四十二轮新增）★★★★*
+   *
+   * ## ★★★ 为什么要有它
+   *
+   * 第四十二轮审计发现：前端 `main.ts` 里有 **4 处 if/else** 硬编码
+   * 「这个场景要什么输入」：
+   *   ```ts
+   *   if (id === 'paper-polish') { ... } else if (id === 'contract-review') { ... }
+   *   ```
+   * 而 `index.html` 还要手写 3 个面板。
+   * → **加一个场景要改 6 个文件**（main.ts × 4 + index.html × 2 + 2 个标签表）。
+   * → 12 个场景 = 72 处改动，每处都是「复制粘贴 → 改字段名」。
+   *
+   * ## ★★ 声明之后前端变成**通用渲染器**
+   *
+   * ```yaml
+   * inputs:
+   *   - name: file
+   *     type: file          # file | text
+   *     label: 简历文件
+   *     required: true
+   *     accept: [".txt", ".md", ".docx"]
+   *   - name: target_role
+   *     type: text
+   *     label: 你想投什么岗位
+   *     required: true
+   *     placeholder: 例如：后端开发工程师
+   * ```
+   */
+  inputs?: ScenarioInputDecl[]
+  /**
+   * ★★★★★ 场景的**产出声明**（第四十二轮新增）★★★★*
+   *
+   * ```yaml
+   * outputs:
+   *   - name: rewritten          # 必须与步骤的 output 名对应
+   *     label: 改写完成，结果已保存到：
+   *     file: 简历改写结果.json
+   *     kind: json               # json | text | docx
+   * ```
+   */
+  outputs?: ScenarioOutputDecl[]
+  /**
+   * ★★★★★ 场景的**界面声明**（第四十二轮新增）★★★★*
+   *
+   * ## ★★★ 为什么界面也要由场景声明
+   *
+   * 第四十二轮审计发现：前端 `main.ts` 硬编码了 3 个场景的
+   * 「tab 叫什么、按钮写什么、结果区怎么显示」，
+   * `index.html` 还手写了 3 个面板 + 3 个 tab。
+   * → **加一个场景要改 6 个文件**。
+   *
+   * ★ 界面文案是**场景自己的事**（按钮写「开始改写」还是「开始审合同」，
+   * 只有场景作者知道）→ 不该硬编码在前端。
+   *
+   * ```yaml
+   * ui:
+   *   tab: 改简历              # tab 上的短名
+   *   title: 改写你的简历       # 卡片标题
+   *   runLabel: 开始改写        # 运行按钮
+   *   intro: 按你填的岗位调整措辞和重点
+   * ```
+   */
+  ui?: ScenarioUiDecl
+  /**
+   * ★★★★★ 场景的**能力对照**（第四十二轮新增）★★★★*
+   *
+   * ## ★★★ 为什么把「会做什么 / 不会做什么」结构化
+   *
+   * 第四十二轮的设计调研（对照 lobe-chat / open-webui / cursor）：
+   * **没有任何一个产品**用「一整块彩色长段落」表达这类说明。
+   * 它们分成四类：折叠详情、语义条目、步骤化清单、字段级说明。
+   *
+   * ★ 本产品原先 3 个 `.callout` 共约 35 行 HTML，
+   * 最长的（论文润色）有 8 个 `<br/>` 分隔的句子块 ——
+   * → 用户还没开始操作就被「教育」了一遍。
+   *
+   * ★ 改成三行可扫读的对照：
+   * ```yaml
+   * capabilities:
+   *   - kind: does
+   *     text: 调整用词、语序、句式和标点
+   *   - kind: not
+   *     text: 不改论点、不改数字公式、不改参考文献
+   *   - kind: guard
+   *     text: 改动过大或数字被改，这段会被拦下重做
+   * ```
+   */
+  capabilities?: ScenarioCapabilityDecl[]
+
+  /**
+   * ★★★★★ 场景的**会话投影声明**（第五十轮新增）★★★★★
+   *
+   * ## 它解决什么问题
+   *
+   * 用户跑完一次后会说「再改一下第二段」——
+   * 而「第二段」指的是**上一个场景自己的产出**。
+   * 引擎不可能知道「翻译的段落」在哪个字段、
+   * 「论文的段落」又在哪个字段 → **场景自己说**。
+   *
+   * ```yaml
+   * session:
+   *   from: translated        # 从哪个产出物取
+   *   path: chunks           # 取它的哪个字段（缺省 = 产出物本身是数组）
+   *   titleField: text       # 每个单元的标题字段（给界面显示）
+   * ```
+   *
+   * ★ 为什么用**声明**而不是让场景导出函数：
+   *   投影逻辑对所有场景都一样（取数组 → 逐项编号），
+   *   只有路径不同 → 一个通用实现服务所有场景，不会漂移。
+   *
+   * ★ 缺省 = 声明了也没有可指代的单元
+   *   （如简历场景的产出是一整份结构化结果，没有「第 N 段」的概念）。
+   *
+   * ★★★ `from` 可以指向**不在 outputs[] 里**的产出（第五十轮实测踩到）：
+   *   「可指代的单元」与「给用户看的产出物」是**两个不同的集合** ——
+   *     代码解释场景的可指代单元是**每一块的解释**（foreach 的中间产出），
+   *     而给用户看的是**拼好的全文**。
+   *   → `from` 指向 `chunk_explanations`（中间态），
+   *     用户说「第三块解释得不对」就能定位到第三块。
+   *   → 两者分离 = 「界面显示什么」与「能被指代什么」互不绑架。
+   */
+  session?: SessionProjectionDecl
+}
+
+/**
+ * ★ 场景的界面声明
+ */
+export interface ScenarioUiDecl {
+  /** tab 上的短名（面向小白，2-4 字最好） */
+  tab?: string
+  /** 卡片标题 */
+  title?: string
+  /** 运行按钮文案 */
+  runLabel?: string
+  /** 场景区的一句话介绍 */
+  intro?: string
+  /**
+   * ★ 折叠区标题（默认「详细说明」）
+   * → 详细的「会做什么/不会做什么」收在这里
+   */
+  detailsTitle?: string
+  /**
+   * ★ 折叠区里的详细说明（支持简单 Markdown：**粗体**、`代码`、换行）
+   */
+  details?: string
+}
+
+/**
+ * ★ 能力对照的一行
+ *
+ * - `does` —— 会做（绿框）
+ * - `not`  —— 不会做（红框）
+ * - `guard`—— 有护栏（蓝框）
+ */
+export interface ScenarioCapabilityDecl {
+  kind: 'does' | 'not' | 'guard'
+  /** 一句话（10-18 字最好，能一眼扫完） */
+  text: string
+}
+
+/** ★ 场景输入的声明 */
+export interface ScenarioInputDecl {
+  /** 输入名（模板里用 `{{input.<name>}}` 引用） */
+  name: string
+  /**
+   * 输入类型：
+   * - `file` —— 选文件
+   * - `text` —— 填文本
+   * - `enum` —— 从固定选项里选（第四十二轮新增）
+   */
+  type: 'file' | 'text' | 'enum'
+  /** 界面上的标签（面向小白） */
+  label: string
+  /** 是否必填（缺了就跑不了） */
+  required?: boolean
+  /** file 类型：接受的扩展名（如 ['.txt', '.docx']） */
+  accept?: string[]
+  /** text 类型：输入框的占位提示 */
+  placeholder?: string
+  /** 给用户的补充说明 */
+  hint?: string
+  /**
+   * ★ enum 类型：可选值（第四十二轮新增）
+   *
+   * ```yaml
+   * type: enum
+   * choices:
+   *   - value: conservative
+   *     label: 保守（只改明显的问题）
+   *   - value: balanced
+   *     label: 均衡（推荐）
+   * ```
+   */
+  choices?: Array<{ value: string; label: string }>
+  /** enum 类型的默认值（对应某个 choice.value） */
+  default?: string
+}
+
+/** ★ 场景产出的声明 */
+/**
+ * ★ 预览渲染器类型与产出角色 —— **从 `preview-kinds.ts` 派生**（第四十七轮）
+ *
+ * ★★★ 为什么类型与运行时值要放在一起：
+ *   之前这个联合类型在 **4 个地方各写一遍**，而且**已经漂移**：
+ *     `types.ts` / `ui/scenario-view.ts` 少了 `translate`，
+ *     而 `manifest-loader.ts` 的白名单与 `main.ts` 多了。
+ *   → 第四十五轮加 `translate` 渲染器时漂移过一次，
+ *     而 `scripts/typecheck.ts` 只做语法校验、**不做类型校验** → 漂移不会被发现。
+ *
+ *   → 现在：**运行时数组是唯一真相源**，类型由它派生，加载期白名单也用它。
+ */
+export type { PreviewKind, OutputRole } from './preview-kinds.ts'
+export type { SessionProjectionDecl } from './session-context.ts'
+export interface ScenarioOutputDecl {
+  /** 输出名（必须与步骤的 `output:` 对应） */
+  name: string
+  /**
+   * ★ 产出物的角色（第四十七轮新增）
+   *
+   * ★ 缺省时：第一个声明的算 primary，其余算 extra —— 保持老场景包行为不变。
+   */
+  role?: OutputRole
+  /** 界面上的说明（面向小白） */
+  label?: string
+  /** 输出文件名（相对用户选的目录） */
+  file?: string
+  /** 产出物类型：`json` / `text` / `docx` */
+  kind?: 'json' | 'text' | 'docx'
+  /** 预览渲染器类型（缺省 = 不预览） */
+  preview?: PreviewKind
+  /** 预览面板标题 */
+  previewTitle?: string
 }
 
 export interface StepResult {

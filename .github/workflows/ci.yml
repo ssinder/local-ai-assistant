@@ -1,0 +1,109 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    name: 测试链（Node ${{ matrix.node }} · ${{ matrix.os }}）
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        node: ['22']
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # ★ 需要 Node 22.6+：测试链用 --experimental-strip-types 直接跑 .ts
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: 安装前端依赖
+        working-directory: app
+        run: npm ci
+
+      # 29 组前端测试链。真机 compat 探测在无 llama-server 时自动跳过（见 test_model_compat_probe.ts）。
+      - name: 前端测试链
+        working-directory: app
+        run: npm test
+
+      - name: 类型检查
+        working-directory: app
+        run: npm run typecheck
+
+      - name: 前端构建
+        working-directory: app
+        run: npm run build
+
+  rust:
+    name: Rust 测试（162 项）
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # ★ 不需要真机：real_device / weak_device 测试用合成输入，不依赖本机真实模型
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.77'
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app/src-tauri
+
+      # Linux 上 Tauri 需要 WebKit 系统库（测试不启动窗口，但链接需要）
+      - name: 安装 Linux 系统依赖
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential pkg-config libssl-dev
+
+      - name: cargo test --lib
+        working-directory: app/src-tauri
+        run: cargo test --lib
+
+  portability:
+    name: 可移植性自检（无作者本机路径 / 硬编码代理）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # ★ 这些检查守住「外部用户 clone 后第一步就失败」这类问题。
+      #   规则宁可多扫、对多扫项有明确排除表，也不要正则太窄而漏报。
+      - name: 可移植源码中不得残留作者本机绝对路径
+        run: |
+          set -e
+          # 明确扫描范围：会被别人 clone 后执行/阅读的源码与正式文档。
+          # 明确排除：.workbuddy/（内部记忆）、research/（调研报告里引用历史证据是合理的）、
+          #           .tmp-*（本地临时日志）、.github/（本规则文件自身含该字面量）。
+          HITS=$(grep -rIl '/Users/jung/Desktop/work/agent' \
+            scripts app/src app/src-tauri/src docs README.md CONTRIBUTING.md 2>/dev/null || true)
+          if [ -n "$HITS" ]; then
+            echo "::error::发现作者本机绝对路径（应改为相对路径或环境变量）："
+            echo "$HITS"
+            exit 1
+          fi
+
+      - name: 工具脚本不得硬编码本地代理端口
+        run: |
+          set -e
+          # 允许出现在文档/记忆/调研中（那是说明环境事实），不允许出现在可执行脚本源码里。
+          HITS=$(grep -rIl '127\.0\.0\.1:7897' \
+            scripts/*.py scripts/*.sh app/src app/src-tauri/src 2>/dev/null || true)
+          if [ -n "$HITS" ]; then
+            echo "::error::脚本中硬编码了代理端口（应读 HTTPS_PROXY 环境变量）："
+            echo "$HITS"
+            exit 1
+          fi

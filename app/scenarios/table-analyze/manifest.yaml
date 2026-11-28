@@ -1,0 +1,198 @@
+id: table-analyze
+name: 表格分析
+version: 1.0.0
+description: 读取 CSV 表格，算出精确统计并解读这些数字说明了什么，全程本地处理
+icon: table
+privacy: local-only
+
+triggers:
+  - 分析表格
+  - 分析这个csv
+  - 表格分析
+  - 这张表
+  - 这些数据
+  - 算一下
+  - 数据分析
+  - 看下数据
+
+# ★ 表格分析是纯读任务，内存需求最低
+minRamGB: 4
+minModelTier: small
+
+# ★ 输入预检 —— CSV 最怕「选错了文件」
+preflight:
+  minChars: 20
+  expectExtensions: [".csv"]
+  expectKeywords: []
+
+# ★★★★★ 场景能力声明（第四十二轮新增）★★★★★
+ui:
+  tab: 分析表格
+  title: 这张表说明了什么
+  runLabel: 开始分析
+  intro: 算清每个数字，再告诉你这些数字说明什么。
+  detailsTitle: 详细说明：分析原则与边界
+  details: |
+    **不会做什么：**不改你的原始文件、不上传任何内容。
+
+    **数字由程序算** —— 求和、平均、最大最小都是精确值，
+    不是模型口算的。模型只负责解读这些数字。
+
+    **只讲表里有的** —— 表格里没有的数字不会出现。
+
+inputs:
+  - name: file
+    type: file
+    label: CSV 表格
+    required: true
+    accept: [".csv"]
+    hint: 选一个 CSV 文件（Excel 里「另存为 → CSV UTF-8」就行）。第一行要是列名。
+
+outputs:
+  - name: analysis
+    role: primary
+    label: 分析完成，结果已保存到：
+    file: 表格分析结果.md
+    kind: text
+    preview: text
+    previewTitle: 分析结论
+
+capabilities:
+  - kind: does
+    text: 求和、平均、最大最小都精确计算，再解读这些数字
+  - kind: not
+    text: 不编数字、不改你的文件、不上传任何内容
+  - kind: guard
+    text: 缺值、重复行这类数据问题会被指出来
+
+# ★★★★★ 场景自带工具（第四十二轮新增）★★★★★
+#   ★「统计」是**表格分析特有**的语义 ——
+#     平台工具表里大半是领域专用，硬编码在引擎里
+#     → 每加一个场景特有能力都要改引擎源码。
+tools:
+  - name: analyze_table
+    module: tools/analyze.ts
+    export: analyzeTableTool
+    network: none
+
+steps:
+  # ── 1. 读表格 + 算统计（脚本，场景自带工具）──────────
+  #   ★★ 工具**自己读文件** —— 因为统计需要**结构化**的表，
+  #     而 `read_file` 对 CSV 返回的是给模型看的扁平文本（结构已丢）。
+  #   ★★ 但**解析复用引擎层那份**（csv-tools.ts）—— 不重复实现。
+  - id: analyze
+    label: 读表格并算出每列的统计
+    type: script
+    tool: analyze_table
+    args:
+      path: "{{input.file}}"
+    output: stats
+
+  # ── 3. 解读（LLM）──────────────────────────────────
+  - id: interpret
+    label: 解读这些数字
+    type: llm
+    # ★★★★★ system 把关键指令放在**最前面**（第四十七轮实测）★★★★★
+    #   ★ 教训：**2B 模型对位置靠后的指令注意力弱** ——
+    #     关键要求必须前置到第一句。
+    system: 你是一个表格分析助手。只解读给定的数字，不要自己算，也���要编数字。
+    prompt_ref: prompts/analyze.tmpl
+    schema_ref: schemas/analysis.json
+    schema_name: table_analysis
+    temperature: 0.1
+    maxTokens: 1500
+    output: analysis
+    # ★★ 注意：这里**不能**写 `guard: { mode: none }` ★★
+    #
+    #   ★★★ 实测踩到的空承诺（第五十轮）：
+    #     我最初写了 `guard: { mode: none }`，以为「分析产出短于表格 → 要关掉守恒」。
+    #     → 但 `guard` 是 **ForEachStep** 的字段，LLM 步骤**没有**它。
+    #     → 而加载期曾**不校验步骤级未知键** → 静默忽略 → 空承诺。
+    #   → 现在加载期会**报错**（步骤级未知键校验），
+    #     而这个场景**本来就不需要** guard ——
+    #     内容守恒护栏住在 **foreach** 里（逐项处理时），
+    #     而本场景是**单个 LLM 步骤**，压根不走那条护栏。
+    #   ★ 与 translate / code-explain 的区别：
+    #     那两个场景是 **foreach**（逐段翻译/逐块解释）→ 需要显式关闭；
+    #     本场景不是 foreach → 没有这条护栏可关。
+    businessRules:
+      - id: no_invented_numbers
+        description: 结论里引用的数字必须真的出现在表格或统计里
+        check: |
+          (value, ctx) => {
+            const upstream = (ctx && ctx.upstream) || {};
+            const stats = upstream['stats'];
+            if (!stats || typeof stats !== 'object') return null;
+            // ★ 允许的「数字来源」= 程序算好的统计 + 原始表格文本
+            const allowed = JSON.stringify(stats) + ' ' + String(stats['tableText'] || '');
+            const out = String((value && value['结论']) || '')
+              + ' ' + (((value && value['发现']) || []).join(' '))
+              + ' ' + (((value && value['注意']) || []).join(' '));
+            if (!allowed || !out) return null;
+
+            // ★★ 抽出所有数字（带千分位/小数）
+            const raw = out.match(/\d[\d,]*(?:\.\d+)?/g) || [];
+            if (raw.length === 0) return null;
+
+            const missing = [];
+            for (const n0 of raw) {
+              const n = n0.replace(/,/g, '');
+              const num = Number(n);
+              if (!Number.isFinite(num)) continue;
+
+              // ★★★★ 判据分层：小整数**不是数据**，是编号/序号/月份 ★★★★
+              //
+              //   ★★★ 为什么（真机 e2e 抓到的误伤）：
+              //     模型在结论里写「缺失了 6 月、7 月、8 月…」——
+              //     这里的 6/7/8 是**月份编号**，不是「表格里的数据」。
+              //     → 一刀切校验 → 把合法的描述判成「编造数字」→ 流程中止。
+              //
+              //   ★★ 判据：**数值 < 100 且是整数** → 当作编号/序号/月份，放过。
+              //     → 理由：真实的数据（金额、销量）几乎总是 ≥ 100；
+              //       而编号、序号、月份、条数都在 1~99。
+              //     → 精确的数字（如平均值 279.17）**含小数** → 仍然严格校验。
+              const isSmallIndex = Number.isInteger(num) && Math.abs(num) < 100;
+              if (isSmallIndex) continue;
+
+              // ★ 在允许来源里找（去掉千分位后比较）
+              const variants = [n, n0, n.replace(/\.0+$/, ''), n0.replace(/\.0+$/, '')];
+              if (variants.some((v) => allowed.indexOf(v) >= 0)) continue;
+
+              // ★★ 也允许「精确匹配」：允许来源里的数字集合
+              const allowedNums = allowed.match(/\d[\d,]*(?:\.\d+)?/g) || [];
+              const hit = allowedNums.some((a) => {
+                const an = Number(a.replace(/,/g, ''));
+                return Number.isFinite(an) && Math.abs(an - num) < 1e-9;
+              });
+              if (hit) continue;
+
+              if (missing.indexOf(n0) < 0) missing.push(n0);
+            }
+            if (missing.length === 0) return null;
+            return '结论里出现了表格里没有的数字：' + missing.join('、') +
+              ' —— 请只引用表格和统计里真实存在的数字。';
+          }
+
+  # ── 4. 导出（脚本 + 权限确认）────────────────────────
+  - id: export
+    label: 保存分析结果
+    type: script
+    tool: write_file
+    args:
+      path: "{{output.path}}"
+      content: |
+        # 表格分析
+
+        {{steps.interpret.value}}
+
+        ---
+
+        ## 程序算好的统计
+
+        {{steps.analyze.value.statsText}}
+
+        ## 原始表格
+
+        {{steps.analyze.value.tableText}}
+    permission: write
+    requiresPermission: true

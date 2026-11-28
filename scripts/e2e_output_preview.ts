@@ -112,7 +112,7 @@ const runner = new Runner({
   tools: BUILTIN_TOOLS,
   io: nodeFileIO(),
   input: { file: paperPath },
-  output: { path: outPath, reportPath },
+  output: { path: outPath, reportPath, docxPath: outPath },
   grantedPaths: [workdir],
   modelTier: 'small',
   // ★★★ 只点名要预览的那一个产出物
