@@ -1,0 +1,413 @@
+id: summarize
+name: 长文摘要
+version: 1.0.0
+description: 读取长文档或 PDF，分块读完后合并成一份完整概要，全程本地处理
+icon: summarize
+privacy: local-only
+
+triggers:
+  - 总结
+  - 总结一下
+  - 概括
+  - 摘要
+  - 这份讲了什么
+  - 长文摘要
+  - 帮我梳理一下
+
+# ★ 摘要比翻译更"重"（要综合多块）→ 但仍不需要 8GB
+#   2B 模型逐块摘要 + 逐层合并，实测够用
+minRamGB: 6
+minModelTier: small
+
+# ★★ 输入预检 —— 摘要最怕「拿到的是半个文件」
+#   截断 = 摘要了个寂寞，用户以为看的是全文
+preflight:
+  minChars: 200
+  expectExtensions: [".txt", ".md", ".text", ".docx", ".pdf"]
+  expectKeywords: []
+
+# ★★★★★ 场景能力声明（第四十二轮新增）★★★★★
+ui:
+  tab: 摘要
+  title: 这份文档讲了什么
+  runLabel: 开始摘要
+  intro: 先分块读完，再合并成一份能看懂的概要 —— 长文档也不怕。
+  detailsTitle: 详细说明：摘要原则与边界
+  details: |
+    **不会做什么：**不补充原文没有的内容、不编数字、不把不同部分混成一句。
+
+    **先分块，再合并** —— 长文档会被切成几块分别读，
+    然后合并成一份完整的概要。所以每一部分都会被照顾到。
+
+    **具体数字与日期会保留** —— 摘要最容易出的错是「顺手改成『很多』」。
+
+    **扫描件 PDF 读不了** —— 里面没有文字对象，会明确告诉你。
+
+inputs:
+  - name: file
+    type: file
+    label: 要总结的文档
+    required: true
+    accept: [".txt", ".md", ".docx", ".pdf"]
+    hint: 可以用 Word 文件、PDF 或文本文件。长文档也没问题，会自动分块。
+        注意：PDF 需要是「能选中复制文字」的那种 —— 扫描件和设计软件导出的图片版 PDF 读不出文字。
+
+outputs:
+  - name: summary
+    role: primary
+    label: 摘要完成，结果已保存到：
+    file: 摘要.md
+    kind: text
+    preview: text
+    previewTitle: 概要
+  - name: parts_text
+    role: extra
+    label: 各部分概要：
+    file: 各部分概要.json
+    kind: json
+    preview: text
+    previewTitle: 分部分概要
+
+capabilities:
+  - kind: does
+    text: 长文档自动分块读完，再合并成一份连贯的概要
+  - kind: not
+    text: 不补充原文没有的内容、不编数字、不漏掉任何一部分
+  - kind: guard
+    text: 摘要里的数字必须真的出现在原文里
+
+# ★★★★★ 会话投影声明（第五十轮新增）★★★★★
+#   ★ 用户跑完会说「再总结一下第三部分」→ 指的就是各部分的概要
+session:
+  # ★ 可指代的单元 = **各块的概要**（chunk_summaries 数组）
+  #   → 用户说「再总结一下第三部分」指的就是第 3 块的概要。
+  # ★ 注意：`parts_text` 是**渲染后的文本**（字符串）→ 不是数组，不能当投影源。
+  from: chunk_summaries
+  titleField: 摘要
+  # ★ 量词用「部分」而不是默认的「段」——
+  #   摘要的单位是「文档的一部分」，不是「段落」。
+  unitNoun: 部分
+
+# ★★★★★ 场景自带工具（第四十二轮新增）★★★★★
+#   ★ 「按什么粒度切」「怎么合并」是**摘要特有的语义** ——
+#     翻译的切法（按段落）与摘要的切法（照顾完整论述）不一样
+#     → 两个工具，不是一个通用工具。
+tools:
+  - name: split_for_summary
+    module: tools/split.ts
+    export: splitForSummaryTool
+    network: none
+  - name: group_summaries
+    module: tools/assemble.ts
+    export: groupSummariesTool
+    network: none
+  - name: render_summary
+    module: tools/assemble.ts
+    export: renderSummaryTool
+    network: none
+  - name: render_parts
+    module: tools/assemble.ts
+    export: renderPartsTool
+    network: none
+  - name: render_groups_text
+    module: tools/assemble.ts
+    export: renderGroupsTextTool
+    network: none
+
+steps:
+  # ── 1. 读文件（脚本，平台工具）────────────────────────
+  #   ★ 走 .pdf / .docx 专用路径（二进制 + 编码探测）
+  - id: read_doc
+    label: 读取文档
+    type: script
+    tool: read_file
+    args:
+      path: "{{input.file}}"
+      maxChars: 200000
+    output: raw_text
+
+  # ── 2. 分块（脚本，场景自带工具）──────────────────────
+  - id: split_chunks
+    label: 切成可读的块
+    type: script
+    tool: split_for_summary
+    args:
+      text: "{{steps.read_doc.value}}"
+      maxChars: 2500
+      minChars: 150
+    output: chunks
+
+  # ── 3. 逐块摘要（foreach）────────────────────────────
+  #   ★★★★ 为什么必须逐块：
+  #     50 页的 PDF 一次丢给 2B 模型 → 它会「看着通顺但漏一半」。
+  #     → 逐块读，每块都照顾到 → 再合并。
+  - id: summarize_chunks
+    label: 逐块读并写概要
+    type: foreach
+    items: chunks.value.chunks
+    itemVar: chunk
+    onError: abort
+    maxItemRetries: 2
+    output: chunk_summaries
+    # ★★★★★ 护栏**显式关闭** ★★★★★
+    #
+    #   ★★★ 为什么摘要必须关掉「内容守恒」：
+    #     那条护栏的判据是「产出长度应与原文接近」（±40%）——
+    #     而**摘要的产出天然远短于原文**：
+    #       2000 字的一块 → 摘要只有 100 字
+    #     → 用默认阈值**必然**被拦，而护栏在引擎层、场景包没有开关。
+    #
+    #   ★★★ 这与 translate / code-explain 是**同一机制的第四次验证** ——
+    #     证明「护栏下沉为场景声明」是通用能力，不是个别场景的特例。
+    #
+    #   ★ 判据：问「这个护栏拦的是**通用不变式**，还是**某个场景的语义**？」
+    #     长度守恒对「润色」是不变式，对「摘要」不是 → 必须能按场景关。
+    guard:
+      mode: none
+    body:
+      - id: summarize_one
+        label: 摘要这一块
+        type: llm
+        # ★★★ system 把指令放在**最前面**（第四十七轮实测）★★★
+        #   2B 模型对位置靠后的指令注意力弱
+        system: 你是一个专业摘要助手。只写给定的这部分内容里有的，不要补充、不要联想、不要编。
+        prompt_ref: prompts/chunk.tmpl
+        schema_ref: schemas/chunk.json
+        schema_name: chunk_summary
+        temperature: 0.1
+        maxTokens: 800
+        output: summary
+        # ★★★ 业务规则：摘要里的数字必须真的在这一块里 ★★★
+        #
+        #   ★★★ 为什么这条规则**必需**（第四十七轮教训的同族）：
+        #     小模型做摘要最容易犯的错是「把 25.4% 写成「大幅增长」」
+        #     或「把 1200 万写成「很多钱」」——
+        #     → 摘要看着对，但**信息丢了**，用户没法核对。
+        #   → 判据：摘要里出现的数字，必须在这一块的原文里出现过。
+        businessRules:
+          - id: numbers_from_source
+            description: 摘要里的数字必须真的出现在这一块原文里
+            check: |
+              (value, ctx) => {
+                const upstream = (ctx && ctx.upstream) || {};
+                const chunk = upstream['chunk'];
+                if (!chunk || typeof chunk !== 'object') return null;
+                const src = String(chunk['text'] || '').trim();
+                if (!src) return null;
+                const summary = String((value && value['摘要']) || '').trim();
+                const facts = ((value && value['关键事实']) || []).join(' ');
+                const out = summary + ' ' + facts;
+                if (!out) return null;
+                // ★ 只查**数据型**数字（含小数/百分号/千分位）
+                //   纯整数（如「三项」「第一」）在摘要里很常见 → 放行
+                const nums = out.match(/\d+(?:[.,]\d+)*%?/g) ?? [];
+                if (nums.length === 0) return null;
+                const missing = [];
+                for (const n of nums) {
+                  const clean = n.replace(/,/g, '');
+                  if (!/[.%]/.test(n) && !/\d{4,}/.test(n)) continue;
+                  // ★ 原文里有（含带千分位的写法）→ 放行
+                  if (src.includes(n) || src.includes(clean)) continue;
+                  if (missing.indexOf(n) < 0) missing.push(n);
+                }
+                if (missing.length === 0) return null;
+                return '摘要里出现了原文没有的数字：' + missing.join('、') +
+                  ' —— 摘要只能引用原文里真实出现过的数字。';
+              }
+
+  # ── 4. 分组（脚本，场景自带工具）──────────────────────
+  #   ★★★ **本场景撞出的新边界** ★★★
+  #   ★ 把 N 个块摘要分成 M 组（每组 5 个）→ 下一层逐组合并
+  #   → 每层输入长度都受控 → 2B 处理得了
+  - id: group
+    label: 把各部分概要分组
+    type: script
+    tool: group_summaries
+    args:
+      summaries: "{{steps.summarize_chunks.value}}"
+      maxGroup: 5
+    permission: none
+    output: groups
+
+  # ── 5. 逐组合并（foreach，模型）──────────────────────
+  #   ★★★★ **每一层都是真的「综合」，不是拼接** ★★★★
+  #   ★★ 我第一版把中间层做成「程序拼接」→ 那是假的：
+  #     ① 中间层根本没变短（还多了「【第 N 部分】」前缀）
+  #     ② 最终总纲拿到的还是几十块碎片 → 模型无法综合
+  #   → 现在中间层**也走模型** → 真的综合 → 输入真的变短。
+  - id: merge_groups
+    label: 逐组合并
+    type: foreach
+    items: groups
+    itemVar: groupItem
+    onError: abort
+    maxItemRetries: 2
+    output: group_summaries
+    # ★ 合并的产出天然短于输入（5 块 → 1 段）→ 同样要关掉守恒护栏
+    guard:
+      mode: none
+    body:
+      - id: merge_one_group
+        label: 合并这一组
+        type: llm
+        system: 你是一个专业摘要助手。把给定的几部分概要合并成一段连贯的概要。不要补充原文里没有的内容。
+        prompt_ref: prompts/group.tmpl
+        schema_ref: schemas/chunk.json
+        schema_name: group_summary
+        temperature: 0.1
+        maxTokens: 1000
+        output: group_summary
+        businessRules:
+          - id: numbers_from_source
+            description: 合并后的数字必须真的出现在这几部分里
+            check: |
+              (value, ctx) => {
+                const upstream = (ctx && ctx.upstream) || {};
+                const g = upstream['groupItem'];
+                if (!g || typeof g !== 'object') return null;
+                const members = Array.isArray(g['members']) ? g['members'] : [];
+                const allowed = JSON.stringify(members);
+                const out = String((value && value['摘要']) || '') + ' ' +
+                  (((value && value['关键事实']) || []).join(' '));
+                if (!allowed || !out) return null;
+                const nums = out.match(/\d+(?:[.,]\d+)*%?/g) ?? [];
+                if (nums.length === 0) return null;
+                const missing = [];
+                for (const n of nums) {
+                  const clean = n.replace(/,/g, '');
+                  if (!/[.%]/.test(n) && !/\d{4,}/.test(n)) continue;
+                  if (allowed.includes(n) || allowed.includes(clean)) continue;
+                  if (missing.indexOf(n) < 0) missing.push(n);
+                }
+                if (missing.length === 0) return null;
+                return '合并后的概要里出现了原文没有的数字：' + missing.join('、') +
+                  ' —— 只能引用原文里真实出现过的数字。';
+              }
+
+  # ── 5b. 把组概要拼成可读文本（脚本）──────────────────
+  #   ★★ 为什么需要这一步（实测踩到）：
+  #     模板里直接引用 `{{steps.merge_groups.value}}` → 那是**数组**
+  #     → 引擎对对象走 `JSON.stringify` → **模型看到的是 JSON**。
+  #   → 让工具拼成可读文本 → 模型只读内容，不读格式。
+  - id: render_groups
+    label: 整理各大部分概要
+    type: script
+    tool: render_groups_text
+    args:
+      groups: "{{steps.merge_groups.value}}"
+    permission: none
+    output: groups_text
+
+  # ── 6. 写总纲（LLM）──────────────────────────────────
+  #   ★★ 为什么总纲要**模型**写，而不是程序拼：
+  #     程序能保证「哪部分都覆盖到了」，但写不出**连贯的一段话**。
+  #   → 分工：程序保证**结构完整**，模型负责**表达流畅**。
+  - id: write_summary
+    label: 写成一份完整的概要
+    type: llm
+    system: 你是一个专业摘要助手。把给定的各大部分概要合并成一份完整摘要。不要补充原文里没有的内容。
+    prompt_ref: prompts/merge.tmpl
+    schema_ref: schemas/summary.json
+    schema_name: document_summary
+    temperature: 0.1
+    maxTokens: 2000
+    output: summary
+    businessRules:
+      - id: covers_all_parts
+        description: 概要必须覆盖每一大部分（不能漏）
+        check: |
+          (value, ctx) => {
+            const upstream = (ctx && ctx.upstream) || {};
+            const groups = upstream['group_summaries'];
+            if (!Array.isArray(groups) || groups.length <= 1) return null;
+            // ★★ 判据：**要点条数**不能明显少于大部分数 ——
+            //   每一大部分至少贡献一条要点。
+            //   ★ 为什么用「条数」而不是「逐条比对」：
+            //   模型会**改写**要点（措辞不同但意思一样）→ 逐条字符串比对必假红。
+            //   → 判据只抓「明显漏掉一大半」这个量级的问题。
+            const points = (value && value['要点']) || [];
+            if (!Array.isArray(points)) return null;
+            const need = Math.max(2, Math.ceil(groups.length / 2));
+            if (points.length >= need) return null;
+            return '概要只写了 ' + points.length + ' 条要点，但文档有 ' +
+              groups.length + ' 个大部分 —— 每一部分都应该被写到。';
+          }
+      - id: numbers_from_source
+        description: 总纲里的数字必须真的出现在各大部分概要里
+        check: |
+          (value, ctx) => {
+            const upstream = (ctx && ctx.upstream) || {};
+            const groups = upstream['group_summaries'];
+            if (!Array.isArray(groups)) return null;
+            const allowed = JSON.stringify(groups);
+            const out = String((value && value['总纲']) || '') + ' ' +
+              (((value && value['要点']) || []).join(' ')) + ' ' +
+              (((value && value['提到的事实']) || []).join(' '));
+            if (!allowed || !out) return null;
+            const nums = out.match(/\d+(?:[.,]\d+)*%?/g) ?? [];
+            if (nums.length === 0) return null;
+            const missing = [];
+            for (const n of nums) {
+              const clean = n.replace(/,/g, '');
+              if (!/[.%]/.test(n) && !/\d{4,}/.test(n)) continue;
+              if (allowed.includes(n) || allowed.includes(clean)) continue;
+              if (missing.indexOf(n) < 0) missing.push(n);
+            }
+            if (missing.length === 0) return null;
+            return '总纲里出现了原文没有的数字：' + missing.join('、') +
+              ' —— 只能引用原文里真实出现过的数字。';
+          }
+
+
+  # ── 6. 排版成 Markdown（脚本，场景自带工具）────────────
+  #   ★★ 为什么排版由**程序**做（而不是模板语法）：
+  #     ① 引擎的模板只支持 `{{路径}}`，**不支持循环/条件**
+  #       → 列表要么写死，要么由程序拼。
+  #     ② 列表是**结构**（哪几条、第几位）→ 属于程序的活。
+  #     ③ 模型自己拼 Markdown 会漏条目、编号乱、格式不一致。
+  #   → 分工：程序保证结构，模型负责内容。
+  - id: render
+    label: 排版成摘要
+    type: script
+    tool: render_summary
+    args:
+      summary: "{{steps.write_summary.value}}"
+      chunks: "{{steps.split_chunks.value.chunks}}"
+      totalChars: "{{steps.split_chunks.value.totalChars}}"
+    permission: none
+    output: markdown
+
+  # ── 7. 写出摘要文件（脚本 + 权限确认 + 产出物验收）────
+  - id: export
+    label: 保存摘要
+    type: script
+    tool: write_file
+    args:
+      path: "{{output.path}}"
+      content: "{{steps.render.value}}"
+      accept:
+        minChars: 30
+    permission: write
+    requiresPermission: true
+
+  # ── 8. 写出各部分概要（脚本）──────────────────────────
+  - id: render_parts
+    label: 排版各部分概要
+    type: script
+    tool: render_parts
+    args:
+      parts: "{{steps.summarize_chunks.value}}"
+    permission: none
+    output: parts_text
+
+  - id: export_parts
+    label: 保存各部分概要
+    type: script
+    tool: write_file
+    args:
+      path: "{{output.reportPath}}"
+      content: "{{steps.render_parts.value}}"
+      accept:
+        minChars: 20
+    permission: write
+    requiresPermission: true

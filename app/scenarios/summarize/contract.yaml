@@ -1,0 +1,37 @@
+# ★ 场景契约 —— 「我期望什么」的声明
+#
+# ★ 这个场景是**框架通用性的第三个靶子**（第五十轮）：
+#   code-explain   → 撞的是「代码输入 + 纯文本产出」
+#   table-analyze  → 撞的是「工具自己读文件 + 程序算数」
+#   summarize      → 撞的是**新边界**：★ **多块产出的分级合并**
+#     → 现有 6 个场景都没做过「合并多块」——
+#       翻译/润色是「拼接」，摘要是「**综合**」。
+#     → 块数多时必须**分级合并**（先合成中段，再合成总纲）
+#       → 否则 2B 一次处理不了几十块的概要。
+
+expect:
+  # 11 个步骤：
+  #   读 → 切 → 逐块摘要 → 分组 → 逐组合并 → 渲染组文本 → 写总纲
+  #   → 排版 → 导出 → 排版各部分 → 导出
+  steps: 11
+
+  outputs:
+    - name: summary
+      kind: text
+      preview: true
+      file: true
+    - name: parts_text
+      kind: json
+      preview: true
+      file: true
+
+  inputs:
+    - name: file
+      type: file
+      required: true
+
+  usesForeach: true
+  hasBusinessRules: true
+  # ★ 摘要产出天然远短于原文 → 必须显式关闭内容守恒护栏
+  #   （与 translate / code-explain 是**同一机制的第四次验证**）
+  guardMode: none

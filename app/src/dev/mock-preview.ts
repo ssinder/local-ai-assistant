@@ -447,6 +447,10 @@ async function renderMockScenarios(): Promise<void> {
         'code-explain': '示例代码.py',
         // ★ 第五十轮：表格分析场景的示例文件
         'table-analyze': '销售数据.csv',
+        // ★ 第五十轮：长文摘要场景的示例文件
+        'summarize': '技术方案.md',
+        // ★ 第五十轮：会议纪要场景的示例文件
+        'meeting-notes': '会议转写.txt',
       }
       const sampleName = SAMPLE_FILE[view?.id ?? ''] ?? '示例文件.txt'
       const card = buildFileCardView(`/Users/test/${sampleName}`, field?.accept, { state: 'ready', sizeBytes: 12_400 })

@@ -1,0 +1,260 @@
+id: meeting-notes
+name: 会议纪要
+version: 1.0.0
+description: 整理会议转写，提取议题、行动项与待确认问题，全程本地处理
+icon: meeting
+privacy: local-only
+
+triggers:
+  - 会议纪要
+  - 整理会议
+  - 会议记录
+  - 整理这段录音
+  - 录音转写
+  - 会议总结
+  - 整理一下会议
+
+# ★ 会议纪要只是「读 + 提炼」，不需要创作 → 与翻译同档
+minRamGB: 6
+minModelTier: small
+
+# ★★ 输入预检 —— 转写最怕「拿到的是半个文件」
+preflight:
+  minChars: 30
+  expectExtensions: [".txt", ".md", ".text", ".docx", ".pdf"]
+  expectKeywords: []
+
+# ★★★★★ 场景能力声明（第四十二轮新增）★★★★★
+ui:
+  tab: 会议纪要
+  title: 这次会议定了什么
+  runLabel: 开始整理
+  intro: 从转写里理出议题、行动项和待确认的问题 —— 谁该做什么，一目了然。
+  detailsTitle: 详细说明：纪要原则与边界
+  details: |
+    **不会做什么：**不猜负责人、不编日期、不补充会上没说的内容。
+
+    **只写会上定下来的** —— 讨论过但没定的，放进「待确认」，不放进行动项。
+
+    **负责人**只用转写里出现过的名字 —— 原文没说是谁，就留空让你自己填。
+
+    **口语会被清掉** —— 「嗯」「那个」这类不影响意思的词会先去掉。
+
+inputs:
+  - name: file
+    type: file
+    label: 会议转写
+    required: true
+    accept: [".txt", ".md", ".docx", ".pdf"]
+    hint: 选录音转写出来的文本文件。可以是 Word 或文本。
+        说话人写成「张三：……」这样的形式最好 —— 这样纪要能准确写清谁负责什么。
+
+outputs:
+  - name: notes
+    role: primary
+    label: 纪要完成，结果已保存到：
+    file: 会议纪要.md
+    kind: text
+    preview: text
+    previewTitle: 会议纪要
+
+capabilities:
+  - kind: does
+    text: 议题、行动项、待确认问题分开列，负责人和截止时间都标出来
+  - kind: not
+    text: 不猜负责人、不编日期、不补充会上没说过的话
+  - kind: guard
+    text: 负责人的名字必须在转写里真的出现过
+
+# ★★★★★ 会话投影声明（第五十轮新增）★★★★★
+session:
+  # ★ 可指代的单元 = **各个议题**
+  #   → 用户跑完会说「把第二个议题再理一理」
+  from: topics
+  titleField: 标题
+  unitNoun: 议题
+
+# ★★★★★ 场景自带工具（第四十二轮新增）★★★★★
+tools:
+  - name: clean_transcript
+    module: tools/clean.ts
+    export: cleanTranscriptTool
+    network: none
+  - name: speaker_hint
+    module: tools/render.ts
+    export: speakerHintTool
+    network: none
+  - name: render_notes
+    module: tools/render.ts
+    export: renderNotesTool
+    network: none
+  - name: extract_topics
+    module: tools/render.ts
+    export: extractTopicsTool
+    network: none
+
+steps:
+  # ── 1. 读文件（脚本，平台工具）────────────────────────
+  - id: read_transcript
+    label: 读取转写
+    type: script
+    tool: read_file
+    args:
+      path: "{{input.file}}"
+      maxChars: 60000
+    output: raw_text
+
+  # ── 2. 清洗口语（脚本，场景自带工具）──────────────────
+  #   ★★ 为什么必须**先清洗**再给模型：
+  #     口语转写里全是「嗯」「那个」「就是说」→
+  #     → 模型会**照样输出**这种内容 → 纪要没法用。
+  #   ★★ 而且这些词**不携带语义** → 删掉不丢信息。
+  - id: clean
+    label: 清掉口语词
+    type: script
+    tool: clean_transcript
+    args:
+      text: "{{steps.read_transcript.value}}"
+    permission: none
+    output: cleaned
+
+  # ── 3. 生成说话人提示（脚本）──────────────────────────
+  #   ★★ 为什么单独一步：
+  #     纪要里最关键的是「**谁**要做什么」→
+  #     → 告诉模型有哪些说话人，它才知道该填谁；
+  #     → 而且能**减少编造名字**。
+  #   ★ 没有说话人时，提示会改成「拿不准就留空，不要猜」。
+  - id: hint
+    label: 整理发言人信息
+    type: script
+    tool: speaker_hint
+    args:
+      cleaned: "{{steps.clean.value}}"
+    permission: none
+    output: speaker_hint
+
+  # ── 4. 整理成纪要（LLM）─────────────────────────────
+  - id: write_notes
+    label: 整理成会议纪要
+    type: llm
+    # ★★★ system 把关键指令放在**最前面**（第四十七轮实测）★★★
+    system: 你是一个会议纪要助手。只整理转写里真实出现的内容，不要补充、不要推测、不要编造负责人或日期。
+    prompt_ref: prompts/notes.tmpl
+    schema_ref: schemas/notes.json
+    schema_name: meeting_notes
+    temperature: 0.1
+    maxTokens: 2500
+    output: notes
+    # ★★★ 注意：本场景**不需要** `guard: none` ★★★
+    #
+    #   ★★★★ 第五十轮实测踩到（被**我自己加的步骤级未知键校验**抓住）：
+    #     我在这里写了 `guard: { mode: none }`，以为「纪要产出远短于转写
+    #     → 要关掉内容守恒护栏」。
+    #     → 但 `guard` 是 **ForEachStep** 的字段，**LLM 步骤没有**。
+    #     → 而加载期会**报错**（步骤级未知键校验，第五十轮新增）
+    #       —— 正是那个校验把这个空承诺拦了下来。
+    #
+    #   ★★ 为什么不适用：
+    #     内容守恒护栏住在 **foreach** 里（逐项处理时比对长度），
+    #     而本场景是**单个 LLM 步骤** → 压根不走那条护栏。
+    #     → 没有可关闭的东西。
+    #   ★★ 与 translate / code-explain / summarize 的区别：
+    #     那三个是 **foreach**（逐段/逐块处理）→ 需要显式关闭；
+    #     本场景不是 → 不需要。
+    #   ★ 教训（又一次印证第四十七轮）：
+    #     **「配在了不存在的地方」= 空承诺**，
+    #     而**加载期校验**是唯一能抓住它的机制。
+    businessRules:
+      # ★★★★★ 核心护栏：负责人不能是转写里没有的名字 ★★★★★
+      #
+      # ★★★★ 为什么这条**必需**（小模型最典型的编造）：
+      #   「张三负责跟进」—— 模型很容易把转写里出现过的名字
+      #   **错配**到别的事项上，或者**凭空造**一个名字。
+      #   → 纪要是要**给人执行**的 → 派错人比没有纪要更糟。
+      #
+      # ★★ 判据：负责人非空时，那个名字必须在转写里出现过。
+      - id: owners_from_transcript
+        description: 负责人必须是转写里出现过的名字
+        check: |
+          (value, ctx) => {
+            const upstream = (ctx && ctx.upstream) || {};
+            const cleaned = upstream['cleaned'];
+            if (!cleaned || typeof cleaned !== 'object') return null;
+            const speakers = Array.isArray(cleaned['speakers']) ? cleaned['speakers'] : [];
+            // ★ 没有说话人标记 → 无法校验 → 放行
+            //   （此时 prompt 已要求「拿不准就留空」）
+            if (speakers.length === 0) return null;
+            const items = (value && value['行动项']) || [];
+            if (!Array.isArray(items)) return null;
+            const bad = [];
+            for (const it of items) {
+              const who = String((it && it['负责人']) || '').trim();
+              if (!who) continue;
+              const hit = speakers.some((s) => String(s).trim() === who);
+              if (!hit && bad.indexOf(who) < 0) bad.push(who);
+            }
+            if (bad.length === 0) return null;
+            return '行动项里的负责人「' + bad.join('、') + '」在转写里没出现过 —— ' +
+              '只能填转写里真实出现过的名字，不确定就留空。';
+          }
+      # ★ 行动项必须具体（「跟进一下」不是行动项）
+      - id: actions_are_concrete
+        description: 行动项要具体，不能是「跟进一下」这种空话
+        check: |
+          (value, ctx) => {
+            const items = (value && value['行动项']) || [];
+            if (!Array.isArray(items)) return null;
+            const vague = [];
+            for (const it of items) {
+              const what = String((it && it['要做什么']) || '').trim();
+              if (!what) continue;
+              // ★★ 判据：动作太短或全是「跟进/处理/注意」这类无信息的词
+              //   → 不够具体，不能作为待办交给别人执行。
+              if (what.length < 4) {
+                vague.push(what);
+                continue;
+              }
+              if (/^(跟进|处理|注意|看一下|想想|再说|待定|回头)[，。、\s]*$/.test(what)) {
+                vague.push(what);
+              }
+            }
+            if (vague.length === 0) return null;
+            return '这些行动项太笼统了：' + vague.join('、') +
+              ' —— 要写成具体动作，让人能照着做。';
+          }
+
+  # ── 4b. 抽出各个议题（脚本，供会话投影）────────────────
+  #   ★ 会话投影需要**数组**（可指代的单元），
+  #     而 write_notes 的产出是整个纪要对象 → 投影取不到数组。
+  - id: extract_topics
+    label: 列出各个议题
+    type: script
+    tool: extract_topics
+    args:
+      notes: "{{steps.write_notes.value}}"
+    permission: none
+    output: topics
+
+  # ── 5. 排版成 Markdown（脚本）────────────────────────
+  - id: render
+    label: 排版成纪要
+    type: script
+    tool: render_notes
+    args:
+      notes: "{{steps.write_notes.value}}"
+      cleaned: "{{steps.clean.value}}"
+    permission: none
+    output: markdown
+
+  # ── 6. 导出（脚本 + 权限确认 + 产出物验收）────────────
+  - id: export
+    label: 保存会议纪要
+    type: script
+    tool: write_file
+    args:
+      path: "{{output.path}}"
+      content: "{{steps.render.value}}"
+      accept:
+        minChars: 30
+    permission: write
+    requiresPermission: true

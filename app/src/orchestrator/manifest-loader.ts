@@ -151,9 +151,37 @@ export interface LoadedScenario {
 
 export class RuleCompileError extends Error {
   constructor(ruleId: string, cause: unknown) {
+    // ★★★★ 第五十轮：报出**出错的那一行** ★★★★
+    //
+    //   ★★★★ 实测踩到的：
+    //     我在规则的注释里写了 `#     「负责人不得为空」规则…`
+    //     —— `#` 是 **YAML 注释符**，但在 JS 里**不是**注释符
+    //     （JS 用 `//`）→ 编译报 "Invalid or unexpected token"。
+    //     → 而那个错误**没指出行号** → 我得逐行试才找到。
+    //   → 修法：把源码逐行喂给编译器，找出**第一条报错的行**。
+    const msg = (cause as Error)?.message ?? String(cause)
+    const src = (cause as { source?: string })?.source ?? ''
+    let lineHint = ''
+    if (src) {
+      const lines = src.split('\n')
+      for (let i = 0; i < lines.length; i++) {
+        const candidate = lines.slice(0, i + 1).join('\n')
+        try {
+          new Function(`return (${candidate})`)
+        } catch (e2) {
+          if ((e2 as Error)?.message === msg) {
+            lineHint =
+              `\n  → 出错在第 ${i + 1} 行：${lines[i]!.trim()}\n` +
+              `  → 规则里的注释要用 **//**（JS 的注释符），不是 **#**（YAML 的）`
+            break
+          }
+        }
+      }
+    }
     super(
-      `业务规则「${ruleId}」编译失败: ${(cause as Error)?.message ?? String(cause)}\n` +
-      `  → check 必须是形如 (value, ctx) => { ... } 的箭头函数表达式。`,
+      `业务规则「${ruleId}」编译失败: ${msg}\n` +
+        `  → check 必须是形如 (value, ctx) => { ... } 的箭头函数表达式。` +
+        lineHint,
     )
     this.name = 'RuleCompileError'
   }
@@ -211,14 +239,15 @@ export function compileRule(ruleId: string, src: string): CompiledRule {
       `const { extractDataNumbers } = __shared__; return (${src})`,
     ).bind(undefined, RULE_SCOPE) as () => CompiledRule['check']
   } catch (e) {
-    throw new RuleCompileError(ruleId, e)
+    // ★ 把源码一起带上去 → 错误信息能指出**哪一行**（第五十轮新增）
+    throw new RuleCompileError(ruleId, Object.assign(e as Error, { source: src }))
   }
 
   let fn: CompiledRule['check']
   try {
     fn = factory()
   } catch (e) {
-    throw new RuleCompileError(ruleId, e)
+    throw new RuleCompileError(ruleId, Object.assign(e as Error, { source: src }))
   }
 
   if (typeof fn !== 'function') {

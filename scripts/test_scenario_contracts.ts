@@ -137,6 +137,41 @@ async function main(): Promise<void> {
   }
 
   // ══════════════════════════════════════════════════════
+  // §1.5 守卫：每个场景都要有 mock 示例文件名
+  // ══════════════════════════════════════════════════════
+  //
+  // ★★★★ 为什么需要这条守卫（实测踩到）：
+  //   我给 summarize 场景加完后，mock 里**忘了**加它的示例文件名 →
+  //   → 预览页显示「示例文件.txt」—— 而场景是「长文摘要」，
+  //     用户会以为产品把文件搞混了。
+  //   → ★★ 而**预览页的意义恰恰是「让人看到产品长什么样」**。
+  //   → 所以这不是「mock 小瑕疵」，是「预览页失去了意义」。
+  section('§1.5 每个场景都有 mock 示例文件名')
+  {
+    const mockSrc = readFileSync(join(ROOT, 'app/src/dev/mock-preview.ts'), 'utf8')
+    const blockStart = mockSrc.indexOf('const SAMPLE_FILE')
+    const blockEnd = mockSrc.indexOf('const sampleName')
+    const sampleBlock =
+      blockStart >= 0 && blockEnd > blockStart
+        ? mockSrc.slice(blockStart, blockEnd)
+        : ''
+    // ★★ 判据要兼容**两种写法**：
+    //   `'code-explain': 'x'`（带引号的键）
+    //   `translate: 'x'`（JS 对象的合法简写，键不带引号）
+    //   → 我第一版只查带引号的 → **误报 translate**。
+    const missing = scenarioIds.filter(
+      (id) => !sampleBlock.includes(`'${id}'`) && !sampleBlock.includes(`${id}:`),
+    )
+    check(
+      `每个场景都有 mock 示例文件名（${scenarioIds.length} 个场景）`,
+      missing.length === 0,
+      `缺：${missing.join('、')}\n` +
+        `  → 预览页会显示「示例文件.txt」—— 与场景不符。\n` +
+        `  → 预览页的意义是「让人看到产品长什么样」，显示错文件 = 失去意义。`,
+    )
+  }
+
+  // ══════════════════════════════════════════════════════
   // §2 套件自身的元保证
   // ══════════════════════════════════════════════════════
   section('§2 套件自身的元保证')

@@ -1,0 +1,19 @@
+{
+  "type": "object",
+  "properties": {
+    "摘要": {
+      "type": "string",
+      "description": "这一部分的概要，两到四句话。写清楚这部分讲了什么、有哪些结论。"
+    },
+    "关键事实": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "description": "这一部分里的具体数字、日期、名称或结论。"
+      },
+      "description": "零到五条；这一部分没有具体事实就留空数组。"
+    }
+  },
+  "required": ["摘要"],
+  "additionalProperties": false
+}

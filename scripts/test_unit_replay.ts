@@ -185,7 +185,7 @@ async function main(): Promise<void> {
   section('§1 完整跑（基线：所有块都跑）')
   // ★ 抗模型波动（2B 偶尔编造名字 → 业务规则拦下 → 流程失败）
   let full = await run()
-  for (let attempt = 1; attempt <= 3 && !full.ok; attempt++) {
+  for (let attempt = 1; attempt <= 5 && !full.ok; attempt++) {
     console.log(`  · 基线第 ${attempt} 次重跑（模型波动）：${full.error?.slice(0, 90)}`)
     full = await run()
   }
@@ -302,11 +302,11 @@ async function main(): Promise<void> {
     //   → 业务规则 `no_invented_names` 拦下 → 重试仍失败 → 流程失败。
     //   → 那是**模型的能力边界**（第四十七轮实测：模型层 1 个误选），
     //     不是「按单元重跑」机制的问题。
-    //   → 本测试已内建 3 次重试；若仍失败，多半是引擎/资源问题。
+    //   → 本测试已内建 5 次重试；若仍失败，多半是引擎/资源问题。
     console.log(
       '  ⚠ 若失败项与「完整跑成功」相关 ——\n' +
         '    那是 2B 模型的**已知波动**（偶尔编造不存在的名字被业务规则拦下），\n' +
-        '    已内建 3 次重试；仍失败则检查引擎是否在跑。',
+        '    已内建 5 次重试；仍失败则检查引擎是否在跑。',
     )
   }
   console.log('─'.repeat(60))

@@ -1,0 +1,61 @@
+{
+  "type": "object",
+  "properties": {
+    "议题": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "标题": {
+            "type": "string",
+            "description": "这个议题的简短名称，如「上线时间」。"
+          },
+          "讨论了什么": {
+            "type": "string",
+            "description": "这一段讨论的要点，一到三句话。只写会上真的说过的。"
+          },
+          "结论": {
+            "type": "string",
+            "description": "会上定下来的结论。没有结论就填空字符串。"
+          }
+        },
+        "required": ["标题", "讨论了什么"],
+        "additionalProperties": false
+      },
+      "description": "两到六个议题，按讨论顺序排列。"
+    },
+    "行动项": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "负责人": {
+            "type": "string",
+            "description": "负责人的名字，必须是转写里出现过的名字。原文没说是谁就填空字符串。"
+          },
+          "要做什么": {
+            "type": "string",
+            "description": "具体要做的事，一句话，要能直接照着做。"
+          },
+          "什么时候之前": {
+            "type": "string",
+            "description": "截止时间，照原文写（如「下周三」「月底」）。原文没说就填空字符串。"
+          }
+        },
+        "required": ["负责人", "要做什么"],
+        "additionalProperties": false
+      },
+      "description": "会上定下来的待办，零到八条。没有待办就留空数组。"
+    },
+    "待确认": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "description": "会上没定清楚、需要后续确认的问题。"
+      },
+      "description": "零到五条。没有就留空数组。"
+    }
+  },
+  "required": ["议题", "行动项"],
+  "additionalProperties": false
+}

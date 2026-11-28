@@ -1,0 +1,27 @@
+{
+  "type": "object",
+  "properties": {
+    "总纲": {
+      "type": "string",
+      "description": "整篇内容的概要，三到五句话。写清楚这份文档主要讲了什么、结论是什么。"
+    },
+    "要点": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "description": "一个关键要点（必须能对应到某个部分）。"
+      },
+      "description": "五到十二条关键要点，按原文顺序排列。"
+    },
+    "提到的事实": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "description": "原文中出现的具体数字、日期、名称或结论。"
+      },
+      "description": "原文里真实出现的关键事实；三到八条。"
+    }
+  },
+  "required": ["总纲", "要点"],
+  "additionalProperties": false
+}
