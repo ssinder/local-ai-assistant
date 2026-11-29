@@ -244,6 +244,64 @@ export const splitInvoiceTool = async (args: Record<string, unknown>) => {
 | **不能与平台工具重名** | 否则场景可以起名叫 `read_file` 的工具，而离线校验按**名字**判定 → 冒充安全工具 |
 | **只能用 `ctx.io` 触达文件** | → 权限**自动**落在 Rust 的 `perms.check()` 之内（场景工具绕不过授权） |
 
+### ★★ 共享能力：`_shared/` 与引擎的公共模块（第三十七轮新增）
+
+★★★ **什么时候该共享，什么时候不该** —— 这是本项目最反复出现的判断：
+
+| 情况 | 该怎么办 | 例子 |
+|---|---|---|
+| **同一份语义写了好几遍** | ★ **收敛到一处** | 「数字必须原样保留」曾写了 5 遍，判据各不相同 |
+| **语义本身是场景特有的** | ★ **留在场景里** | 「邮件的落款长什么样」只有邮件场景知道 |
+| **同一类操作，不同场景判据不同** | ★ **共享底层，各选档位** | 数字校验的「严格 / 宽松 / 全校验」三档 |
+
+★ 判据一句话：**共享「事实」，不共享「判断」。**
+
+#### ① 引擎层的公共纯函数（可 import）
+
+`app/src/orchestrator/numbers.ts` 提供了**共享的数字规则库**：
+
+```typescript
+import {
+  extractNumbers,          // 提取数字（千分位规范化）
+  isMeaningfulNumber,      // 这个数字值得校验吗（严格档）
+  isLooseNumber,           // 小于 100 的整数 → 编号/月份/序号
+  findMissingNumbers,      // 输出**少了**原文哪些数字（防漏译/防改动）
+  findExtraNumbers,        // 输出**多了**原文哪些数字（防编造）
+  findExtraNumbersLoose,   // 同上，宽松档
+  findExtraNumbersLooseNumeric, // 同上 + 数值精确匹配
+  withThousands,           // 1280 → 1,280
+} from '../../../src/orchestrator/numbers.ts'
+```
+
+★ 场景工具是**动态 import 绝对路径**加载的 → 内部可以再 import 引擎层模块
+  （相对路径从 `scenarios/<id>/tools/` 出发是 `../../src/...`）。
+
+#### ② 业务规则里用注入的共享函数（不能 import）
+
+★★ **业务规则是用 `new Function` 编译的 → 它不能 import**（语言限制）。
+  → 共享函数必须**注入**到规则的作用域：
+
+```yaml
+businessRules:
+  - id: numbers_preserved
+    description: 原文里的数字必须出现在译文里
+    check: |
+      (value, ctx) => {
+        const chunk = ctx.upstream['chunk'];
+        if (!chunk) return null;
+        // ★★ findMissingNumbers 是**注入**进来的，直接调
+        const missing = findMissingNumbers(chunk['text'], value['译文']);
+        if (missing.length === 0) return null;
+        return '译文里少了这些数字：' + missing.join('、');
+      }
+```
+
+★★ **注入是自动的** —— 引擎从 `RULE_SCOPE` 生成解构列表，
+  所以你**加了新函数不需要改引擎**。
+
+★★ 守卫（第三十七轮）：**场景规则里不许再手写数字提取正则**
+  → 有人再写一份 → 契约套件立刻抓到。
+
 ### 场景工具拿到的 `ctx`
 
 ```typescript
@@ -342,7 +400,7 @@ capabilities:
 ★ 详细的说明默认**折叠** ——
   想要的用户能点开，不想看的人零视觉成本。
 
-### `inputs` 三种类型
+### `inputs` 五种类型
 
 ```yaml
 inputs:
@@ -353,11 +411,22 @@ inputs:
     accept: [".txt", ".md"]  # 接受的扩展名
     hint: 支持纯文本合同（.txt / .md）。
 
+  - name: files
+    type: files             # ★ 选**多个**文件（第三十六轮新增）
+    label: 票据文件
+    required: true
+    accept: [".txt", ".csv"]
+
   - name: target_role
     type: text              # 填文本
     label: 你想投什么岗位
     required: true
     placeholder: 例如：后端开发工程师
+
+  - name: out_dir
+    type: dir               # ★ 选**文件夹**（第三十六轮新增）
+    label: 结果保存到
+    required: true
 
   - name: mode
     type: enum              # 从固定选项里选
@@ -370,8 +439,19 @@ inputs:
         label: 均衡（推荐）
 ```
 
-★ **约定**：类型为 `file` 的字段就是**源文件** ——
-  产出物会写在这个文件所在目录的「输出」子目录里。
+★ **约定**：
+  - 类型为 `file` 的字段就是**源文件** ——
+    产出物会写在这个文件所在目录的「输出」子目录里。
+  - 类型为 `files` 的字段是**多个源文件** ——
+    产出物写在**第一个文件**所在目录的「输出」子目录里。
+  - ★★ **纯文本场景（没有文件）必须声明一个 `dir` 字段** ——
+    否则**跑不起来**（实测：`buildScenarioInputs` 原本「没有 file 字段就 return null」，
+    按钮都是灰的）。`dir` 就是「结果保存到哪」。
+
+★ **界面措辞的一致性**（第三十七轮加的守卫）：
+  文件类输入的 `label` 统一用「**XX文件**」（合同文件 / 简历文件 / 文档文件…）。
+  → 用户在场景之间切换时，同一个控件不该换三种叫法。
+  → 唯一的例外是**明确的内容类型**（如「会议转写」）。
 
 ---
 
