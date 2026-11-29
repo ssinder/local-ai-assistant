@@ -232,3 +232,75 @@ export function findExtraNumbersLooseNumeric(src: string, out: string): string[]
   }
   return extra
 }
+
+/**
+ * ★ 判断一个数字是否被**标注为推断值**
+ *
+ * ★★ 为什么需要（真机 e2e 抓到的真实误伤）：
+ *   表格分析场景，模型写「年收入约 15000」——
+ *   而 15000 是从表格数据**推断**出来的（月均 × 12），
+ *   表格里当然没有这个数。
+ *   → 原规则（只认「原文出现过的数字」）→ 判成「编造」→ **整个流程中止**。
+ *   → ★★ 而「分析」这个场景的**本质就是推断** ——
+ *     把推断判成编造，等于把这个场景的核心能力禁掉了。
+ *
+ * ★★ 解法：**要求推断的数字带限定词**（「约」「推算」「估计」…）
+ *   → 模型自己说明这是推断 → 规则放过
+ *   → 没标注的新数字 → 仍然拦（真正的编造）
+ *   → ★ 而且这让**用户也能看懂**：看到「约 15000」就知道这是推算的。
+ *
+ * ★ 判据：数字**前后 6 个字内**有推断限定词。
+ */
+const INFERENCE_HINTS = [
+  '约', '大约', '推算', '推估', '估计', '估算', '测算', '折算',
+  '折合', '年化', '月均', '日均', '左右', '上下', '预计', '预估',
+]
+
+export function isMarkedAsInference(text: string, num: string): boolean {
+  const s = String(text ?? '')
+  const n = String(num ?? '')
+  if (!s || !n) return false
+  let at = s.indexOf(n)
+  while (at >= 0) {
+    const before = s.slice(Math.max(0, at - 6), at)
+    const after = s.slice(at + n.length, at + n.length + 6)
+    if (
+      INFERENCE_HINTS.some((h) => before.includes(h) || after.includes(h))
+    ) {
+      return true
+    }
+    at = s.indexOf(n, at + 1)
+  }
+  return false
+}
+
+/**
+ * ★ 找出「输出里**多了**原文哪些数字」—— 宽松档 + **数值精确匹配** + **推断豁免**
+ *
+ * ★★ 与 `findExtraNumbersLooseNumeric` 的差别：
+ *   只多了一条 —— **被标注为推断的数字不算编造**。
+ *   （表格分析场景的核心能力就是推断，见 `isMarkedAsInference` 的注释）
+ */
+export function findExtraNumbersWithInference(src: string, out: string): string[] {
+  const s = String(src ?? '')
+  const o = String(out ?? '')
+  const extra: string[] = []
+
+  const srcNums = extractNumbers(s).map((n) => Number(n)).filter(Number.isFinite)
+
+  for (const n of extractNumbers(o)) {
+    const num = Number(n)
+    if (!Number.isFinite(num)) continue
+    // ★ 宽松档：小整数不校验
+    if (isLooseNumber(n)) continue
+    if (!isMeaningfulNumber(n)) continue
+    // ★ 在允许来源里（含千分位形态）
+    if (s.includes(n) || s.includes(withThousands(n))) continue
+    // ★ 数值精确匹配（`1280.00` vs `1280`）
+    if (srcNums.some((sn) => Math.abs(sn - num) < 1e-9)) continue
+    // ★★ 推断豁免：模型自己标了「约」「推算」→ 放过
+    if (isMarkedAsInference(o, n)) continue
+    if (extra.indexOf(n) < 0) extra.push(n)
+  }
+  return extra
+}

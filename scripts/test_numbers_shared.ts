@@ -23,6 +23,8 @@ import {
   findExtraNumbersLoose,
   findExtraNumbersLooseNumeric,
   isLooseNumber,
+  isMarkedAsInference,
+  findExtraNumbersWithInference,
   withThousands,
 } from '../app/src/orchestrator/numbers.ts'
 
@@ -292,6 +294,34 @@ function main(): void {
       '★ 数值精确匹配：1280 vs 9999 **要报*',
       findExtraNumbersLooseNumeric('金额 1280.00 元', '金额 9999 元').length === 1,
     )
+  }
+
+  section('§3.6 推断豁免（第三十八轮）')
+  {
+    // ★★ 真机 e2e 抓到的真实误伤：
+    //   表格分析场景，模型写「年收入约 15000」——
+    //   而 15000 是从表格**推断**出来的（月均 × 12），表格里当然没有
+    //   → 原规则判成「编造」→ **整个流程中止**
+    //   → ★★ 而「分析」的本质就是推断 → 等于禁掉了这个场景的核心能力
+    const table = '地区,销售额\n华东,15000\n华南,8000'
+    const withHedge = '华东销售额最高，达到 15000 元；按月均推算，年收入约 240000 元'
+    const withoutHedge = '华东销售额最高，达到 15000 元；年收入 240000 元'
+
+    check(
+      '★★ 标注了「约」的推断数字**不该**被当成编造',
+      findExtraNumbersWithInference(table, withHedge).length === 0,
+      `实际 ${JSON.stringify(findExtraNumbersWithInference(table, withHedge))}`,
+    )
+    check(
+      '★★ 没标注的新数字**仍要报**（真正的编造）',
+      findExtraNumbersWithInference(table, withoutHedge).length === 1,
+      `实际 ${JSON.stringify(findExtraNumbersWithInference(table, withoutHedge))}`,
+    )
+    check('★ 识别「约」', isMarkedAsInference('年收入约 240000 元', '240000'))
+    check('★ 识别「推算」', isMarkedAsInference('按月均推算得 240000', '240000'))
+    check('★ 识别「预计」', isMarkedAsInference('预计达到 240000', '240000'))
+    check('★ 没有限定词则不算推断', !isMarkedAsInference('年收入 240000 元', '240000'))
+    check('★ 原文有的数字不算推断（它不需要标注）', !isMarkedAsInference('金额 15000', '15000'))
   }
 
   section('§4 判决性实验')

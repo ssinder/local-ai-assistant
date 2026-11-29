@@ -58,7 +58,7 @@
     "test:e2e:paper": "node --experimental-strip-types ../scripts/e2e_paper.ts",
     "test:e2e:preview": "node --experimental-strip-types ../scripts/e2e_output_preview.ts",
     "test:e2e:usage-scenarios": "node --experimental-strip-types ../scripts/e2e_usage_scenarios.ts",
-    "test:e2e:all": "npm run test:e2e && npm run test:e2e:negative && npm run test:e2e:contract && npm run test:e2e:contract:negative && npm run test:e2e:paper && npm run test:e2e:preview && npm run test:e2e:usage-scenarios && npm run test:e2e:translate && npm run test:e2e:acceptance",
+    "test:e2e:all": "npm run test:e2e && npm run test:e2e:negative && npm run test:e2e:contract && npm run test:e2e:contract:negative && npm run test:e2e:paper && npm run test:e2e:preview && npm run test:e2e:usage-scenarios && npm run test:e2e:translate && npm run test:e2e:acceptance && npm run test:e2e:code-explain && npm run test:e2e:csv && npm run test:e2e:table-analyze && npm run test:e2e:pdf && npm run test:e2e:summarize && npm run test:e2e:meeting-notes && npm run test:e2e:email-polish && npm run test:e2e:invoice-booking",
     "test:e2e:ceiling": "node --experimental-strip-types ../scripts/e2e_tier_ceiling_usage.ts",
     "probe:stability": "node --experimental-strip-types ../scripts/probe_contract_stability.ts",
     "typecheck": "node --experimental-strip-types ../scripts/typecheck.ts",
@@ -89,7 +89,15 @@
     "test:meeting-notes": "node --experimental-strip-types ../scripts/test_meeting_notes_scenario.ts",
     "test:email-polish": "node --experimental-strip-types ../scripts/test_email_polish_scenario.ts",
     "test:invoice-booking": "node --experimental-strip-types ../scripts/test_invoice_booking_scenario.ts",
-    "test:numbers-shared": "node --experimental-strip-types ../scripts/test_numbers_shared.ts"
+    "test:numbers-shared": "node --experimental-strip-types ../scripts/test_numbers_shared.ts",
+    "test:e2e:csv": "node --experimental-strip-types ../scripts/e2e_csv_read.ts",
+    "test:e2e:table-analyze": "node --experimental-strip-types ../scripts/e2e_table_analyze.ts",
+    "test:e2e:pdf": "node --experimental-strip-types ../scripts/e2e_pdf_read.ts",
+    "test:e2e:summarize": "node --experimental-strip-types ../scripts/e2e_summarize.ts",
+    "test:e2e:meeting-notes": "node --experimental-strip-types ../scripts/e2e_meeting_notes.ts",
+    "test:e2e:email-polish": "node --experimental-strip-types ../scripts/e2e_email_polish.ts",
+    "test:e2e:invoice-booking": "node --experimental-strip-types ../scripts/e2e_invoice_booking.ts",
+    "test:e2e:code-explain": "node --experimental-strip-types ../scripts/e2e_code_explain.ts"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.12.4",

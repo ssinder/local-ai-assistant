@@ -251,6 +251,7 @@ async function main(): Promise<void> {
     //   → 一次性把「错误 + 产出 + 事件」摊开，下次一眼看出根因。
     if (!r.ok) {
       console.log('  ── 诊断 ──')
+      console.log('  错误全文:', r.error?.slice(0, 600))
       console.log(`  错误: ${r.error}`)
       console.log(`  已执行: ${r.executed.join('、')}`)
       console.log(`  产出长度: ${r.outText.length}`)

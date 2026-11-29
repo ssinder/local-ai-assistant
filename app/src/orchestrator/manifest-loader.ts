@@ -253,6 +253,10 @@ const RULE_SCOPE: Record<string, unknown> = {
   isLooseNumber: numbersModule.isLooseNumber,
   findExtraNumbersLoose: numbersModule.findExtraNumbersLoose,
   findExtraNumbersLooseNumeric: numbersModule.findExtraNumbersLooseNumeric,
+  // ★★ 推断豁免（第三十八轮）：模型自己标了「约」「推算」的数字**不算编造**
+  //   → 表格分析场景的核心能力就是推断，把推断判成编造 = 禁掉这个场景
+  isMarkedAsInference: numbersModule.isMarkedAsInference,
+  findExtraNumbersWithInference: numbersModule.findExtraNumbersWithInference,
 }
 
 export function compileRule(ruleId: string, src: string): CompiledRule {

@@ -261,6 +261,39 @@ npm run test:e2e:all
 > curl -s http://127.0.0.1:8399/health   # → {"status":"ok"}
 > ```
 
+### 2.3.1 ★ e2e 脚本清单（12 个）
+
+| 脚本 | 验什么 | 关键断言 |
+|---|---|---|
+| `e2e_resume.ts` | 简历改写全链路 | 产出结构完整、目标岗位真的被用上 |
+| `e2e_contract.ts` | 合同审阅全链路 | **规则命中项照抄原文**（模型无权改写）｜★ PDF 与 txt 两条路径检出**相同数量**风险 |
+| `e2e_paper.ts` | 论文润色 + 溯源报告 | 每处改动都能解释、Word 回写稿保留原格式 |
+| `e2e_translate.ts` | 逐段翻译 + 对照表 | 数字原样保留、**没被照抄的中文** |
+| `e2e_code_explain.ts` | 代码逐块解释 | 护栏下沉机制真的生效（`guard: none` vs 无 guard） |
+| `e2e_csv_read.ts` | CSV 读取 | 引号内的逗号不错位、**GBK 编码**不乱码 |
+| `e2e_table_analyze.ts` | 表格分析 | **程序算的统计精确**、业务规则拦下编造的数字 |
+| `e2e_pdf_read.ts` | PDF 读取 | 关键词能识别（**康熙部首已修复**）、**无文本层明确拒绝** |
+| `e2e_summarize.ts` | 长文摘要 | **分级合并**真的变短、每部分都被覆盖 |
+| `e2e_meeting_notes.ts` | 会议纪要 | **行动项结构完整**、负责人**必须在转写里出现过** |
+| `e2e_email_polish.ts` | 邮件润色 | 称呼/结尾/落款**各只出现一次**、数字没被改 |
+| `e2e_invoice_booking.ts` | 票据录入（多文件） | **每张金额精确**、总额程序算、**税号没被当金额** |
+
+```bash
+# 单跑一个
+cd "$PROJECT_ROOT/app"
+node --experimental-strip-types ../scripts/e2e_summarize.ts
+
+# 全跑
+npm run test:e2e:all
+```
+
+★ **每个场景另有一个纯逻辑测试**（不需要引擎）：
+
+```bash
+npm run test:scenario-contracts   # ★ 遍历所有场景包的契约套件（O(1) 成本）
+npm run test:numbers-shared       # 共享数字规则库的等价性
+```
+
 ### 2.4 单项速查
 
 | 想验什么 | 命令 |
