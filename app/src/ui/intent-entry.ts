@@ -64,7 +64,21 @@ export interface IntentCandidateView {
   description: string
   /** 命中的词（让用户看懂「为什么推荐它」） */
   matched: string[]
+  /**
+   * ★★★ 是否是「通用处理」这个**特殊候选**（第五十一轮新增）
+   *
+   * ★★ 为什么需要单独标记：
+   *   通用入口**不是一个场景**，它没有 tab、没有 manifest、
+   *   也没有对应的输入表单 —— 它是「**没有场景匹配时的兜底**」。
+   *   → 若不标记，界面层无法区分「点这个是切场景」与
+   *     「点这个是走通用规划」→ 两条完全不同的执行路径。
+   *   → 混淆的后果：点错路径 → 用户等了几十秒得到一个不相关的结果。
+   */
+  isGeneral?: boolean
 }
+
+/** ★★★ 通用入口的候选 id（第五十一轮新增）★★★★★ */
+export const GENERAL_ENTRY_ID = '__general__'
 
 /**
  * ★★ 意图入口的默认文案
@@ -159,12 +173,25 @@ export function buildIntentEntryView(
   //     ① 未命中时**列出全部可用场景**（让用户能转向，而不是面对空白）
   //     ② 文案说「现在能做的有这几个」而不是「没找到」
   //        → **转向**而不是否定。
-  const allScenarios = scenarios.slice(0, 6).map((s) => ({
+  //
+  // ★★★★★ 第五十一轮：末尾追加「通用处理」★★★★★
+  //   → 当**没有任何场景匹配**时，这是最后一条路：
+  //     让模型自己决定调哪个工具（受限工具集 + 按档位给自由度）。
+  //   → 放在**最后**：垂直场景永远优先（它们更可靠、产出更结构化）。
+  //   → 用 `isGeneral` 标记，让界面层能走**不同的执行路径**。
+  const allScenarios: IntentCandidateView[] = scenarios.slice(0, 6).map((s) => ({
     scenarioId: s.id,
     label: s.label,
     description: s.description,
     matched: [] as string[],
   }))
+  allScenarios.push({
+    scenarioId: GENERAL_ENTRY_ID,
+    label: '通用处理',
+    description: '让模型自己决定怎么处理（能做的事少一些，但更灵活）',
+    matched: [],
+    isGeneral: true,
+  })
   return {
     ...base,
     status: 'no-match',

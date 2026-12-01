@@ -86,6 +86,7 @@ import {
   buildIntentEntryView,
   type IntentCandidateView,
 } from './ui/intent-entry.ts'
+import { runPlannerEntry } from './orchestrator/planner-bridge.ts'
 import {
   SessionManager,
   projectionFromDecl,
@@ -2058,9 +2059,106 @@ function buildIntentCandidateEl(c: IntentCandidateView): HTMLElement {
   }
 
   btn.addEventListener('click', () => {
+    // ★★★★★ 第五十一轮：通用处理走**另一条执行路径** ★★★★★
+    //
+    //   ★★★ 为什么要分开：
+    //     「通用处理」**不是场景** —— 它没有 manifest、没有 tab、没有输入表单。
+    //     → 若当成场景切过去，会切到一个不存在的场景 id，
+    //       然后用户看到「场景加载失败」—— 极糟。
+    //     → 正确做法：走 `runGeneralEntry()`，用**刚才输入的那句话**作为请求。
+    if (c.isGeneral) {
+      void runGeneralEntry()
+      return
+    }
     applyRoutedScenario(c.scenarioId)
   })
   return btn
+}
+
+/**
+ * ★★★★★ 通用入口的执行（第五十一轮新增）★★★★★
+ *
+ * ★★★ 定位：**「没有场景匹配」时的兜底**，不是「对话优先」的替代。
+ *   - 垂直场景永远优先（更可靠、产出更结构化）
+ *   - 只有当用户明确点了「通用处理」，才走这条路
+ *   → 判据：**路由错比路由失败严重得多**（本项目一贯纪律）
+ *
+ * ★★★ 关键：这条路径**复用同一个宿主能力**（Rust IO / transport / 权限），
+ *   不新增任何绕过授权的通道。
+ */
+async function runGeneralEntry(): Promise<void> {
+  const inputEl = document.querySelector<HTMLInputElement>('#intent-input')
+  const text = (inputEl?.value ?? '').trim()
+  if (!text) {
+    showMessage('先说说想做什么。', 'info')
+    return
+  }
+
+  const resultBox = document.querySelector<HTMLElement>('#scenario-result')
+  if (resultBox) resultBox.innerHTML = ''
+
+  showMessage('正在用通用方式处理…', 'info')
+
+  try {
+    const ep = await invoke<{ baseUrl: string; apiKey: string; port: number }>('engine_status')
+    // ★ 档位跟随自动配置的结论（与 runScenario 同一来源）
+    const tier = tierToModelTier(state.auto?.selection.tier)
+    // ★ 已授权目录 —— 与 runScenario 同一来源（Rust 侧返回）
+    const granted = await invoke<string[]>('granted_directories')
+
+    const res = await runPlannerEntry({
+      userRequest: text,
+      invoke,
+      endpoint: ep,
+      grantedPaths: granted,
+      modelTier: tier,
+      onProgress: (msg, detail) => {
+        showMessage(detail ? `${msg} —— ${detail}` : msg, 'info')
+      },
+    })
+
+    if (resultBox) {
+      resultBox.innerHTML = renderGeneralResult(res)
+    }
+    if (!res.ok) {
+      showMessage(res.error?.message ?? '通用处理没完成', 'error')
+    }
+  } catch (e) {
+    const err = e as Error & { errorCode?: string }
+    showMessage(err.message ?? '通用处理失败', 'error')
+  }
+}
+
+/** ★ 通用入口的结果渲染 */
+function renderGeneralResult(res: RunResult): string {
+  const esc = (s: string): string =>
+    s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+
+  if (!res.ok) {
+    return `<div class="card" style="margin:0">
+      <h2>没能完成</h2>
+      <p style="color:var(--text-2);font-size:13px">${esc(res.error?.message ?? '未知错误')}</p>
+    </div>`
+  }
+
+  const answer = String(res.finalValue ?? '')
+  const steps = res.steps
+    .map(
+      (s) => `<li style="margin:4px 0">
+        <b>${esc(s.stepId)}</b>
+        <span style="color:var(--text-2)">${esc(String(s.value ?? '').slice(0, 300))}</span>
+      </li>`,
+    )
+    .join('')
+
+  return `<div class="card" style="margin:0">
+    <h2>✓ 处理完成</h2>
+    <div style="white-space:pre-wrap;font-size:14px;line-height:1.7;margin:10px 0">${esc(answer)}</div>
+    ${steps ? `<details style="margin-top:10px">
+      <summary style="cursor:pointer;font-size:13px;color:var(--text-2)">它做了这些（${res.steps.length} 步）</summary>
+      <ul style="font-size:13px">${steps}</ul>
+    </details>` : ''}
+  </div>`
 }
 
 /**
