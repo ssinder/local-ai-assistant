@@ -270,58 +270,58 @@ fn when_models_exist_but_cannot_run_the_message_must_not_say_no_gguf() {
     //   → 但文件**明明在磁盘上** → **报错与事实相反**
     //   → 用户会重新下载一个**同样跑不动**的模型
     //
-    // ★★ 判据：**失败提示必须说真实原因**
-    //   → `rejected` 里已经算出了每个模型被拒的原因 → 直接用
+    // ★★★ 为什么这里直接用选型器（而不是 autoconfigure）★★★
+    //   `autoconfigure` 用的是**真实机器的**可用内存
+    //   → 而 `memory_pressure -Q` 的读数会波动（本机实测 8GB~24GB）
+    //   → ★★ 用它写测试 = **测试结果依赖当时的机器状态**
+    //     （实测：第一次跑通过、第二次跑失败 —— 16B 模型有时能跑有时不能）
+    //   → ★ 判据：**测试必须确定**，不能依赖机器当下的状态
+    //   → 所以直接构造 `DeviceProfile`（内存/后端都写死）→ 结果唯一
+    use crate::autopilot::{DeviceProfile, Selector};
+    use crate::hw::Backend;
 
-    let dir = std::env::temp_dir().join(format!("wb-reason-test-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    // ★ 一个**很大**的模型（16B 级）→ 在小内存机器上必然超档位门槛
-    let f = dir.join("qwen3.5-16b-q4km.gguf");
-    let f2 = std::fs::File::create(&f).unwrap();
-    f2.set_len(12_000_000_000).unwrap();
-    drop(f2);
+    // ★ 一个「内存很小 + 后端不可用」的设备画像 → 任何模型都过不了硬门槛
+    let device = DeviceProfile {
+        total_memory_gb: 8,
+        available_memory_gb: 2,
+        cpu_cores: 4,
+        free_disk_gb: 100,
+        backend: Backend::Cpu,
+        backend_usable: false, // ★ 后端不可用 → 硬门槛拦下所有候选
+    };
 
-    let r = crate::commands::autoconfigure(dir.to_string_lossy().to_string());
-    match r {
-        Ok(res) => {
-            let msg = &res.selection.blocked_reason;
-            println!("阻塞提示：{}", msg);
-            assert!(
-                !msg.contains("没有 .gguf 文件"),
-                "文件夹里明明有 .gguf，却报「没有 .gguf 文件」—— 报错与事实相反：{}",
-                msg
-            );
-            // ★ 应该说清楚**真实原因**并给出可操作建议
-            //   → 判据不能写死某个词（「跑不动」/「更小的模型」）
-            //   → 而应判「**有没有说清楚为什么**」
-            //   → 实测这条路径给出的是「内存不足：需要约 14.5GB 可用内存，
-            //     当前只有 8GB → 请关闭其他占内存的程序」
-            //     → **真实原因 + 可操作解法** ✓
-            let says_why = msg.contains("内存不足")
-                || msg.contains("磁盘")
-                || msg.contains("档")
-                || msg.contains("跑不动");
-            assert!(
-                says_why,
-                "提示应说明真实原因（内存/磁盘/档位），实际：{}",
-                msg
-            );
-            // ★★ 还要**有解法**（不是只说「不行」）
-            let says_how = msg.contains("→");
-            assert!(says_how, "提示应给出可操作的下一步，实际：{}", msg);
-        }
-        Err(e) => {
-            // ★ 报错也算失败形态之一，但文案必须说真实原因
-            assert!(
-                !e.contains("没有 .gguf 文件"),
-                "报错文案与事实相反：{}",
-                e
-            );
-            println!("（以 Err 形式返回）：{}", e);
-        }
-    }
-    let _ = std::fs::remove_dir_all(&dir);
+    // ★ 文件夹里**确实有** .gguf
+    let available: Vec<(String, u64)> = vec![("qwen3.5-4b-q4km.gguf".to_string(), 2_747_000_000)];
+
+    let sel = Selector::new(&available, device).select();
+    let msg = &sel.blocked_reason;
+    println!("阻塞提示：{}", msg);
+
+    // ★★ 核心断言：**不能说「没有 .gguf 文件」**（与事实相反）
+    assert!(
+        !msg.contains("没有 .gguf 文件"),
+        "文件夹里明明有 .gguf，却报「没有 .gguf 文件」—— 报错与事实相反：{}",
+        msg
+    );
+
+    // ★ 应该说清楚**真实原因**
+    let says_why = msg.contains("内存不足")
+        || msg.contains("磁盘")
+        || msg.contains("档")
+        || msg.contains("跑不动")
+        || msg.contains("后端");
+    assert!(
+        says_why,
+        "提示应说明真实原因（内存/磁盘/档位/后端），实际：{}",
+        msg
+    );
+
+    // ★ 还要**有解法**（不是只说「不行」）
+    assert!(
+        msg.contains("→"),
+        "提示应给出可操作的下一步，实际：{}",
+        msg
+    );
 }
 
 #[test]
