@@ -43,6 +43,18 @@ jobs:
         working-directory: app
         run: npm run build
 
+  # ★ 版本号一致性 —— 独立成一个 job，失败信息更直白
+  #   （放进 test job 的话，会淹没在几十段测试输出里）
+  version:
+    name: 版本号单一真相源
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # ★ 根目录 VERSION 是唯一真相源 → 三处配置必须与它一致
+      - name: 检查版本号一致性
+        run: python3 scripts/sync_version.py --check
+
   rust:
     name: Rust 测试（162 项）
     runs-on: ${{ matrix.os }}

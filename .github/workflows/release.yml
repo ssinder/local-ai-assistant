@@ -1,0 +1,177 @@
+name: Release
+
+# ★★★ 触发条件 ★★★
+#   推 tag（vX.Y.Z）→ 构建安装包 → 挂到 GitHub Release
+#   推 main → 只跑「版本号一致性」检查（不构建）
+#
+# ★★★ 为什么版本号检查要单独跑一个 job ★★★
+#   tag 是用户拿到的安装包上的版本号。
+#   如果 tag 与 app/src-tauri/tauri.conf.json 不一致
+#   → 用户装的软件显示的版本跟仓库对不上 → **发补丁时找不到对应代码**。
+#   → 这个检查**必须在构建之前**做，不能等到发布后才发现。
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '要构建的 tag（如 v0.1.0）'
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  # ── 发布前校验：tag ↔ VERSION ↔ 三处配置必须一致 ──
+  verify:
+    name: 校验 tag 与版本号一致
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 读 tag
+        id: tag
+        run: |
+          TAG="${GITHUB_REF#refs/tags/}"
+          if [ -z "$TAG" ]; then TAG="${{ github.event.inputs.tag }}"; fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "检测到 tag：$TAG"
+
+      - name: tag 格式必须为 vX.Y.Z
+        run: |
+          TAG="${{ steps.tag.outputs.tag }}"
+          if ! echo "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::tag 格式不合法：$TAG —— 必须是 vX.Y.Z"
+            exit 1
+          fi
+
+      - name: tag 必须与 VERSION 文件一致
+        run: |
+          TAG="${{ steps.tag.outputs.tag }}"
+          FILE=$(cat VERSION | tr -d '[:space:]')
+          if [ "v$FILE" != "$TAG" ]; then
+            echo "::error::tag ($TAG) 与 VERSION 文件 ($FILE) 不一致"
+            echo "→ 请先改 VERSION 再打 tag，或改 VERSION 后重新打 tag"
+            exit 1
+          fi
+
+      - name: 三处配置必须与 VERSION 一致
+        run: python3 scripts/sync_version.py --check
+
+  # ── 构建：macOS (Apple Silicon + Intel) + Windows ──
+  build:
+    name: 构建 ${{ matrix.label }}
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            label: macOS (Apple Silicon)
+            args: '--target aarch64-apple-darwin'
+          - os: macos-latest
+            label: macOS (Intel)
+            args: '--target x86_64-apple-darwin'
+          - os: windows-latest
+            label: Windows (x64)
+            args: '--target x86_64-pc-windows-msvc'
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      # ★ Rust 工具链 —— Tauri 2 需要 1.77+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.77'
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app/src-tauri
+
+      # ★ Linux 上 Tauri 需要 WebKit 系统库（这里只构建 mac/win，但保持一致）
+      - name: 安装 Linux 系统依赖
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential pkg-config libssl-dev
+
+      - name: 安装前端依赖
+        working-directory: app
+        run: npm ci
+
+      # ★★★ 运行时二进制（llama-server）不进版本库（约 40MB）★★★
+      #   → 构建前必须先准备好，否则安装包里没有推理引擎 = 装完不能跑。
+      #
+      # ★ 后端按平台自动选（脚本内 DEFAULT_BACKEND）：
+      #   macOS → metal｜Windows → vulkan（含核显）｜Linux → cpu
+      #   → 界面显示的后端与实际下载的产物**一致**。
+      - name: 准备 llama-server 运行时二进制
+        working-directory: app
+        run: python3 ../scripts/setup_sidecar_binaries.py --from-release b12038
+
+      - name: 校验运行时二进制齐全
+        working-directory: app
+        run: python3 ../scripts/setup_sidecar_binaries.py --check-only
+
+      - name: 构建 Tauri 应用
+        working-directory: app
+        run: npx tauri build ${{ matrix.args }}
+
+      - name: 收集产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-${{ matrix.os }}-${{ matrix.args }}
+          path: |
+            app/src-tauri/target/*/release/bundle/dmg/*.dmg
+            app/src-tauri/target/*/release/bundle/macos/*.app.tar.gz
+            app/src-tauri/target/*/release/bundle/nsis/*.exe
+          if-no-files-found: error
+          retention-days: 14
+
+  # ── 发布：把产物挂到 GitHub Release ──
+  publish:
+    name: 发布到 GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 下载全部产物
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: 列出产物
+        run: |
+          ls -la artifacts/
+          find artifacts -type f \( -name '*.dmg' -o -name '*.exe' -o -name '*.tar.gz' \) | head -20
+
+      - name: 创建 Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          name: ${{ github.event.inputs.tag || github.ref_name }}
+          draft: true
+          generate_release_notes: true
+          files: artifacts/*
+
+      - name: 提醒：Release 处于 draft 状态，需人工确认后发布
+        run: |
+          echo "::notice::Release 已创建为 **draft** 状态。"
+          echo "→ 请到 GitHub 仓库的 Releases 页面确认产物无误后点 Publish。"
+          echo "→ 之所以默认 draft：自动发布出去的安装包如果坏掉，"
+          echo "   撤回需要用户重新下载（他们已经拿到链接了）。"

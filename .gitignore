@@ -187,3 +187,8 @@ app/.tmp-preview-dist/
 #   → 不是产品的一部分（产品自带 `app/scenarios/_demo-invoice/` 做演示），
 #     且每次内容可能不同 → 不入版本库。
 试用文件/
+
+# ★ 演示 GIF 的**中间帧**（录制产物，不入库）
+#   —— `screenshots/demo.gif` 是最终产物，**要入库**（README 要引用它）。
+#   —— `_frames_demo/` 只是合成前的原始帧，体积大且可随时重建 → 不入库。
+screenshots/_frames_*/

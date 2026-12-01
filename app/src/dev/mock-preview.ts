@@ -337,21 +337,68 @@ function renderUsage(): void {
     </div>`
 }
 
-function renderAll(): void {
-  renderPrivacyBoundary()
+/**
+ * ★★★★★ 第五十一轮：mock 走**产品的状态机**，不再一次全渲染 ★★★★★
+ *
+ * ═══════════════════════════════════════════════════════════════════
+ * 【这个文件解决什么问题】
+ * ═══════════════════════════════════════════════════════════════════
+ *
+ * ★★★ 原先的 mock 一上来就把 5 张卡片全部 `display: block`：
+ *   → 首屏看起来像「所有功能都摆好了」
+ *   → 但**产品的真实首屏只有一张「检测我的电脑并自动配置」卡片**
+ *   → 预览页与产品**在状态机上不一致** → 预览页失真。
+ *
+ * ★★★ 为什么这不只是「预览页不够好看」：
+ *   预览页是**唯一**能让外部人看到产品的窗口（没有桌面端也能看）。
+ *   如果它展示的是一个「所有卡片都在」的版本，
+ *   看到的人会以为真实产品也是这样的 → **预览页在骗人**。
+ *
+ * ★★★ 修法：mock 复用产品 `main.ts` 的**同一套阶段推进语义**：
+ *   阶段 0：只有「检测我的电脑并自动配置」
+ *   阶段 1：点它 → 硬件卡片 + 模型卡片
+ *   阶段 2：点「开始使用」→ 场景区
+ *   阶段 3：跑完 → 用量统计
+ *   → **每个阶段都有真实的状态过渡** → 录出来的演示才有「软件在推进」的感觉。
+ *
+ * ★★ 这也让 GIF 录制有意义：原来 mock 一次全渲染 → 首帧就到底 → GIF 没内容。
+ */
+function showCard(id: string): void {
+  const el = document.getElementById(id)
+  if (el) el.style.display = 'block'
+}
+
+/** ★ 推进到「配置完成」阶段：硬件 + 模型 + 可开始 */
+function stageConfigured(): void {
   renderHw()
   renderModelList()
-  renderUsage()
-
-  for (const id of ['card-hw', 'card-model', 'card-start', 'card-scenario', 'card-usage']) {
-    const el = document.getElementById(id)
-    if (el) el.style.display = 'block'
-  }
-  // ★ 第四十八轮：「开始使用」按钮也要启用 ——
-  //   它在 index.html 里是 `disabled`（因为产品里要等模型选好），
-  //   而 mock 已经渲染了「已选模型」卡片 → 语义上就是「可以开始」。
+  showCard('card-hw')
+  showCard('card-model')
+  // ★ 「开始使用」按钮启用 —— 产品里它要等模型选好，
+  //   而 mock 到这一步已经渲染了「已选模型」卡片 → 语义上就是「可以开始」。
   const startBtn = document.getElementById('btn-start') as HTMLButtonElement | null
   if (startBtn) startBtn.disabled = false
+}
+
+/** ★ 推进到「可用」阶段：场景区出来 */
+function stageReady(): void {
+  showCard('card-start')
+  showCard('card-scenario')
+}
+
+/** ★ 推进到「跑完」阶段：用量统计 */
+function stageDone(): void {
+  renderUsage()
+  showCard('card-usage')
+}
+
+function renderAll(): void {
+  // ★ 隐私边界表是**首屏就摊开**的（产品承诺不藏起来）→ 一直显示
+  renderPrivacyBoundary()
+
+  // ★★★ 阶段 0：只显示首屏卡片 ★★★
+  //   其余卡片按状态机在后续阶段逐个出现（见 stageConfigured / stageReady / stageDone）
+
   // ★★★ 第四十二轮：mock 也走**声明驱动**的渲染 ★★★
   //
   //   ★★★ 为什么 mock 也要跟着改：
@@ -360,6 +407,42 @@ function renderAll(): void {
   //     **两者会慢慢分叉** → 预览页看到的就不再是产品的样子。
   //   → mock 与产品共用 `scenario-view.ts` / `scenario-render.ts`。
   void renderMockScenarios()
+
+  // ── 绑定「检测我的电脑并自动配置」→ 阶段 1 ──
+  const btnAuto = document.getElementById('btn-auto')
+  if (btnAuto) {
+    btnAuto.addEventListener('click', () => {
+      stageConfigured()
+    })
+  }
+
+  // ── 绑定「开始使用」→ 阶段 2 ──
+  const btnStart = document.getElementById('btn-start')
+  if (btnStart) {
+    btnStart.addEventListener('click', () => {
+      stageReady()
+    })
+  }
+
+  // ── 绑定「开始运行场景」→ 阶段 3（模拟一次完成） ──
+  const btnRun = document.getElementById('btn-run-scenario')
+  if (btnRun) {
+    btnRun.addEventListener('click', () => {
+      // ★ mock 不真跑模型（预览页没有引擎），但**状态机要走完** ——
+      //   否则用户看到「跑完了但什么都没变」→ 与真实产品的行为不一致。
+      const result = document.getElementById('scenario-result')
+      if (result) {
+        result.innerHTML = `
+          <div class="card" style="margin:0">
+            <h2>✓ 审查完成，结果已保存到：</h2>
+            <p style="color:var(--text-2);font-size:13px;margin:0 0 10px">
+              这是<b>界面预览</b>，数据为模拟值。真实运行时这里会显示按条款逐条的风险清单。
+            </p>
+          </div>`
+      }
+      stageDone()
+    })
+  }
 }
 
 /**
