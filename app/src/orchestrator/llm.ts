@@ -444,7 +444,7 @@ export class LLMClient {
         //     改了也没用（真正该调的是步骤的 maxTokens 或内容长度）。
         //   → 这正是第九轮 R19「注释/文档描述了不存在的机制」的变种：
         //     **报错信息描述了一个不存在的机制**。
-        const effective = opts.maxTokens ?? tierDefaults.maxTokens
+        const effective = opts.maxTokens ?? TIER_DEFAULTS[this.opts.modelTier].maxTokens
         const source = opts.maxTokens !== undefined ? '场景步骤配置' : `${this.opts.modelTier} 档默认`
         result.error =
           `输出被截断（${source} max_tokens=${effective} 不够）。` +

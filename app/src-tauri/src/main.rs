@@ -28,6 +28,11 @@ fn main() {
             local_ai_assistant_lib::commands::revoke_directory,
             local_ai_assistant_lib::commands::granted_directories,
             local_ai_assistant_lib::commands::pick_directory,
+            // ★★★ 记住「上次选的模型目录」（第三十九轮新增）
+            //   → 之前 modelDir 只在内存 → **每次启动 App 都要重选一遍**
+            //   → 只存路径字符串（用户的选择，不是用户的内容）
+            local_ai_assistant_lib::commands::recall_model_dir,
+            local_ai_assistant_lib::commands::remember_model_dir,
             // ★★ 选单个文件（第十九轮新增）—— 场景执行要用
             local_ai_assistant_lib::commands::pick_file,
             // ★ 第三十五轮：多选文件（票据录入场景）

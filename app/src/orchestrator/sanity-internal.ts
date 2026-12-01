@@ -19,10 +19,10 @@ export function effectiveLength(v: unknown): number {
   }
   if (typeof v === 'number' || typeof v === 'boolean') return 1
   if (Array.isArray(v)) {
-    return v.reduce((sum, item) => sum + effectiveLength(item), 0)
+    return v.reduce<number>((sum, item) => sum + effectiveLength(item), 0)
   }
   if (typeof v === 'object') {
-    return Object.values(v as Record<string, unknown>).reduce(
+    return Object.values(v as Record<string, unknown>).reduce<number>(
       (sum, item) => sum + effectiveLength(item),
       0,
     )

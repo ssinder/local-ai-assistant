@@ -366,10 +366,95 @@ export function extractPrefillHints(
             break
           }
         }
+      } else if (decl.type === 'text') {
+        // ★★★★ 第三十八轮：补上 text 类型的预填 ★★★★
+        //
+        // ★★★ 为什么（这是「注释描述了一个不存在的机制」）★★★
+        //   上面的注释明确承诺：
+        //     「text 输入 → 只有当输入里有明显的『X：Y』或『投X』结构时才抽」
+        //   但实现**只处理 enum** → text 从来没被抽过
+        //   → `resume-rewrite` 的 `target_role`（text 类型）**永远预填不了**
+        //   → 用户说「帮我把简历改一下，投后端开发工程师」
+        //     → 「目标岗位」这个输入**完全可以抽出来** → 少点一次
+        //   → ★★ 而「注释里写了、代码里没有」= **空承诺**
+        //     （比没有这个功能更糟：读者以为有）
+        //
+        // ★★★ 判据（保守优先，宁可少抽不要抽错）★★★
+        //   只在两种**明确结构**下抽：
+        //     ① 「目标岗位：后端开发」—— 冒号式（键名匹配字段 label）
+        //     ② 「投后端开发工程师」—— 「投X」式（仅当字段名含「岗位」）
+        //   → 其他情况**不抽**（宁可用户自己填）
+        // ★ 用**原始**输入（`text` 是归一化后的，去掉了标点 → 冒号式匹配会失效）
+        const hint = extractTextHint(decl, input)
+        if (hint) hints[decl.name] = hint
       }
     }
   }
   return hints
+}
+
+/**
+ * ★★★★ 从用户原话里抽 text 类型的输入（第三十八轮新增）★★★★
+ *
+ * ★★★ 判据（保守优先 —— 宁可少抽，也不要抽错）★★★
+ *   ① **冒号式**：「目标岗位：后端开发工程师」
+ *      → 键名要**匹配字段的 label**（或 label 的核心词）
+ *      → 只抽冒号**后面**的部分（且要去掉句尾标点）
+ *   ② **「投X」式**：字段名含「岗位」时，「投后端开发工程师」
+ *      → 只在字段名含「岗位/职位/角色」时才用（避免误伤别的 text 字段）
+ *
+ * ★★ 为什么只对「岗位/职位/角色」开放第 ② 条：
+ *   「投」这个字对别的场景没有稳定含义
+ *   → 泛化到所有 text 字段会抽出乱七八糟的东西
+ *   → ★ 而抽错比不抽更糟：用户还得**检查并改回来**
+ */
+function extractTextHint(
+  decl: { name: string; label?: string; placeholder?: string },
+  raw: string,
+): string | undefined {
+  const text = raw.trim()
+  if (!text) return undefined
+
+  // 字段名的候选说法（中文标签优先）
+  const label = (decl.label ?? '').trim()
+  const labelCore = label.replace(/[（(].*$/, '').trim() // 「目标岗位（可选）」→「目标岗位」
+  const keys = [labelCore, decl.name].filter((k) => k.length > 0)
+
+  // ── ① 冒号式：「<键>：<值>」──
+  for (const key of keys) {
+    // 「目标岗位」与「岗位」都要试（用户不一定写全）
+    const candidates = [key]
+    if (key.length > 2) candidates.push(key.slice(-2))
+    for (const k of candidates) {
+      const re = new RegExp(
+        `${escapeRegExp(k)}\\s*[:：]\\s*([^，。；;\\n]{1,40})`,
+      )
+      const m = text.match(re)
+      if (m) {
+        const v = m[1].trim().replace(/[。.!！?？]$/, '')
+        if (v.length > 0) return v
+      }
+    }
+  }
+
+  // ── ② 「投X」式：仅对「岗位/职位/角色」类字段 ──
+  const isJobField = /岗位|职位|角色|position|role/i.test(
+    `${labelCore} ${decl.name}`,
+  )
+  if (isJobField) {
+    const m = text.match(/投\s*([^，。；;\\n]{2,30})/)
+    if (m) {
+      const v = m[1].trim().replace(/[。.!！?？]$/, '')
+      if (v.length > 0) return v
+    }
+  }
+
+  return undefined
+}
+
+/** 转义正则元字符（键名可能含括号等） */
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
 // ─────────────────────────────────────────────────────────────

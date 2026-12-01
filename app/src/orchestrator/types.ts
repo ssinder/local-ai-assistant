@@ -248,6 +248,23 @@ export interface BranchStep {
   /** 分支映射：条件值 -> 下一个步骤 id */
   branches: Record<string, string>
   /**
+   * ★★★ 这个步骤的产出名（可选）★★★（第三十八轮补）
+   *
+   * ★★ 为什么补：`manifest-loader.ts` 的**步骤级白名单**里
+   *   branch 明确允许 `'output'`（与 llm/script/foreach 一致）
+   *   → 但类型里没有 → **契约与类型脱节**
+   *   → 而 `runner.ts` / `scenario-contract.ts` 遍历步骤时都会访问
+   *     `step.output`（都在 `if (step.output)` 守卫内，运行时安全）
+   *   → 结果：tsc 报 14 个 TS2339「Property 'output' does not exist」
+   *
+   * ★★ 修法选「补类型」而不是「从白名单删掉」：
+   *   白名单允许 = 产品**接受**这个声明 → 类型就该承认它
+   *   → 反过来（删白名单）会让「已写好的 manifest」加载失败
+   *   → ★ 判据：**白名单与类型必须一致**，
+   *     谁都不是另一方的「多余项」——它们是同一份契约的两个视角。
+   */
+  output?: string
+  /**
    * ★★★★★ `minConfidence` 已删除（第五十轮）
    *
    * ★★★★ 为什么删而不是接线：
@@ -460,36 +477,13 @@ export interface ScenarioManifest {
    * ★ 可指代的单元与给用户看的产出是**两个不同的集合** ——
    *   `from` 可以指向**不在 `outputs[]` 里**的中间产出
    *   （如 foreach 的每块结果）。
+   *
+   * ★★★ 第三十八轮：这里原来还有一份**内联的** session 声明 ——
+   *   与下面的 `session?: SessionProjectionDecl` **重复**
+   *   → TS 取「先声明」的那份 → 后加的 `replayStep` 被**静默吞掉**
+   *   → 且两份形状必须手工保持同步（改一份忘另一份 = 漂移）
+   *   → ★ 统一到 `SessionProjectionDecl`（session-context.ts 是真相源）
    */
-  session?: {
-    /** 从哪个产出物取（输出名） */
-    from: string
-    /** 取它的哪个字段（点路径）；缺省 = 产出物本身是数组 */
-    path?: string
-    /** 每个单元的标题字段（相对单个单元） */
-    titleField?: string
-    /** 序号起始（默认 1） */
-    ordinalBase?: number
-    /** 量词（默认「段」） */
-    unitNoun?: string
-    /**
-     * ★★★★★ 「按单元重跑」的入口（第五十轮新增）★★★★★
-     *
-     * ★★ 这是让「再改一下第二段」**真的能执行**的关键：
-     *   场景声明「哪个 foreach 步骤负责处理每个单元」。
-     *   → 引擎就能只重跑那一项，而不是重跑整个文件。
-     *
-     * ★★ 为什么由场景声明：
-     *   「每个单元是怎么算出来的」是**场景特有的知识** ——
-     *   引擎不可能知道「第二段」对应哪个步骤的第几项。
-     *
-     * ★ 例：
-     *   session:
-     *     from: chunk_explanations
-     *     replayStep: explain_chunks   ← 这个 foreach 负责处理每个单元
-     */
-    replayStep?: string
-  }
   /**
    * ★ 最低物理内存需求 GB
    *
@@ -741,6 +735,23 @@ export interface ScenarioInputDecl {
  */
 export type { PreviewKind, OutputRole } from './preview-kinds.ts'
 export type { SessionProjectionDecl } from './session-context.ts'
+
+// ★★★★ 第三十八轮：再导出（`export type { X } from`）**不引入本地绑定** ★★★★
+//
+//   ★★★ 为什么必须单独 import（而不能只靠上面的再导出）★★★
+//     `export type { X } from './y.ts'` 只是**把类型转发出去**，
+//     本文件里**不能**直接用 `X` 这个名字
+//     → tsc 报 TS2304「Cannot find name 'X'」
+//   ★ 而运行时**完全没事**（类型被擦除）→ 所以这个错误
+//     「看起来像小事」，实际是**类型契约写错了**：
+//     本文件在用 `SessionProjectionDecl` / `OutputRole` / `PreviewKind`
+//     却没声明它们从哪来。
+//   → 正确做法：**既 import（供本文件用）又再导出（供别人用）**
+//
+//   ★★ 推论：「声明了≠生效了」在类型层同样成立 ——
+//     键名写对了不代表引用能解析。
+import type { SessionProjectionDecl } from './session-context.ts'
+import type { OutputRole, PreviewKind } from './preview-kinds.ts'
 export interface ScenarioOutputDecl {
   /** 输出名（必须与步骤的 `output:` 对应） */
   name: string
@@ -891,8 +902,14 @@ export interface RunResult {
 /** 硬件档位 —— 与 Rust 的 `HardwareTier` 对应 */
 export type HardwareTier = 'minimal' | 'standard' | 'performance'
 
-/** 计算后端 —— 与 Rust 的 `Backend` 对应 */
-export type BackendKind = 'cuda' | 'vulkan' | 'metal' | 'cpu'
+// ★★★★ 第三十八轮：删掉这里重复的 `BackendKind` 定义 ★★★★
+//
+//   上面第 116 行已经定义过一份（注释：「与 sidecar.rs 的 Backend 对齐」）。
+//   两份字面完全相同 → TS 报 TS2300「Duplicate identifier」。
+//   ★★ 为什么它是「空承诺」而不是「无害的重复」：
+//     类型别名重复定义**不会让任何测试变红**，
+//     但删错一份 → 另一处的引用断掉 → 又要改回来
+//   → ★ 保留**上面那份**（它在类型契约的入口位置，与 `RunnerOptions` 同区）。
 
 /** 设备画像（展示用） */
 export interface DeviceReport {

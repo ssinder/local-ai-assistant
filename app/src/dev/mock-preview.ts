@@ -43,6 +43,8 @@ import {
   buildSpeedHint,
   buildUnmeasuredNote,
 } from '../orchestrator/auto-setup.ts'
+// ★ 第三十八轮：类型导入（mock 的假数据也要符合产品契约）
+import type { FitLevel } from '../orchestrator/types.ts'
 
 // ── 假后端 ────────────────────────────────────────────────
 
@@ -61,10 +63,35 @@ const FAKE_DEVICE = {
   speed: {
     label: '大约 30-50 词每秒',
     detail: '日常改写简历、润色论文不会觉得慢',
+    // ★ 第三十八轮：补齐 slowTps / fastTps ——
+    //   `SpeedExpectation` 有 4 个字段，mock 只给了 2 个
+    //   → tsc 报 TS2345（对象缺字段）
+    //   → ★ 判据：**mock 的数据形状要与产品一致** ——
+    //     否则 mock 与产品的契约会分叉，而预览页正是给人看「产品长什么样」的
+    slowTps: 30,
+    fastTps: 50,
   },
 }
 
-const FAKE_MODELS = [
+/**
+ * ★ 第三十八轮：加显式类型 —— 对象字面量的字符串属性会被**拓宽**成 `string`
+ *   → `fitLevel: 'comfortable'` 的类型是 `string` 而不是 `FitLevel`
+ *   → 传给 `buildFitBadge(fitLevel)` 时 tsc 报 TS2345
+ *   → ★ 判据：**mock 也必须类型正确** ——
+ *     它是「预览页看到的产品样子」，类型错了说明它和产品的契约已经分叉
+ *
+ * ★ 类型形状与 `auto-setup.ts::buildModelCardSubtitle` 的参数一致
+ *   （那是产品侧的真相源 → mock 与产品同源）
+ */
+const FAKE_MODELS: {
+  name: string
+  path: string
+  sizeBytes: number
+  sha256: string | null
+  verified: boolean | null
+  requiredMemoryGb: number
+  fitLevel: FitLevel
+}[] = [
   {
     name: 'qwen3.5-4b-q4km.gguf',
     path: '/models/qwen3.5-4b-q4km.gguf',
@@ -346,7 +373,7 @@ async function renderMockScenarios(): Promise<void> {
   const { buildScenarioView } = await import('../ui/scenario-view.ts')
   const { renderScenarioPanel, renderScenarioTab } = await import('../ui/scenario-render.ts')
   const { buildFileCardView } = await import('../ui/file-state.ts')
-  const { renderFileCard } = await import('../ui/file-card.ts')
+  const { renderFileCard, renderFilesCard } = await import('../ui/file-card.ts')
   const { buildPermissionBadge, renderPermissionBadge } = await import('../ui/permission-badge.ts')
 
   // ★★★★★ 第四十五轮：mock 改用**真实的 manifest** ★★★★★
@@ -371,9 +398,13 @@ async function renderMockScenarios(): Promise<void> {
     const id = path.match(/scenarios\/([^/]+)\//)?.[1] ?? 'unknown'
     const doc = parseYaml(raw) as Record<string, unknown>
     // ★ 只留界面需要的字段 —— 引擎字段（steps 等）对 mock 无意义
+    // ★ 第三十八轮：显式转 string ——
+    //   `doc['id']` 的类型是 `unknown` → `?? id` 的结果也是 `unknown`
+    //   → 后面 `m.id.startsWith('_')` 就报 TS2339（unknown 上没有这个方法）
+    //   → 而运行时它**确实是字符串**（YAML 里 id 是字符串）
     return {
-      id: doc['id'] ?? id,
-      name: doc['name'] ?? id,
+      id: String(doc['id'] ?? id),
+      name: String(doc['name'] ?? id),
       ui: doc['ui'] ?? {},
       inputs: doc['inputs'] ?? [],
       outputs: doc['outputs'] ?? [],
@@ -391,7 +422,13 @@ async function renderMockScenarios(): Promise<void> {
   const tabs = document.getElementById('scenario-tabs')
   const host = document.getElementById('scenario-panel-host')
   const titleEl = document.getElementById('scenario-card-title')
-  const btn = document.getElementById('btn-run-scenario')
+  // ★ 第三十八轮：断言成 `HTMLButtonElement`
+  //   `getElementById` 返回 `HTMLElement` → `disabled` 是 `HTMLButtonElement` 专有属性
+  //   → tsc 报 TS2339
+  //   ★ 注意：`getElementById` **不支持泛型参数**（DOM 标准如此）
+  //     → `getElementById<HTMLButtonElement>(...)` 会报 TS2558
+  //   → 所以这里用类型断言（运行时它确实是 button）
+  const btn = document.getElementById('btn-run-scenario') as HTMLButtonElement | null
   if (!tabs || !host) return
 
   let active = views[0]?.id ?? ''
@@ -465,6 +502,29 @@ async function renderMockScenarios(): Promise<void> {
       // ★ 授权徽标 → 已授权
       const badge = host.querySelector('.scope-badge') as HTMLElement | null
       if (badge) badge.outerHTML = renderPermissionBadge(buildPermissionBadge('granted'))
+    }
+
+    // ★★★★ 第三十八轮：mock 也要演示**多文件卡片**已选状态 ★★★★
+    //
+    // ★★ 为什么必须加：
+    //   预览页的价值是「让人看到产品长什么样、怎么用」。
+    //   而 `invoice-booking`（票据录入）用的是**多选**文件
+    //   → 它的卡片结构与单文件**完全不同**（列表 + 每项一个 ✕）
+    //   → mock 不处理它 → 预览页上那个 tab 显示的是**单文件的样式**
+    //     → 看的人会以为「票据录入一次只能选一个文件」—— **与产品不符**
+    //   → ★ 判据：**mock 展示的必须是产品真实的样子**
+    const filesCard = host.querySelector('[data-files-card]') as HTMLElement | null
+    if (filesCard) {
+      const name = filesCard.dataset['filesCard'] ?? ''
+      const demoFiles = [
+        '/Users/test/餐饮发票-01.pdf',
+        '/Users/test/交通发票-02.jpg',
+        '/Users/test/住宿发票-03.pdf',
+      ]
+      const holder2 = document.createElement('div')
+      holder2.innerHTML = renderFilesCard(demoFiles, name)
+      const fresh2 = holder2.firstElementChild
+      if (fresh2) filesCard.replaceWith(fresh2)
     }
   }
   render()

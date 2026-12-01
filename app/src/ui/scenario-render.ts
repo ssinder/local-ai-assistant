@@ -63,7 +63,7 @@ function renderCapability(cap: CapabilityView): string {
  *   - `file` → 只读路径框 + 「选择文件」按钮
  *   - `enum` → 分段控件（比下拉更适合「就这几个选项」）
  */
-function renderField(f: FieldView): string {
+function renderField(f: FieldView, values?: Record<string, string>): string {
   const badge = f.required
     ? '<span class="field-req">必填</span>'
     : '<span class="field-opt">可选</span>'
@@ -122,7 +122,13 @@ function renderField(f: FieldView): string {
     //     → `values` / `collectInput` / 必填校验全都不用改。
     //     → 场景工具自己 split（票据场景的工具知道怎么拆）。
     //   ★★ 换行做分隔符是安全的：文件路径里**不能有换行**（macOS/Windows 都禁止）。
-    control = renderFilesCard([], f.name)
+    // ★ 第三十八轮：传真实的已选路径 —— 否则卡片永远是空态
+    //   （用户选了文件，界面却显示「还没有选择文件」→ 界面在说谎）
+    const chosen = (values?.[f.name] ?? '')
+      .split('\n')
+      .map((p) => p.trim())
+      .filter(Boolean)
+    control = renderFilesCard(chosen, f.name)
     control += `
       <input type="hidden" id="${esc(f.id)}" data-input="${esc(f.name)}"
              data-kind="files" value="" />`
@@ -133,7 +139,7 @@ function renderField(f: FieldView): string {
     //     纯文本场景（邮件润色/学习助手）**没有源文件**
     //     → 输出目录没处放 → 连跑都跑不起来。
     //   ★ 视觉上复用文件卡片（用户已经熟悉那套交互）。
-    control = renderDirCard('', f.name)
+    control = renderDirCard(values?.[f.name] ?? '', f.name)
     control += `
       <input type="hidden" id="${esc(f.id)}" data-input="${esc(f.name)}"
              data-kind="dir" value="" />`
@@ -183,10 +189,24 @@ function renderField(f: FieldView): string {
  * ★★★★★ 渲染整个场景面板 ★★★★★
  *
  * @param view 视图模型（来自 `buildScenarioView`）
+ * @param values 当前已填的值（**可选**）——
+ *   ★★ 为什么需要（第三十八轮）：
+ *     多文件字段（`files` 类型）的卡片要显示「已选 N 个文件」和文件列表，
+ *     而渲染时若不知道 values → 只能渲染空态 → **界面在说谎**
+ *   （用户明明选了 3 张票，界面显示「还没有选择文件」）
+ *   → 判据：**界面要能表达状态**，不只是「显示」
+ *
+ *   ★ 为什么是**可选**参数：不想一次改掉所有调用点
+ *   （mock 页、单测都直接调 `renderScenarioPanel(view)`）
+ *   → 缺省 = 无值 = 渲染空态（与原行为一致）
+ *
  * @returns HTML 字符串
  */
-export function renderScenarioPanel(view: ScenarioView): string {
-  const fields = view.fields.map((f) => renderField(f)).join('')
+export function renderScenarioPanel(
+  view: ScenarioView,
+  values?: Record<string, string>,
+): string {
+  const fields = view.fields.map((f) => renderField(f, values)).join('')
 
   const caps = view.capabilities.length
     ? `<div class="cap-table">${view.capabilities.map(renderCapability).join('')}</div>`

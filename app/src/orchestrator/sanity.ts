@@ -69,9 +69,12 @@ export function isPlaceholder(s: string): boolean {
 /** 统计值里的叶子节点（标量）总数 */
 function countLeaves(v: unknown): number {
   if (v === null || v === undefined) return 0
-  if (Array.isArray(v)) return v.reduce((s, x) => s + countLeaves(x), 0)
+  if (Array.isArray(v)) return v.reduce<number>((s, x) => s + countLeaves(x), 0)
   if (typeof v === 'object') {
-    return Object.values(v as Record<string, unknown>).reduce((s, x) => s + countLeaves(x), 0)
+    return Object.values(v as Record<string, unknown>).reduce<number>(
+      (s, x) => s + countLeaves(x),
+      0,
+    )
   }
   return 1
 }

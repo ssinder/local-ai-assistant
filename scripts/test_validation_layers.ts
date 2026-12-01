@@ -344,6 +344,64 @@ section('③ 输入预检')
   check('★ Windows 路径通过', preflightParams({ file: 'C:\\Users\\x\\resume.txt' }).ok)
   check('★ 无 input 时通过', preflightParams(undefined).ok)
   check('★ 没有 file 字段时通过', preflightParams({ target_role: '后端' }).ok)
+
+  // ★★★★ 第三十八轮：路径预检要覆盖**所有路径类型** ★★★★
+  //
+  // ★★★ 为什么（这是「守卫有盲区」的经典形态）★★★
+  //   原来只检查 `input['file']` → 而输入类型有 4 种：
+  //     `file`（单文件）/ `files`（多选）/ `text`（文本）/ `dir`（选文件夹）
+  //   → `invoice-booking`（files）与 `email-polish`（dir）
+  //     的路径**完全不做参数预检**
+  //   → 相对路径不报、路径穿越不报
+  //
+  // ★★ 判据：**守卫要覆盖它声明要守的全部场景**
+  //   → 「只查 file」= 声明了「路径预检」却只覆盖 1/4 的路径类型
+  //
+  // ★★ 这里断言的是**意图**（「路径类输入都要被检查」），
+  //   而不是硬编码「检查哪几个字段名」
+  //   → 那样新增一种路径类型时，测试不会提醒你补预检
+  console.log('\n§ 路径预检覆盖全部路径类型（第三十八轮）')
+  {
+    // 多选类型（`files`）的值是**换行分隔**的路径串
+    check(
+      '★ files（多选）里的相对路径被拦',
+      !preflightParams({ files: 'a.txt\nb.txt' }).ok,
+    )
+    check(
+      '★ files（多选）里的路径穿越被拦',
+      !preflightParams({ files: '/tmp/ok.txt\n/tmp/../etc/passwd' }).ok,
+    )
+    check(
+      '★ files（多选）全是绝对路径时通过',
+      preflightParams({ files: '/tmp/a.txt\n/tmp/b.txt' }).ok,
+    )
+    check(
+      '★ dir（选文件夹）的相对路径被拦',
+      !preflightParams({ out_dir: 'output' }).ok,
+    )
+    check(
+      '★ dir（选文件夹）的路径穿越被拦',
+      !preflightParams({ out_dir: '/tmp/../etc' }).ok,
+    )
+    check(
+      '★ dir（选文件夹）的绝对路径通过',
+      preflightParams({ out_dir: '/tmp/out' }).ok,
+    )
+    check(
+      '★ 空的多选被拦（不是「没有路径就算通过」）',
+      !preflightParams({ files: '   \n  ' }).ok,
+    )
+    // ★ 关键：**文本类输入绝不能被当成路径检查**
+    //   （`email-polish` 的 body 是长文本；若被当路径检查 → 一律拦死）
+    check(
+      '★ 文本类输入不被当成路径（body 里没有 / 也不拦）',
+      preflightParams({ body: '这是一封普通的邮件正文，没有路径。' }).ok,
+    )
+    check(
+      '★ 文本类输入里的「..」不被误判为路径穿越',
+      preflightParams({ body: '等等..这是什么' }).ok,
+    )
+  }
 }
 
 // ─────────────────────────────────────────────────────────────

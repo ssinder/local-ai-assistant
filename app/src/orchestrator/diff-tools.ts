@@ -120,6 +120,27 @@ export interface DiffSegment {
 }
 
 /**
+ * ★★★★ 差异条目（第三十八轮：提到模块顶层）★★★★
+ *
+ * ★★★ 为什么必须提到顶层（原来是 `summarizeDiff()` 里的局部 type alias）★★★
+ *   `tryExpand()` 与 `tryPadUneven()` 是**模块级函数**，
+ *   它们在参数类型里用 `Item` → 但 `Item` 定义在**另一个函数体内**
+ *   → **函数作用域** → 外层看不见 → tsc 报 TS2304「Cannot find name 'Item'」×4
+ *
+ * ★★ 为什么这个错误「看起来无害」：
+ *   `Item` 只出现在**类型注解位置** → 运行时被擦除 → 不报 ReferenceError
+ *   → 但它说明了一件事：**这三个函数的类型契约其实是断的**
+ *   → 而 `tryExpand` / `tryPadUneven` 是**真机热点路径**
+ *     （论文润色 / 摘要的改动报告都走这里）
+ *
+ * ★★ 判据：**类型定义放哪，要看谁要用它** ——
+ *   只有它自己用 → 局部；模块级函数要用 → 提到顶层。
+ */
+type Item =
+  | { kind: 'change'; del: string; ins: string }
+  | { kind: 'equal'; text: string }
+
+/**
  * ★ 一处改动 —— 把相邻的「删除段」与「新增段」配对成「改了什么」
  *
  * ★★ 为什么要配对：
@@ -944,10 +965,6 @@ export function summarizeDiff(
   let insertedChars = 0
 
   // ── 第一步：切成条目 ──
-  type Item =
-    | { kind: 'change'; del: string; ins: string }
-    | { kind: 'equal'; text: string }
-
   const items: Item[] = []
   for (const seg of segments) {
     if (seg.type === 'equal') {

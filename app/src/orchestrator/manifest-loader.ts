@@ -257,6 +257,8 @@ const RULE_SCOPE: Record<string, unknown> = {
   //   → 表格分析场景的核心能力就是推断，把推断判成编造 = 禁掉这个场景
   isMarkedAsInference: numbersModule.isMarkedAsInference,
   findExtraNumbersWithInference: numbersModule.findExtraNumbersWithInference,
+  isDerivableNumber: numbersModule.isDerivableNumber,
+  findExtraNumbersSmart: numbersModule.findExtraNumbersSmart,
 }
 
 export function compileRule(ruleId: string, src: string): CompiledRule {

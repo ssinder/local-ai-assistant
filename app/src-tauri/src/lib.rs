@@ -15,6 +15,7 @@
 //! ★ 安全边界在 Rust 侧（`permission.rs`），不在 TS 侧。
 //!   TS 的 `tools.ts` 只是给测试与 Web 预览用的等价实现 —— 风险 R13。
 
+pub mod autoconfig_smoke;
 pub mod autopilot;
 pub mod commands;
 pub mod downloader;

@@ -44,6 +44,12 @@ import {
   type PreflightOptions,
 } from './preflight.ts'
 import { parseLooseJSON, stripCodeFence } from './model-compat.ts'
+// ★ 第三十九轮：复读退化检测（模型卡住重复输出 → 截断 → JSON 坏）
+import {
+  detectRepetition,
+  repetitionRetryHint,
+  repairRepeatedArrayItems,
+} from './repetition.ts'
 import { BudgetGuard, resolveBudget, type BudgetOptions, type BudgetUsage } from './budget.ts'
 import {
   classifyFailure,
@@ -460,11 +466,59 @@ export interface LoopContext {
 // 执行器
 // ─────────────────────────────────────────────────────────────
 
+ /**
+ * ★★★★ 构造后**已归一化**的选项（第三十八轮新增）★★★★
+ *
+ * ★★ 为什么需要这个类型（而不是 `Required<RunnerOptions>`）：
+ *   构造时有些字段**已经兜底**了：
+ *     `modelTier` → `?? 'small'`｜`grantedPaths` → `?? []`
+ *     `maxRetries` → `?? 1`｜`output` → `?? {}`｜`budget` → `?? {}`
+ *   → 它们在**运行时永远有值**，消费处可以直接用（`this.opts.modelTier`）
+ *   → 但**类型**上若只写 `RunnerOptions`，消费处就得到处写 `?? 默认值`
+ *     （而那会造成「兜底逻辑散落各处」）
+ *
+ * ★★ 而另一些字段**故意保持可选**（缺省 = 不限制）：
+ *   `onlyUnit` / `tierCeiling` / `totalMemoryGB` / `currentBackend`
+ *   → 它们**不能**被 `Required` 强制成必填
+ *
+ * ★★ 所以正确表达是：**逐个列出「已兜底」的字段**，
+ *   而不是用 `Required<>` 一刀切（那会连「故意可选」的也变成必填）。
+ *
+ * ★★★ 判据：**「缺省 = 不限制」与「缺省 = 用这个默认值」是两种不同的语义** ——
+ *   用同一个类型工具（Required）表达不了 → 必须分开写。
+ */
+type NormalizedRunnerOptions = Omit<
+  RunnerOptions,
+  | 'modelTier'
+  | 'grantedPaths'
+  | 'maxRetries'
+  | 'output'
+  | 'input'
+  | 'budget'
+  | 'strictCapability'
+  | 'failurePolicy'
+  | 'sleep'
+> & {
+  modelTier: ModelTier
+  grantedPaths: string[]
+  maxRetries: number
+  output: Record<string, unknown>
+  input: Record<string, unknown>
+  budget: BudgetOptions
+  strictCapability: boolean
+  /**
+   * ★ `null` 也是合法值 —— 构造时是
+   *   `options.failurePolicy === undefined ? DEFAULT_FAILURE_POLICY : options.failurePolicy`
+   *   → 显式传 `null` 会被**原样保留**（不是「没传」）
+   *   → 「用 null 表示『明确不要重试策略』」是**有意的语义**
+   *   → 所以类型必须允许 null（否则 TS 逼着调用方改成 undefined = 语义变了）
+   */
+  failurePolicy: FailurePolicy | null
+  sleep: Sleeper
+}
+
 export class Runner {
-  private opts: Required<Omit<RunnerOptions, 'confirm' | 'onProgress'>> & {
-    confirm?: RunnerOptions['confirm']
-    onProgress?: RunnerOptions['onProgress']
-  }
+  private opts: NormalizedRunnerOptions
   /**
    * ★★★ 要回传哪些输出名（第三十轮新增）
    *
@@ -1954,13 +2008,20 @@ export class Runner {
     //   而失效的表现是「错误码归类错了」—— 没有任何测试会变红。
     //   → 这正是本项目要消灭的「看起来对但其实错了」。
     let lastErrorKind: 'transport' | 'output' | undefined = undefined
+    // ★ 第三十九轮：检测到复读 → 重试时改提示（而不是加大 token 预算）
+    let repetitionBroken = false
 
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       attempts = attempt + 1
+      // ★★★ 第三十九轮：复读退化时**换一条生成路径** ★★★
+      //   → 追加「逐条推进」的提示
+      //   → 而普通重试只回灌校验问题
       const user =
         attempt === 0
           ? rendered.text
-          : `${rendered.text}\n\n${issuesToPrompt(lastIssues)}\n${lastErr}`
+          : repetitionBroken
+            ? `${rendered.text}\n\n${issuesToPrompt(lastIssues)}\n${lastErr}${repetitionRetryHint()}`
+            : `${rendered.text}\n\n${issuesToPrompt(lastIssues)}\n${lastErr}`
 
       if (attempt > 0) {
         emit({
@@ -2081,16 +2142,44 @@ export class Runner {
         // ★★ 修法：截断时**按比例提高 max_tokens** 后重试。
         //   上限是 `TRUNCATION_RETRY_MAX_TOKENS`，
         //   防止在小内存机器上把 ctx 撑爆。
+        //
+        // ★★★★★ 第三十九轮：先判「是不是复读退化」 ★★★★★
+        //   ★★ 两种截断要**两种修法** —— 这是本轮最关键的判断 ★★
+        //     ① **输出太长**（内容多但没重复）
+        //        → 加大 max_tokens 是对的 → 给它更多空间
+        //     ② **复读退化**（同一段反复写）
+        //        → 加大 max_tokens 是**错的** → 只是让它复读更久
+        //          → 实测：2000 → 4000 后仍然复读，用户白等 30~60 秒
+        //        → 正确修法：**改变提示措辞**，给模型一条新的生成路径
+        //
+        //   ★★★★ 判据（为什么必须实测区分，不能一刀切）★★★★：
+        //     实测（Qwen3.5-2B，合同精查，10 轮）：
+        //       temp=0.2 复读率 ~10~20%，一旦复读则 100% 截断
+        //     → 「截断」这个信号**混着**两种病因
+        //     → 不区分就必然给错误的病开药
+        //
+        //   ★★ 为什么不能只靠 max_tokens 兜底：
+        //     翻倍到 4096 上限后，本地 2B 模型单次要多跑 30~60 秒
+        //     → 用户体验：白等一分钟，然后**还是**失败
+        const repetition = detectRepetition(r.content)
         if (r.finishReason === 'length') {
-          const base = step.maxTokens ?? 1024
-          const bumped = Math.min(
-            TRUNCATION_RETRY_MAX_TOKENS,
-            Math.max(maxTokens ?? base, base) * 2,
-          )
-          if (bumped > (maxTokens ?? 0)) {
-            maxTokens = bumped
-            lastErr = `${lastErr}（已把 token 上限提高到 ${bumped} 后重试）`
+          if (repetition.repeated) {
+            // ★★★ 复读退化 → **改提示**，不加大 token 预算 ★★★
+            repetitionBroken = true
+            lastErr = `${lastErr}（检测到输出重复 ${repetition.maxRepeat} 次，已改用「逐条推进」的提示重试）`
             lastIssues = [{ path: '$', message: lastErr, level: 'error' }]
+          } else {
+            // ★ 正常的「内容太长」→ 加大预算（原有修法）
+            const base = step.maxTokens ?? 1024
+            const bumped = Math.min(
+              TRUNCATION_RETRY_MAX_TOKENS,
+              Math.max(maxTokens ?? base, base) * 2,
+            )
+            if (bumped > (maxTokens ?? 0)) {
+              maxTokens = bumped
+              lastErr = `${lastErr}（已把 token 上限提高到 ${bumped} 后重试）`
+              lastIssues = [{ path: '$', message: lastErr, level: 'error' }]
+            }
           }
         }
 
@@ -2140,8 +2229,36 @@ export class Runner {
       //   直接 parse 会抛错。guardStructured 也只认裸 JSON。
       //   → 统一在这里剥离代码块后再交给守卫层。
       const cleaned = stripCodeFence(r.content)
+      // ★★★★★ 第三十九轮：复读修复（第二道防线）★★★★★
+      //   ★★★ 判据（为什么必须在这里做）★★★
+      //     复读的产出 = 数组里有 N 个**完全一样**的项
+      //     → 先把重复项去掉，再交给护栏
+      //     → 护栏看到的是「去重后」的数组
+      //     → 才不会因「29 条重复建议」而误判「模型编造」
+      //   ★★ 为什么这是**安全的** ★★
+      //     只去重「逐字完全相同」的项 → **绝不会**丢掉不同的信息
+      //     → 若模型写了 5 条不同的风险，只是措辞相近 → **不动它们**
+      //   ★★ 为什么不能只靠「改提示重试」★★★
+      //     实测判决性实验：引诱复读时改提示**打不断**（模型被要求照抄，它就照抄）
+      //     → 必须有程序这第二道防线
+      let cleanedForGuard = cleaned
+      const repetition = detectRepetition(cleaned)
+      if (repetition.repeated) {
+        const parsed = parseLooseJSON(cleaned)
+        if (parsed !== null && typeof parsed === 'object') {
+          const repaired = repairRepeatedArrayItems(parsed)
+          if (repaired.removed > 0) {
+            cleanedForGuard = JSON.stringify(repaired.value)
+            console.warn(
+              `[复读修复] 步骤 ${step.id}：剔除 ${repaired.removed} 个完全重复的数组项` +
+                `（同一段内容被连续写了 ${repetition.maxRepeat} 次）`,
+            )
+          }
+        }
+      }
+
       const guarded = guardStructured(
-        cleaned,
+        cleanedForGuard,
         step.resolvedSchema,
         step.businessRules as never,
         ctx,
@@ -2151,6 +2268,25 @@ export class Runner {
           ? guarded.issues
           : [{ path: '$', message: '校验未通过', level: 'error' }]
         lastErr = lastIssues.map((i) => i.message).join('; ')
+        // ★★★★★ 第三十九轮：校验失败也要判「是不是复读退化」 ★★★★★
+        //   ★★★ 为什么这里也要判（不能只判截断）★★★
+        //     实测复读有三种表现，**只有一种**会走到截断分支：
+        //       ① 复读撑满 token → 截断 → JSON 坏 → `finish_reason=length` ✓ 已覆盖
+        //       ② 复读撑满 token 但**恰好停在对象边界**
+        //          → JSON **语法合法** → `finish_reason=stop`
+        //          → 但**必填字段缺失** → 走的是**校验失败**分支 ✗
+        //       ③ 复读撑满 token 停在数组中间 → 解析出残缺数组
+        //          → JSON 可能仍合法 → 同样走**校验失败**分支 ✗
+        //     → 只判截断 = 漏掉 2/3 的复读形态
+        //   ★★ 而「复读」与「内容写得不好」需要**不同的修法**：
+        //     复读 → 改提示（打断循环）
+        //     写得不好 → 回灌校验问题（让它针对性改）
+        const rep2 = detectRepetition(r.content)
+        if (rep2.repeated && !repetitionBroken) {
+          repetitionBroken = true
+          lastErr = `${lastErr}（检测到输出重复 ${rep2.maxRepeat} 次，已改用「逐条推进」的提示重试）`
+          lastIssues = [{ path: '$', message: lastErr, level: 'error' }]
+        }
         // ★ 记账 —— 校验失败也是一次重试（第二十二轮）
         this.budget.recordRetry()
         continue

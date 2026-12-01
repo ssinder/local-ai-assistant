@@ -10,7 +10,7 @@
     "build": "vite build",
     "preview": "vite preview",
     "tauri": "tauri",
-    "test": "npm run typecheck && npm run test:runner && npm run test:orchestrator && npm run test:collapse && npm run test:compat && npm run test:verify && npm run test:setup && npm run test:validation && npm run test:offline && npm run test:wiring && npm run test:contract && npm run test:branch && npm run test:failure-events && npm run test:truncation && npm run test:budget && npm run test:tier && npm run test:ceiling && npm run test:paper && npm run test:paper:negative && npm run test:docx && npm run test:docx:wiring && npm run test:docx:negative && npm run test:foreach-guard && npm run test:change-report && npm run test:diff && npm run test:preview && npm run test:preview:ui && npm run test:usage-scenarios && npm run test:error-codes && npm run test:error-codes:behavior && npm run test:round41 && npm run test:round42 && npm run test:round43 && npm run test:round44 && npm run test:round45 && npm run test:round46 && npm run test:round47 && npm run test:round49 && npm run test:trace && npm run test:diagnostic-view && npm run test:contract-preview && npm run test:model-guide && npm run test:model-download && npm run test:engine-start-view && npm run test:streaming && npm run test:docx-scenarios && npm run test:docx-rewrite && npm run test:export-docx && npm run test:scenario-contracts && npm run test:intent-router && npm run test:intent-corpus && npm run test:session-context && npm run test:unit-replay && npm run test:format-summary && npm run test:code-explain && npm run test:csv-tools && npm run test:pdf-tools && npm run test:pdf-browser && npm run test:table-analyze && npm run test:summarize && npm run test:meeting-notes && npm run test:email-polish && npm run test:invoice-booking && npm run test:numbers-shared && npm run test:regressions",
+    "test": "npm run typecheck:ts && npm run typecheck && npm run test:runner && npm run test:orchestrator && npm run test:collapse && npm run test:compat && npm run test:verify && npm run test:setup && npm run test:validation && npm run test:offline && npm run test:wiring && npm run test:contract && npm run test:branch && npm run test:failure-events && npm run test:truncation && npm run test:budget && npm run test:tier && npm run test:ceiling && npm run test:paper && npm run test:paper:negative && npm run test:docx && npm run test:docx:wiring && npm run test:docx:negative && npm run test:foreach-guard && npm run test:change-report && npm run test:diff && npm run test:preview && npm run test:preview:ui && npm run test:usage-scenarios && npm run test:error-codes && npm run test:error-codes:behavior && npm run test:round41 && npm run test:round42 && npm run test:round43 && npm run test:round44 && npm run test:round45 && npm run test:round46 && npm run test:round47 && npm run test:round49 && npm run test:trace && npm run test:diagnostic-view && npm run test:contract-preview && npm run test:model-guide && npm run test:model-download && npm run test:engine-start-view && npm run test:streaming && npm run test:docx-scenarios && npm run test:docx-rewrite && npm run test:export-docx && npm run test:scenario-contracts && npm run test:intent-router && npm run test:intent-corpus && npm run test:session-context && npm run test:unit-replay && npm run test:format-summary && npm run test:code-explain && npm run test:csv-tools && npm run test:pdf-tools && npm run test:pdf-browser && npm run test:table-analyze && npm run test:summarize && npm run test:meeting-notes && npm run test:email-polish && npm run test:invoice-booking && npm run test:numbers-shared && npm run test:regressions && npm run test:assert-guard && npm run test:preview-routing-guard && npm run test:repetition && npm run test:model-dir-persist",
     "test:trace": "node --experimental-strip-types ../scripts/test_trace.ts",
     "test:diagnostic-view": "node --experimental-strip-types ../scripts/test_diagnostic_view.ts",
     "test:contract-preview": "node --experimental-strip-types ../scripts/test_contract_preview.ts",
@@ -97,7 +97,14 @@
     "test:e2e:meeting-notes": "node --experimental-strip-types ../scripts/e2e_meeting_notes.ts",
     "test:e2e:email-polish": "node --experimental-strip-types ../scripts/e2e_email_polish.ts",
     "test:e2e:invoice-booking": "node --experimental-strip-types ../scripts/e2e_invoice_booking.ts",
-    "test:e2e:code-explain": "node --experimental-strip-types ../scripts/e2e_code_explain.ts"
+    "test:e2e:code-explain": "node --experimental-strip-types ../scripts/e2e_code_explain.ts",
+    "typecheck:ts": "tsc --noEmit -p tsconfig.json",
+    "test:assert-guard": "node --experimental-strip-types ../scripts/test_assert_guard.ts",
+    "test:preview-routing-guard": "node --experimental-strip-types ../scripts/test_preview_routing_guard.ts",
+    "test:repetition": "node --experimental-strip-types ../scripts/test_repetition_recovery.ts",
+    "test:e2e:ui": "node --experimental-strip-types ../scripts/e2e_ui_behavior.ts",
+    "test:model-dir-persist": "node --experimental-strip-types ../scripts/test_model_dir_persistence.ts",
+    "test:e2e:restore-dir": "node --experimental-strip-types ../scripts/e2e_restore_model_dir.ts"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.12.4",
@@ -107,6 +114,8 @@
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.12.4",
+    "@types/node": "^22.20.7",
+    "typescript": "^5.7.2",
     "vite": "^7.3.7"
   }
 }

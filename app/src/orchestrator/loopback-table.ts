@@ -42,10 +42,28 @@
 
 import rawTable from './loopback-table.json' with { type: 'json' }
 
-/** (url, 是否应当放行) —— 跨语言共享的判定表 */
-export const LOOPBACK_VERDICT_TABLE: ReadonlyArray<readonly [string, boolean]> = rawTable as ReadonlyArray<
-  readonly [string, boolean]
->
+/**
+ * (url, 是否应当放行) —— 跨语言共享的判定表
+ *
+ * ★★★★ 第三十八轮：用 `map` + `as const` 代替整体断言 ★★★★
+ *
+ * ★★ 原来写的是：
+ *   `rawTable as ReadonlyArray<readonly [string, boolean]>`
+ *   → JSON 导入的数组元素类型是 `(string | boolean)[]`（**联合数组**，不是元组）
+ *   → 直接断言成元组数组，TS 判定「可能是有意的」但又「不充分重叠」
+ *   → tsc 报 TS2352
+ *
+ * ★★ 为什么用 `map` 而不是 `as unknown as`：
+ *   `as unknown as X` 是**强行告诉编译器「相信我」** —— 它绕过检查，
+ *   若 JSON 里真有一行不是 `[string, boolean]`，**运行时才会炸**
+ *   → `map` 是在**编译期**把每一行构造成元组（`as const` 让字面量不拓宽）
+ *   → 若某行形状不对，**别的检查**（如 Rust 侧校验）仍能发现
+ *
+ * ★★ 运行时行为**完全不变**（还是同一批行，只是重新构造数组）
+ */
+export const LOOPBACK_VERDICT_TABLE: ReadonlyArray<readonly [string, boolean]> = (
+  rawTable as Array<[string, boolean]>
+).map(([url, ok]) => [url, ok] as const)
 
 /**
  * ★ 校验一张判定表在某个实现下是否全部通过

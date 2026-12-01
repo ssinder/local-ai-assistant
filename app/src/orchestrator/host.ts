@@ -252,6 +252,24 @@ export interface NodeFsLike {
   readFile(path: string, enc: 'utf8'): Promise<string>
   readFile(path: string): Promise<Buffer>
   writeFile(path: string, data: string, enc: 'utf8'): Promise<void>
+  /**
+   * ★★★★ 二进制写入的重载（第三十八轮补）★★★★
+   *
+   * ★★ 为什么必须补（而不是在调用点加 `'utf8'`）：
+   *   Node 的 `fs.writeFile(path, data)` **两参数形式**支持 Uint8Array，
+   *   而上面的签名只声明了「字符串 + utf8」→ 调用点合法但类型不匹配
+   *   → tsc 报 TS2554「Expected 3 arguments, but got 2」
+   *
+   * ★★★ 为什么**绝不能**在调用点加 `'utf8'`：
+   *   `writeFile(p, data, 'utf8')` 会把 Uint8Array **按 utf8 编码**再写
+   *   → .docx 是 ZIP 二进制 → **静默损坏**（文件能打开但内容全乱）
+   *   → 而这类损坏**极难察觉**（直到用户发现文档打不开）
+   *
+   * ★★ 判据：**类型不匹配时，先问「改类型还是改调用点？」**
+   *   → 改调用点可能改变**运行时语义**（本例：损坏二进制）
+   *   → 改类型只是让类型追上真实 API → **永远优先改类型**
+   */
+  writeFile(path: string, data: Uint8Array): Promise<void>
   mkdir(path: string, opts: { recursive: boolean }): Promise<unknown>
   stat(path: string): Promise<{ isFile(): boolean; size: number }>
   readdir(path: string, opts: { withFileTypes: true }): Promise<Array<{ name: string; isDirectory(): boolean }>>

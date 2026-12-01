@@ -40,6 +40,7 @@ const SCENARIOS_ROOT = resolve(import.meta.dirname, '../app/scenarios')
 
 let passed = 0
 let failed = 0
+let skipped = 0
 
 function check(name: string, cond: boolean, detail = ''): void {
   if (cond) {
@@ -49,6 +50,46 @@ function check(name: string, cond: boolean, detail = ''): void {
     failed++
     console.log(`  ✗ ${name}${detail ? `\n      ${detail}` : ''}`)
   }
+}
+
+/**
+ * ★ 跳过一整段断言（需要引擎但引擎不在）
+ *
+ * ★★ 为什么要有它（第三十八轮审计）：
+ *   降级**不能**靠「把断言条件改成永远为真」——
+ *   那是「空承诺」：看起来有守卫，其实永远不生效。
+ *   → 正确做法：**显式计入 skipped**，并在结尾**如实汇报**
+ *   → 让「没跑」和「跑过了」在输出上**可区分**。
+ */
+function skipSection(reason: string): void {
+  skipped++
+  console.log(`  · [skip] ${reason}`)
+}
+
+/**
+ * ★★★★★ 抗模型波动的整轮重试 ★★★★★
+ *
+ * ★★★ 为什么必须有（第三十八轮审计实测）：
+ *   2B 模型**偶发**编造代码里不存在的名字 → 业务规则拦下 → 流程失败
+ *   → 实测 `§4 没有 previous 那条` 约 **1/4 概率**失败
+ *   → ★★★ 而**失败会让整条 npm test 主链中断** → 后 12 段全部不执行
+ *   → → 所以这里**必须**有重试，且**必须**与 §1 用同一套逻辑。
+ *
+ * ★★ 判据：**断言产品的确定行为，不断言模型的表现**
+ *   → 重试的是「整轮运行」，**不放宽断言**（放宽 = 掩盖真问题）
+ *   → 这是「整轮重试」与「放宽断言」的本质区别。
+ */
+async function runWithRetry(
+  label: string,
+  opts?: { onlyUnit?: { ordinal: number; stepId: string; previous?: unknown } },
+  maxAttempts = 5,
+): Promise<RunOutcome> {
+  let outcome = await run(opts)
+  for (let attempt = 1; attempt <= maxAttempts && !outcome.ok; attempt++) {
+    console.log(`  · ${label}第 ${attempt} 次重跑（模型波动）：${outcome.error?.slice(0, 90)}`)
+    outcome = await run(opts)
+  }
+  return outcome
 }
 
 function section(title: string): void {
@@ -167,42 +208,70 @@ async function run(opts?: {
 }
 
 async function main(): Promise<void> {
-  section('§0 引擎连通性')
-  {
-    const res = await fetch(`${BASE_URL}/health`, {
-      headers: { Authorization: `Bearer ${API_KEY}` },
-    }).catch(() => null)
-    check('引擎在跑', !!res && res.ok, '先起 llama-server（要带 --reasoning off）')
-    if (!res?.ok) {
-      console.log('\n引擎不可用，终止。')
-      process.exit(1)
-    }
+  // ══════════════════════════════════════════════════
+  // §0 引擎连通性
+  // ══════════════════════════════════════════════════
+  // ★★★★ 第五十轮后补（第三十八轮审计）：**分段降级**，不是整体中止 ★★★★
+  //
+  //   ★★★ 为什么不能「引擎不在就 exit(1)」 ★★★
+  //     原来这里直接 `process.exit(1)` → **整条 npm test 主链停在这里**
+  //     → 后面的 12 段（format-summary / code-explain / csv-tools / pdf-tools /
+  //       pdf-browser / table-analyze / summarize / meeting-notes / email-polish /
+  //       invoice-booking / numbers-shared / regressions）**从来没被执行过**
+  //     → 而 CI（ubuntu-latest）上没有 llama-server → **CI 必然红灯**
+  //
+  //   ★★ 这与「没人看的文件」是**同一个病**：
+  //     测试链后半段**看起来跑过了**（退出码正常时），实际从未运行
+  //     → 新增一个场景、放在主链尾部 → **它的测试在 CI 上一次都不会跑**
+  //
+  //   ★★★ 修法：把「需要引擎的节」与「不需要引擎的节」**分开** ★★★
+  //     → §3（场景声明检查）是**纯静态**的（loadScenario 不碰模型）
+  //     → 它在 CI 上**必须照跑**
+  //     → 只把真正需要引擎的 §1/§2/§4 降级为 [skip]
+  //
+  //   ★★ 判据：**降级要按「这段到底需不需要引擎」切，不能按「整个文件一刀切」**
+  //     一刀切 = 把本来能跑的断言也一起关掉 → 覆盖率静默下降（更隐蔽）
+  const res = await fetch(`${BASE_URL}/health`, {
+    headers: { Authorization: `Bearer ${API_KEY}` },
+  }).catch(() => null)
+  const hasEngine = !!res && res.ok
+
+  if (!hasEngine) {
+    console.log('\n[skip] 真机部分（需要 llama-server）：未检测到引擎。')
+    console.log('       起法：cd app/src-tauri/binaries && ./llama-server --model <abs.gguf> \\')
+    console.log('             --host 127.0.0.1 --port 8399 --api-key testkey123 --reasoning off')
+    console.log('       ★ 纯静态断言（§3 场景声明）**照常执行** —— 不做整体中止。')
   }
 
   // ══════════════════════════════════════════════════
   // §1 完整跑（基线）
   // ══════════════════════════════════════════════════
   section('§1 完整跑（基线：所有块都跑）')
+  // ★ `full` 提到外层：§2 与 §4 都要拿它当基线
+  let full: RunOutcome = { ok: false, error: '（引擎不可用，未运行）', llmCalls: 0, steps: [], chunkExplanations: undefined, outText: '', usage: undefined }
+  if (!hasEngine) {
+    skipSection('§1 完整跑需要引擎')
+  } else {
   // ★ 抗模型波动（2B 偶尔编造名字 → 业务规则拦下 → 流程失败）
-  let full = await run()
-  for (let attempt = 1; attempt <= 5 && !full.ok; attempt++) {
-    console.log(`  · 基线第 ${attempt} 次重跑（模型波动）：${full.error?.slice(0, 90)}`)
-    full = await run()
-  }
+  // ★ 统一走 runWithRetry —— §1 与 §4 必须是**同一套**抗波动逻辑（第三十八轮审计）
+  full = await runWithRetry('基线')
   {
     check('完整跑成功', full.ok, `错误：${full.error}`)
     check('★ 处理了多块', (full.chunkExplanations?.length ?? 0) >= 3, `实际 ${full.chunkExplanations?.length} 块`)
     check('★ 模型调用次数 = 块数（每块一次）', full.llmCalls >= 3, `实际 ${full.llmCalls} 次`)
     console.log(`  · 基线：${full.chunkExplanations?.length} 块，${full.llmCalls} 次模型调用`)
   }
+  }
 
   // ══════════════════════════════════════════════════
   // §2 只重跑第 2 块（核心能力）
   // ══════════════════════════════════════════════════
   section('§2 只重跑第 2 块（其余沿用上次结果）')
-  {
+  if (!hasEngine) {
+    skipSection('§2 只重跑第 2 块需要引擎')
+  } else {
     const previous = full.chunkExplanations
-    const replay = await run({
+    const replay = await runWithRetry('§2-只重跑第2块', {
       onlyUnit: { ordinal: 2, stepId: 'explain_chunks', previous },
     })
 
@@ -269,10 +338,13 @@ async function main(): Promise<void> {
   // §4 判决性实验
   // ══════════════════════════════════════════════════
   section('§4 判决性实验')
-  {
+  if (!hasEngine) {
+    skipSection('§4 判决性实验需要引擎')
+  } else {
     // ★ 破坏判据：**不传** previous → 拿不到旧产出
     //   → 按设计会「老实跑那一项」而不是假装沿用
-    const noPrev = await run({
+    // ★ 用 runWithRetry —— 与 §1 同一套抗波动逻辑（第三十八轮审计：这里原先没有重试）
+    const noPrev = await runWithRetry('§4-无previous', {
       onlyUnit: { ordinal: 2, stepId: 'explain_chunks' },
     })
     check(
@@ -282,7 +354,7 @@ async function main(): Promise<void> {
     )
 
     // ★ 破坏判据：**只Unit 的 stepId 指错** → 不该有任何优化效果
-    const wrongStep = await run({
+    const wrongStep = await runWithRetry('§4-错stepId', {
       onlyUnit: { ordinal: 2, stepId: '不存在的步骤', previous: full.chunkExplanations },
     })
     check(
@@ -296,7 +368,12 @@ async function main(): Promise<void> {
   }
 
   console.log(`\n${'─'.repeat(60)}`)
-  console.log(`通过 ${passed} 项，失败 ${failed} 项`)
+  // ★★ 跳过项**如实单列** —— 不混进「通过」也不混进「失败」
+  //   → 让「没跑」和「跑过了」在输出上可区分（否则 CI 上看不出覆盖下降）
+  console.log(`通过 ${passed} 项，失败 ${failed} 项${skipped > 0 ? `，跳过 ${skipped} 项` : ''}`)
+  if (skipped > 0) {
+    console.log('  · 跳过项都是**真机断言**（需要 llama-server）；纯静态断言已全部执行。')
+  }
   if (failed > 0) {
     // ★★ 已知波动（实测）：2B 模型**偶尔**会编造代码里不存在的名字
     //   → 业务规则 `no_invented_names` 拦下 → 重试仍失败 → 流程失败。

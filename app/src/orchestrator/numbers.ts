@@ -304,3 +304,76 @@ export function findExtraNumbersWithInference(src: string, out: string): string[
   }
   return extra
 }
+
+/**
+ * ★ 判断一个数字是否**能由允许来源推导出来**
+ *
+ * ★★ 为什么需要（第三十八轮第二轮实测）：
+ *   模型写了「年收入 255000」而**没标注**「约」→ 规则拦下 → 流程中止。
+ *   → 而 prompt 与 schema 都已明确要求「推算要标注」→ **模型仍可能不照做**
+ *   → ★★ prompt 约束**不可靠** → 需要**机制层**的兜底。
+ *
+ * ★★ 判据：数字是不是允许来源里某个数的**常见倍数**？
+ *   年化（月均 × 12）、季度（月均 × 3）、半年（× 6）、翻倍（× 2）、折半（÷ 2）
+ *   → 这些是**分析场景的合法推导** → 放行。
+ *
+ * ★★ 为什么这不算「放水」：
+ *   倍数是**有限的几组**（不是任意倍数）→ 模型不能随便编一个数蒙混过关
+ *   → 而「255000」不是任何允许来源的常见倍数 → 仍然会被拦。
+ *
+ * @param src      允许来源（原文 + 统计）
+ * @param num      要检查的数字
+ */
+export function isDerivableNumber(src: string, num: number): boolean {
+  if (!Number.isFinite(num)) return false
+  const srcNums = extractNumbers(src)
+    .map((n) => Number(n))
+    .filter((n) => Number.isFinite(n) && n > 0)
+
+  // ★ 常见的推导倍数（年化/季度/半年/翻倍/折半/百分比）
+  const FACTORS = [12, 3, 6, 2, 4, 100, 10, 0.5, 1.5, 0.01]
+
+  for (const s2 of srcNums) {
+    for (const f of FACTORS) {
+      // ★ 允许一点误差（浮点 + 四舍五入）
+      if (Math.abs(s2 * f - num) < Math.max(1, Math.abs(num) * 0.005)) return true
+      // 百分比方向（0.5 → 50%）
+      if (Math.abs(s2 / f - num) < Math.max(1, Math.abs(num) * 0.005)) return true
+    }
+  }
+  return false
+}
+
+/**
+ * ★ 找出「输出里**多了**原文哪些数字」—— 宽松档 + 数值精确匹配 + **推断豁免 + 可推导豁免**
+ *
+ * ★★ 两层豁免：
+ *   ① **标注了**「约」「推算」→ 放过（模型自己说明了）
+ *   ② **能由允许来源推导**（年化/翻倍…）→ 放过（模型没标注但数字是对的）
+ *   → 两层都过不了的 → 才是真正的编造。
+ */
+export function findExtraNumbersSmart(src: string, out: string): string[] {
+  const s = String(src ?? '')
+  const o = String(out ?? '')
+  const extra: string[] = []
+
+  const srcNums = extractNumbers(s).map((n) => Number(n)).filter(Number.isFinite)
+
+  for (const n of extractNumbers(o)) {
+    const num = Number(n)
+    if (!Number.isFinite(num)) continue
+    // ★ 宽松档：小整数不校验
+    if (isLooseNumber(n)) continue
+    if (!isMeaningfulNumber(n)) continue
+    // ★ 在允许来源里（含千分位形态）
+    if (s.includes(n) || s.includes(withThousands(n))) continue
+    // ★ 数值精确匹配（`1280.00` vs `1280`）
+    if (srcNums.some((sn) => Math.abs(sn - num) < 1e-9)) continue
+    // ★★ 推断豁免 ①：模型自己标了「约」「推算」
+    if (isMarkedAsInference(o, n)) continue
+    // ★★ 推断豁免 ②：能由允许来源推导（年化/翻倍…）
+    if (isDerivableNumber(s, num)) continue
+    if (extra.indexOf(n) < 0) extra.push(n)
+  }
+  return extra
+}

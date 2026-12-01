@@ -14,7 +14,7 @@
 
 expect:
   # 顶层步骤数（读+算 → 解读 → 导出）
-  steps: 3
+  steps: 5
 
   outputs:
     - name: analysis
@@ -28,7 +28,10 @@ expect:
       required: true
 
   usesForeach: false
-  hasBusinessRules: true
+  # ★★★ 第三十八轮：**业务规则从 LLM 步骤移到清理步骤** ★★★
+  #   → LLM 步骤**不挂**业务规则（挂了会阻断 → 整个分析失败）
+  #   → 改由 `sanitize` 步骤**剔除**违规内容 + **如实告知**
+  hasBusinessRules: false
   # ★ 不声明 guardMode ——
   #   内容守恒护栏住在 **foreach** 里（逐项处理时），
   #   而本场景是**单个 LLM 步骤**，压根不走那条护栏 → 没有可声明的模式。

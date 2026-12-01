@@ -101,6 +101,19 @@ import {
 import {
   renderOutputPreview as renderOutputPreviewHtml,
   renderContractReportPreview,
+  // ★★★★★ 第三十八轮：补上漏掉的 import —— 这是**真缺陷**，不是风格问题 ★★★★★
+  //   → `renderTextPreview` 在 output-preview.ts 里**有定义**，
+  //     但这里**没 import** → 走到「产出是纯文本」的分支时浏览器抛 ReferenceError
+  //     → **9 个场景的预览全白屏**（code-explain / summarize / table-analyze /
+  //       translate / email-polish / invoice-booking / meeting-notes / paper-polish）
+  //   ★★ 为什么一直没被发现：
+  //     ① Vite 构建**不报**（它不做作用域检查，未定义标识符要到运行时才炸）
+  //     ② e2e 与单测都**直接 import output-preview.ts 调用渲染函数**，
+  //        绕过了 main.ts 的**分支选择逻辑** → 从未执行到那个调用点
+  //     → ★ 这就是「测试验的是工具能用，产品验的是接线对不对」——
+  //        两者可以一个绿一个崩（**测试必须走产品那条路径**）。
+  //   → ★★ 现在靠 `tsc --noEmit` 守住（类型检查能发现未定义标识符）。
+  renderTextPreview,
 } from './orchestrator/output-preview.ts'
 // ★ 翻译对照表预览（第四十五轮新增）—— 独立模块（数据形状与前两个不同）
 import {
@@ -1034,6 +1047,12 @@ async function runAutoConfigure(): Promise<void> {
         return
       }
       state.modelDir = dir
+      // ★ 第三十九轮：记住它（下次启动不用再选）
+      try {
+        await invoke('remember_model_dir', { dir })
+      } catch (e) {
+        console.warn('记住模型目录失败：', e)
+      }
     }
 
     // 2. 交给 Rust 侧做检测与选型
@@ -1135,11 +1154,61 @@ async function downloadRecommendedModel(): Promise<void> {
   }
 }
 
+/**
+ * ★★★★★ 恢复「上次选的模型目录」（第三十九轮新增）★★★★★
+ *
+ * ★★ 真机实测发现的体验缺陷：
+ *   `state.modelDir` 之前**只在内存里** → **每次启动 App 都要重新选一遍**
+ *   → 用户体验：装好模型后，每次打开 App 都要再点一次「选择模型文件夹」
+ *   → 而「重新检测」还会再跑一遍硬件探测（本地机上要几秒）
+ *
+ * ★★★ 为什么不违反隐私红线 ★★★
+ *   隐私红线针对**用户内容**（文件内容、会话、产出物）
+ *   → 而模型目录是**用户主动选择的偏好设置**（像「上次打开的文件夹」）
+ *   → ★ 判据：**「用户的选择」≠「用户的内容」**
+ *   → 只存一个路径字符串，不存任何文件内容
+ *
+ * ★★ 为什么失败要静默 ★★
+ *   读不到 / 目录已被删掉 → **当作没设置过**（用户会重新选）
+ *   → 不弹错误框（那会让正常启动变成「一进来就报错」）
+ */
+async function restoreModelDir(): Promise<void> {
+  try {
+    const dir = await invoke<string | null>('recall_model_dir')
+    if (!dir) {
+      // ★★★ 没记住（或目录已被删掉）→ 这是**正常**情况，不提示 ★★★
+      //   → 用户第一次用、或换了文件夹，都会走这里
+      console.info('没有记住的模型目录（首次使用或目录已被删除）')
+      return
+    }
+    state.modelDir = dir
+    state.models = await invoke<ModelFile[]>('list_models', { dir })
+    // ★ 恢复后直接跑自动配置 → 一进来就能看到「已选模型 + 硬件 + 场景」
+    await runAutoConfigureWithDir(dir)
+  } catch (e) {
+    // ★★ 失败要**让用户看见**（不能静默）★★
+    //   → 静默 = 用户看到「还没有找到模型文件」，却不知道为什么
+    //   → 而 App 内部其实**记得**那个目录 → 界面在撒谎
+    //   ★★ 判据：**「恢复失败」也是一种失败形态**，必须有出口
+    console.warn('恢复上次选择的模型目录失败：', e)
+    showMessage(
+      '上次选的模型文件夹没能恢复（可能已被移动或删除）。请点「检测我的电脑并自动配置」重新选择。',
+      'warn',
+    )
+  }
+}
+
 async function scanModels(): Promise<void> {
   const dir = await invoke<string | null>('pick_directory')
   if (!dir) return
   try {
     state.modelDir = dir
+    // ★ 第三十九轮：记住它（下次启动不用再选）
+    try {
+      await invoke('remember_model_dir', { dir })
+    } catch (e) {
+      console.warn('记住模型目录失败：', e)
+    }
     state.models = await invoke<ModelFile[]>('list_models', { dir })
     // ★ 手动选了别的目录 → 重新跑一次自动配置，
     //   让选型结果跟着目录更新（而不是沿用旧目录的结论）
@@ -1158,8 +1227,37 @@ async function runAutoConfigureWithDir(dir: string): Promise<void> {
     if (!state.manualOverride) {
       state.selectedModel = result.modelPath
     }
-    renderAutoReport()
+    // ★★★★ 第三十九轮：把「硬件」「已选模型」两张卡片显示出来 ★★★★
+    //   ★★ 为什么原来没有（这是「恢复路径」的真实缺陷）：
+    //     这两行 `display = 'block'` 只写在 `runAutoConfigure()`（完整流程）里
+    //     → 而「恢复上次目录」走的是 `runAutoConfigureWithDir()`
+    //     → 卡片永远保持 `display:none`
+    //     → ★★ 结果：**命令都调了、状态都对了，但用户什么也看不见**
+    //       （界面在「说谎」：内部有模型，界面显示「还没有找到模型文件」）
+    //   → ★ 判据：**「状态对了」不等于「用户看得见」**
+    //
+    // ★★★★ 为什么放在 `renderAutoReport()` **之前** ★★★★
+    //   `renderAutoReport()` 会读 `selection` 的很多字段 →
+    //   → 数据不完整时它可能抛错
+    //   → 而它一抛错，下面的 `render()` 与「显示卡片」**全都不执行**
+    //   → ★★ 结果：**一张卡片都看不见**（用户被卡在首屏）
+    //   → ★ 判据：**「让用户看见」比「把报告画漂亮」更重要**
+    //     → 先把卡片亮出来（用户至少能看到「找到了模型」）
+    //     → 再渲染报告（失败也不影响卡片可见）
+    $('#card-hw').style.display = 'block'
+    $('#card-model').style.display = 'block'
     render()
+    // ★★★ 报告渲染**单独兜住** ★★★
+    //   → 它读 `selection` 的很多字段；数据不全时可能抛错
+    //   → 而它一抛错，整段就进 catch → 用户看到「自动配置失败」
+    //     （**但模型其实找到了！** → 界面在撒谎）
+    //   → ★ 判据：**部分成功就该展示部分成功**，
+    //     而不是因为「一个次要环节失败」把主成果也丢掉
+    try {
+      renderAutoReport()
+    } catch (e) {
+      console.warn('自动配置报告渲染失败（不影响已选模型与硬件卡片）：', e)
+    }
   } catch (e) {
     showFailure('自动配置', '请确认选中的文件夹里确实有模型文件（.gguf），然后重试。', e)
   }
@@ -1982,11 +2080,16 @@ function applyRoutedScenario(scenarioId: string): void {
   const inputEl = document.querySelector<HTMLInputElement>('#intent-input')
   const raw = inputEl?.value ?? ''
   const hints = extractPrefillHints([{ manifest }], raw)
-  for (const [name, value] of Object.entries(hints)) {
-    state.scenario.values[name] = value
-  }
+  // ★★★★ 第三十八轮：预填要写进**控制器**的状态，而不是死变量 ★★★★
+  //   原来写的是 `state.scenario.values[name] = value`
+  //   → 而 `state.scenario.values` 全项目**只被写、从不被读**
+  //     （控制器用的是私有的 `this.state.values`）
+  //   → ★★ 所以预填**从来没有生效过**：
+  //     「帮我翻译成日文」→ 路由到翻译场景 → 语言仍是默认 English
+  //   → ★ 判据：**「声明了≠生效了」**
+  //     同一个语义有两个容器（main.ts 的 state + 控制器的 state）→ 值必须写进**被消费的那个**
   if (Object.keys(hints).length > 0) {
-    scenarioController?.render()
+    scenarioController?.setPrefillValues(hints)
     updateScenarioButton()
   }
 }
@@ -2373,6 +2476,16 @@ async function main(): Promise<void> {
   await detectHardware()
   render()
 
+  // ★★★★★ 第三十九轮：恢复「上次选的模型目录」★★★★★
+  //   ★★ 真机实测发现的体验缺陷：
+  //     `state.modelDir` 之前**只在内存** → **每次启动 App 都要重选一遍**
+  //     → 用户装好模型后，每次打开都要再点一次「选择模型文件夹」
+  //   ★★★ 不违反隐私红线：
+  //     存的是**用户的选择**（一个路径字符串），不是用户的内容
+  //   ★★ 恢复后**直接跑一次自动配置**（硬件探测 + 选型）
+  //     → 用户一进来就看到「已选模型 + 硬件 + 场景」，而不是空壳
+  void restoreModelDir()
+
   // ★★★ 首次加载就渲染使用统计（第三十四轮）
   //   此前 card-usage 初始 display:none，只有跑完一次场景才"凭空出现"——
   //   用户不知道有这个面板，也无法主动查看。空态「还没有使用记录」已有渲染分支。
@@ -2425,4 +2538,29 @@ async function main(): Promise<void> {
   setInterval(() => void refreshStatus(), 3000)
 }
 
-void main()
+// ★★★★ 第三十九轮：启动失败要**让用户看见**（而不是静默半死）★★★★
+//
+// ★★★★ 为什么必须加（这是真机实测暴露的隐蔽故障形态）★★★：
+//   `void main()` —— 里面任何一处抛错，Promise 就变成 rejected，
+//   而**没人 await 它** → 没有任何 UI 反馈
+//   → ★★ 结果：界面停在「渲染了一半」的状态
+//     （实测：隐私说明 + 硬件卡片显示了，但「已选模型」是空的，
+//       而 App 内部其实有设置文件 → **界面在撒谎**）
+//   → 而用户看到的是一个「卡在中间」的界面，
+//     **完全不知道出了什么事**
+//
+// ★★ 判据：**「启动流程失败」也是一种失败形态**，不能没有出口
+//   → 失败时要给用户**可操作**的提示（不是「未知错误」）
+void main().catch((e: unknown) => {
+  console.error('[启动失败]', e)
+  try {
+    showFailure(
+      '启动',
+      '界面初始化时出错了。可以关掉应用重开；若反复出现，请把下面的信息反馈给开发者。',
+      e,
+    )
+  } catch {
+    // ★ showFailure 自己也可能失败（DOM 还没就绪）→ 至少别让异常逃出去
+    console.error('[启动失败] 且无法显示提示', e)
+  }
+})

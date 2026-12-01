@@ -74,6 +74,14 @@ tools:
     module: tools/analyze.ts
     export: analyzeTableTool
     network: none
+  - name: sanitize_analysis
+    module: tools/analyze.ts
+    export: sanitizeAnalysisTool
+    network: none
+  - name: render_analysis
+    module: tools/analyze.ts
+    export: renderAnalysisTool
+    network: none
 
 steps:
   # ── 1. 读表格 + 算统计（脚本，场景自带工具）──────────
@@ -115,74 +123,57 @@ steps:
     #   ★ 与 translate / code-explain 的区别：
     #     那两个场景是 **foreach**（逐段翻译/逐块解释）→ 需要显式关闭；
     #     本场景不是 foreach → 没有这条护栏可关。
-    businessRules:
-      - id: no_invented_numbers
-        description: 结论里引用的数字必须真的出现在表格或统计里
-        check: |
-          (value, ctx) => {
-            const upstream = (ctx && ctx.upstream) || {};
-            const stats = upstream['stats'];
-            if (!stats || typeof stats !== 'object') return null;
-            // ★ 允许的「数字来源」= 程序算好的统计 + 原始表格文本
-            const allowed = JSON.stringify(stats) + ' ' + String(stats['tableText'] || '');
-            const out = String((value && value['结论']) || '')
-              + ' ' + (((value && value['发现']) || []).join(' '))
-              + ' ' + (((value && value['注意']) || []).join(' '));
-            if (!allowed || !out) return null;
+    # ★★★★ 第三十八轮：**「编造数字」不再阻断，而是「剔除 + 如实告知」 ★★★★
+    #
+    #   ★★★★ 实测（真机 e2e 连续抓到的真缺陷）：
+    #     模型**偶发**（约 20~30%）在结论里编一个数字（如「年收入 15000」）
+    #     → 硬规则拦下 → 重试 → 模型又编 → 重试耗尽 → **整个分析失败**
+    #     → ★★ 而**统计（程序算的）完全正确**（合计、均值、极值都对）
+    #     → 用户只想看个分析，却什么都没拿到。
+    #
+    #   ★★ 判据：「整份作废」vs「剔除违规部分」——
+    #     违规的是**模型的一两句话**，不是**程序算的统计**
+    #     → 正确做法是**剔除违规内容、保留正确部分**，并**如实告知用户剔了什么**
+    #     → 这与「部分成功 ≠ 失败」的既有立场一致（第二十六轮）。
+    #
+    #   ★★ 所以：**这里不挂业务规则**（挂了就阻断），
+    #     改由下面的 `sanitize` 步骤做清理。
+    #   ★ schema 仍然约束结构（结论/发现/注意 三个字段）—— 那部分该严格。
 
-            // ★★★ 第三十七轮：改用**共享的数字规则库**（宽松档 + 数值精确匹配）★★★
-            //   → 提取、判「值得校验」、判「是不是编号」、比对全在一处
-            //   → 与 translate / summarize / email-polish / invoice-booking 共用实现
-            //
-            // ★★ 为什么表格场景要用**宽松档**：
-            //   实测（真机 e2e 抓到的误伤）：
-            //   模型在结论里写「缺失了 6 月、7 月、8 月…」——
-            //   这里的 6/7/8 是**月份编号**，不是「表格里的数据」
-            //   → 一刀切校验 → 把合法的描述判成「编造数字」→ **流程中止**。
-            //   → 宽松档：小于 100 的整数 → 当编号/月份/序号，放过。
-            //
-            // ★★ 为什么还要「数值精确匹配」层：
-            //   原文写 `1280.00`、输出写 `1280` → 字符串不同但**数值相同**
-            //   → 不该报「编造数字」。只有字符串包含会**误报**。
-            // ★★★ 第三十八轮：加**推断豁免** ★★★
-            //   ★★ 真机 e2e 抓到的真实误伤：
-            //     模型写「年收入约 15000」—— 15000 是从表格**推断**出来的
-            //     （月均 × 12），表格里当然没有这个数
-            //     → 原规则（只认原文出现过的数字）→ 判成「编造」→ **整个流程中止**
-            //     → ★★ 而「分析」这个场景的**本质就是推断** ——
-            //       把推断判成编造 = 等于禁掉了这个场景的核心能力。
-            //   → 修法：模型**自己标注**了「约」「推算」「估计」→ 放过；
-            //     没标注的新数字 → 仍然拦（真正的编造）。
-            //   → ★ 而且这让**用户也能看懂**：看到「约 15000」就知道是推算的。
-            const extra = findExtraNumbersWithInference(allowed, out);
-            if (extra.length === 0) return null;
-            return '结论里出现了表格里没有的数字：' + extra.join('、') +
-              ' —— 请只引用表格和统计里真实存在的数字。';
-          }
+  # ── 2b. 清理违规内容（脚本）────────────────────────────
+  #   ★ 剔除含「表格里没有的数字」的发现/结论条目，
+  #   ★ 并记录被剔除的内容 → 导出时如实告知用户。
+  - id: sanitize
+    label: 剔除对不上的数字
+    type: script
+    tool: sanitize_analysis
+    args:
+      analysis: "{{steps.interpret.value}}"
+      stats: "{{steps.analyze.value}}"
+    permission: none
+    output: clean
+  # ── 4. 排版（脚本）───────────────────────────────────
+  #   ★★ 为什么由工具排版而不是模板：
+  #     模板**不支持条件**（`{{#if}}`）→「有被剔除的内容时才显示那一节」做不到
+  #     → 而且被剔除的内容**必须如实展示**给用户 → 由工具拼。
+  - id: render
+    label: 排版成分析结果
+    type: script
+    tool: render_analysis
+    args:
+      clean: "{{steps.sanitize.value}}"
+      stats: "{{steps.analyze.value}}"
+    permission: none
+    output: markdown
 
-  # ── 4. 导出（脚本 + 权限确认）────────────────────────
+  # ── 5. 导出（脚本 + 权限确认）────────────────────────
   - id: export
     label: 保存分析结果
     type: script
     tool: write_file
     args:
       path: "{{output.path}}"
-      content: |
-        # 表格分析
-
-        {{steps.interpret.value}}
-
-        ---
-
-        ## 程序算好的统计
-
-        {{steps.analyze.value.statsText}}
-
-        ## 原始表格
-
-        {{steps.analyze.value.tableText}}
-      # ★ 产出物验收（minChars）—— 防「写成功但内容是垃圾」
-      #   ★ 与其它 13 个导出步骤保持一致（实测发现只有这个漏了）
+      content: "{{steps.render.value}}"
       accept:
         minChars: 30
     permission: write

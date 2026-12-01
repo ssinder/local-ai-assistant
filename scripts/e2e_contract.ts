@@ -111,6 +111,8 @@ async function runOne(
   outPath: string
   events: RunnerEvent[]
   error?: string
+  /** ★ 规则扫描结果（确定性，用于判决性实验） */
+  ruleScan?: any
 }> {
   const workdir = mkdtempSync(join(tmpdir(), `e2e-contract-${label}-`))
   // ★★★★★ 第五十轮：支持喂 **PDF**（不只是 txt）★★★★★
@@ -154,6 +156,14 @@ async function runOne(
     output: { path: outPath },
     grantedPaths: [workdir],
     maxRetries: 2,
+    // ★★★ 第五十八轮：暴露**规则扫描**结果 ★★★
+    //   → 判决性实验要比较的是**确定性**的部分（规则命中）
+    //   → 而不是模型判定的风险条数（模型本来就会波动）
+    //
+    // ★★ 注意：`exposeOutputs` 是**白名单** ——
+    //   只回传点名的输出（实测踩到：只写 `['rule_scan']`
+    //   → `report` 不再回传 → 13 项断言全挂）。
+    exposeOutputs: ['rule_scan', 'report', 'clause_finding', 'flagged'],
     // 写出文件要用户确认 —— 这里直接放行
     confirm: async () => '允许',
   })
@@ -174,6 +184,8 @@ async function runOne(
     ok: res.ok,
     executed,
     report,
+    // ★ 规则扫描结果（确定性）
+    ruleScan: (res as unknown as { outputs?: Record<string, unknown> }).outputs?.['rule_scan'],
     outPath,
     events,
     error: res.error?.message,
@@ -306,11 +318,38 @@ async function main(): Promise<void> {
     if (pdfResult?.report) {
       // ★★★ 内容等价的判据：**两边都检出了风险**，且数量相当
       // ★ 字段名是中文的「风险点」（场景产出用中文键）
-      const txtRisk = (risky.report?.['风险点'] ?? []).length
-      const pdfRisk = (pdfResult.report?.['风险点'] ?? []).length
+      const txtRisks = (risky.report?.['风险点'] ?? []).map((r: { 风险描述?: string; 条款?: string }) =>
+        `${r?.条款 ?? '?'} ${r?.风险描述 ?? ''}`.slice(0, 40))
+      const pdfRisks = (pdfResult.report?.['风险点'] ?? []).map((r: { 风险描述?: string; 条款?: string }) =>
+        `${r?.条款 ?? '?'} ${r?.风险描述 ?? ''}`.slice(0, 40))
+      const txtRisk = txtRisks.length
+      const pdfRisk = pdfRisks.length
+      // ★★★ 第五十八轮：改成比较**规则命中**（确定性），而不是模型判定 ★★★
+      //
+      //   ★★★★ 实测踩到：原来比的是「模型判出的风险条数」——
+      //     而**模型判定本来就会波动**（实测：同一份 txt 跑 4 次，
+      //     风险条数分别是 3 / 3 / **0** / 3）
+      //     → 这条断言本质上是在断言「模型输出稳定」→ 假红。
+      //
+      //   ★★ 而「PDF 提取有没有信息损失」这个问题，
+      //     真正该比的是**确定性**的部分：
+      //       规则扫描命中的**规则 ID 集合**（同样的条款 → 同样的命中）
+      //     → 那才是「提取等价」的准确判据。
+      //
+      //   ★★ 模型判定那部分，改成「**都检出了至少一条**」——
+      //     验「两条路径都能走通并产出结论」，不断言条数相等。
+      const txtRuleIds = (risky.ruleScan?.['hits'] ?? []).map((h: { ruleId?: string }) => h.ruleId).sort()
+      const pdfRuleIds = (pdfResult.ruleScan?.['hits'] ?? []).map((h: { ruleId?: string }) => h.ruleId).sort()
+
       check(
-        '★★ 两条路径检出的风险数量一致（PDF 提取无信息损失）',
-        pdfRisk === txtRisk && pdfRisk > 0,
+        '★★★ 两条路径**规则命中的规则集合一致**（PDF 提取无信息损失）',
+        txtRuleIds.length > 0 &&
+          JSON.stringify(txtRuleIds) === JSON.stringify(pdfRuleIds),
+        `txt ${JSON.stringify(txtRuleIds)}\n      pdf ${JSON.stringify(pdfRuleIds)}`,
+      )
+      check(
+        '★★ 两条路径都产出了风险结论（都走通了）',
+        txtRisk > 0 && pdfRisk > 0,
         `txt ${txtRisk} 条｜pdf ${pdfRisk} 条`,
       )
     }

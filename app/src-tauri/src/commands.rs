@@ -473,6 +473,66 @@ pub fn revoke_directory(state: State<'_, AppState>, dir: String) -> Result<Vec<S
     Ok(perms.granted_dirs().iter().map(|p| p.to_string_lossy().to_string()).collect())
 }
 
+// ═══════════════════════════════════════════════════════════════════
+// ★★★★★ 记住「用户选的模型目录」（第三十九轮新增）★★★★★
+// ═══════════════════════════════════════════════════════════════════
+//
+// ★★★★ 为什么需要（这是**真机实测**发现的体验缺陷）★★★：
+//   `state.modelDir` 之前**只在内存里** → **每次启动 App 都要重选一遍**
+//   → 用户体验：装好模型后，每次打开 App 都要再点一次「选择模型文件夹」
+//   → 而「重新检测」还会再跑一遍硬件探测（慢）
+//
+// ★★★ 为什么不违反隐私红线 ★★★
+//   隐私红线针对的是**用户内容**（文件内容、会话、产出物）
+//   → 而模型目录是**用户主动选择的偏好设置**（像「上次打开的文件夹」）
+//   → ★ 判据：**「用户的选择」≠「用户的内容」**
+//   → 只存**一个路径字符串**，不存任何文件内容
+//   → 且这是 Tauri 应用的**标准做法**（记住上次的目录）
+//
+// ★★ 存哪：应用数据目录（app_data_dir）—— 与用量日志同一个位置
+//   → 不污染用户的 Documents / 桌面
+//
+// ★★ 为什么由 Rust 侧存而不是 localStorage：
+//   前端 localStorage 在 WebView 里，路径受 WebView 沙箱影响；
+//   而 Rust 侧有稳定的 app_data_dir → 行为可预期、可测
+
+/// 设置文件（存模型目录）
+fn model_dir_setting_file(app: &tauri::AppHandle) -> Option<PathBuf> {
+    let dir = app.path().app_data_dir().ok()?;
+    Some(dir.join("settings.json"))
+}
+
+/// ★ 读取记住的模型目录（没有则返回空串）
+#[tauri::command]
+pub fn recall_model_dir(app: tauri::AppHandle) -> Option<String> {
+    let path = model_dir_setting_file(&app)?;
+    let text = std::fs::read_to_string(path).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let dir = v.get("modelDir")?.as_str()?.trim().to_string();
+    if dir.is_empty() {
+        return None;
+    }
+    // ★★★ 目录可能已被用户删掉 / 移动 → **要验证它还在** ★★★
+    //   → 否则前端会拿着一个不存在的目录去调 list_models → 报错很难懂
+    if !std::path::Path::new(&dir).is_dir() {
+        return None;
+    }
+    Some(dir)
+}
+
+/// ★ 记住模型目录（用户选择后调用）
+#[tauri::command]
+pub fn remember_model_dir(app: tauri::AppHandle, dir: String) -> Result<(), String> {
+    let path = model_dir_setting_file(&app).ok_or("取不到应用数据目录")?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("创建数据目录失败: {}", e))?;
+    }
+    let value = serde_json::json!({ "modelDir": dir.trim() });
+    let text = serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?;
+    std::fs::write(&path, text).map_err(|e| format!("写入设置失败: {}", e))?;
+    Ok(())
+}
+
 /// 已授权目录列表
 #[tauri::command]
 pub fn granted_directories(state: State<'_, AppState>) -> Vec<String> {

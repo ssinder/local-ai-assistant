@@ -192,6 +192,72 @@ async function main(): Promise<void> {
     )
   }
 
+  // ★★★★ 第三十八轮：text 类型的预填 ★★★★
+  //
+  // ★★★ 为什么（这是「注释描述了一个不存在的机制」）★★★
+  //   `extractPrefillHints` 的注释明确承诺：
+  //     「text 输入 → 只有当输入里有明显的『X：Y』或『投X』结构时才抽」
+  //   但实现**只处理 enum** → text 从来没被抽过
+  //   → `resume-rewrite` 的 `target_role`（text 类型）**永远预填不了**
+  //   → ★★ 而「注释里写了、代码里没有」= **空承诺**（比没有更糟）
+  section('§5.2 text 类型的预填（第三十八轮补）')
+  {
+    // 造一个带 text 输入的场景（复用真实的 resume-rewrite 声明形状）
+    const withText = [
+      {
+        manifest: {
+          id: 'resume-rewrite',
+          inputs: [
+            {
+              name: 'target_role',
+              type: 'text',
+              label: '你想投什么岗位',
+              required: true,
+            },
+          ],
+        } as never,
+      },
+    ]
+
+    const job = extractPrefillHints(withText, '帮我把简历改一下，投后端开发工程师')
+    check(
+      '★ 「投X」式能抽出目标岗位',
+      job['target_role'] === '后端开发工程师',
+      `实际：${JSON.stringify(job)}`,
+    )
+
+    const colon = extractPrefillHints(withText, '目标岗位：后端开发')
+    check(
+      '★ 「X：Y」式能抽出目标岗位',
+      colon['target_role'] === '后端开发',
+      `实际：${JSON.stringify(colon)}`,
+    )
+
+    const none = extractPrefillHints(withText, '帮我处理一下这个简历')
+    check(
+      '★ 没有明确结构时**不抽**（宁可少抽也不要抽错）',
+      none['target_role'] === undefined,
+      `实际：${JSON.stringify(none)}`,
+    )
+
+    // ★ 判决性实验：**非岗位类**的 text 字段不能用「投X」式抽
+    //   （否则「投」会泛化到所有字段 → 抽出乱七八糟的东西）
+    const otherField = [
+      {
+        manifest: {
+          id: 'x',
+          inputs: [{ name: 'note', type: 'text', label: '备注', required: false }],
+        } as never,
+      },
+    ]
+    const other = extractPrefillHints(otherField, '投后端开发工程师')
+    check(
+      '★ 非岗位类字段不乱抽（避免「投」泛化）',
+      other['note'] === undefined,
+      `实际：${JSON.stringify(other)}`,
+    )
+  }
+
   // ══════════════════════════════════════════════════════
   // §6 判决性实验 —— 证明断言不恒真
   // ══════════════════════════════════════════════════════

@@ -183,6 +183,46 @@ function main(): void {
       grab(indexHtml) === grab(previewHtml) && grab(indexHtml).length > 0,
       `index: ${grab(indexHtml)}\n     preview: ${grab(previewHtml)}`,
     )
+
+    // ★★★★ 第三十八轮：多文件列表的样式同样不许漂移 ★★★★
+    //
+    // ★★ 背景：`file-card.ts::renderFilesCard` 渲染
+    //   `.file-items > .file-item > (.file-item-name / .file-item-x)`
+    //   而两个 HTML 里**从来没有**这些样式
+    //   → 已选文件列表是**裸 div**（✕ 按钮没有形状、没有间距）
+    //   → 用户看到的是「坏掉的多文件卡片」
+    //
+    // ★★ 判据同 §3.5：**两页样式内容必须一致**，不只是「都有」
+    for (const [name, html] of [
+      ['index.html', indexHtml],
+      ['preview.html', previewHtml],
+    ] as const) {
+      check(
+        `★ ${name} 有 .file-items 样式（多文件列表不能是裸 div）`,
+        html.includes('.file-items'),
+        '多文件卡片会看起来像坏掉了',
+      )
+      check(
+        `★ ${name} 有 .file-item-x 样式（✕ 按钮要有形状）`,
+        html.includes('.file-item-x'),
+      )
+    }
+
+    // ★ 关键：两页的**内容一致**（逐条比对，不只是「都有」）
+    const grabBlock = (html: string, selector: string): string => {
+      const re = new RegExp(`\\${selector}\\s*\\{[^}]*\\}`)
+      const m = html.match(re)
+      return m ? m[0].replace(/\s+/g, ' ').trim() : ''
+    }
+    for (const sel of ['.file-items', '.file-item', '.file-item-name', '.file-item-x']) {
+      const a = grabBlock(indexHtml, sel)
+      const b = grabBlock(previewHtml, sel)
+      check(
+        `★★ 两页的 ${sel} 样式**完全一致**`,
+        a.length > 0 && a === b,
+        `index: ${a || '（无）'}\n     preview: ${b || '（无）'}`,
+      )
+    }
   }
 
   section('§4 判决性实验')

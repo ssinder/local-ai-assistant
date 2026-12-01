@@ -42,6 +42,8 @@ import {
   parseCsv,
 } from '../../../src/orchestrator/csv-tools.ts'
 import type { ScriptToolContext } from '../../../src/orchestrator/runner.ts'
+// ★ 共享的数字规则库（第三十八轮）—— 与其它场景同一份实现
+import { findExtraNumbersSmart } from '../../../src/orchestrator/numbers.ts'
 
 // ─────────────────────────────────────────────────────────────
 // 类型
@@ -359,4 +361,167 @@ export const analyzeTableTool = async (
   }
 
   return result
+}
+
+/**
+ * ★★★ 清理分析结果：剔除含「表格里没有的数字」的条目 ★★★
+ *
+ * ═══════════════════════════════════════════════════════════════════
+ * 【★ 为什么是「剔除」而不是「阻断」】
+ * ═══════════════════════════════════════════════════════════════════
+ *
+ * ★★★★ 真机 e2e 连续抓到的真缺陷：
+ *   模型**偶发**（约 20~30%）在结论里编一个数字（如「年收入 15000」）
+ *   → 硬规则拦下 → 重试 → 模型又编 → 重试耗尽 → **整个分析失败**
+ *   → ★★ 而**统计（程序算的）完全正确**（合计、均值、极值都对）
+ *   → 用户只想看个分析，却什么都没拿到。
+ *
+ * ★★ 判据：
+ *   违规的是**模型的一两句话**，不是**程序算的统计**
+ *   → 正确做法是**剔除违规内容、保留正确部分**
+ *   → 并**如实告知用户剔了什么**（不能悄悄删）
+ *
+ * ★★ 这与项目既有立场一致：「部分成功 ≠ 失败」（第二十六轮）。
+ */
+export const sanitizeAnalysisTool = async (
+  args: Record<string, unknown>,
+): Promise<unknown> => {
+  const raw = args['analysis']
+  const analysis = (raw ?? {}) as {
+    结论?: string
+    发现?: string[]
+    注意?: string[]
+  }
+  const stats = (args['stats'] ?? {}) as {
+    tableText?: string
+    statsText?: string
+    byCategory?: unknown[]
+  }
+
+  // ★ 允许来源 = 原始表格 + 程序算好的统计
+  const allowed = [stats?.tableText ?? '', stats?.statsText ?? '', JSON.stringify(stats ?? {})].join(' ')
+
+  const removed: string[] = []
+  const kept: string[] = []
+
+  // ★ 逐条检查「发现」
+  const findings = Array.isArray(analysis['发现']) ? analysis['发现'] : []
+  for (const f of findings) {
+    const text = String(f ?? '').trim()
+    if (!text) continue
+    const extra = findExtraNumbersSmart(allowed, text)
+    if (extra.length > 0) {
+      // ★ 剔除这条，**并记录**（如实告知）
+      removed.push(`${text}（其中的 ${extra.join('、')} 在表格里找不到）`)
+      continue
+    }
+    kept.push(text)
+  }
+
+  // ★ 结论也检查（结论里如果编了数字，同样剔除）
+  let conclusion = String(analysis['结论'] ?? '').trim()
+  if (conclusion) {
+    const extra = findExtraNumbersSmart(allowed, conclusion)
+    if (extra.length > 0) {
+      removed.push(`结论：${conclusion}（其中的 ${extra.join('、')} 在表格里找不到）`)
+      conclusion = ''
+    }
+  }
+
+  const notes = Array.isArray(analysis['注意']) ? analysis['注意'] : []
+
+  return {
+    analysis: {
+      结论: conclusion,
+      发现: kept,
+      注意: notes,
+    },
+    removed,
+    // ★★ 有多少条被剔除 → 界面可以提示
+    removedCount: removed.length,
+  }
+}
+
+/**
+ * ★ 把清理后的分析渲染成 Markdown
+ *
+ * ★★ 为什么需要（第三十八轮）：
+ *   模板**不支持条件**（`{{#if}}`）→ 「有被剔除的内容时才显示那一节」做不到
+ *   → 而且被剔除的内容**必须如实展示**给用户 → 由工具拼。
+ */
+export const renderAnalysisTool = async (
+  args: Record<string, unknown>,
+): Promise<unknown> => {
+  const clean = (args['clean'] ?? {}) as {
+    analysis?: { 结论?: string; 发现?: string[]; 注意?: string[] }
+    removed?: string[]
+  }
+  const stats = (args['stats'] ?? {}) as {
+    statsText?: string
+    tableText?: string
+  }
+
+  const a = clean.analysis ?? {}
+  const lines: string[] = []
+  lines.push('# 表格分析')
+  lines.push('')
+
+  const conclusion = String(a['结论'] ?? '').trim()
+  if (conclusion) {
+    lines.push('**结论**')
+    lines.push('')
+    lines.push(conclusion)
+    lines.push('')
+  }
+
+  const findings = Array.isArray(a['发现']) ? a['发现'] : []
+  if (findings.length > 0) {
+    lines.push('## 发现')
+    lines.push('')
+    for (const f of findings) {
+      const t = String(f ?? '').trim()
+      if (t) lines.push(`- ${t}`)
+    }
+    lines.push('')
+  }
+
+  const notes = Array.isArray(a['注意']) ? a['注意'] : []
+  if (notes.length > 0) {
+    lines.push('## 注意')
+    lines.push('')
+    for (const n of notes) {
+      const t = String(n ?? '').trim()
+      if (t) lines.push(`- ${t}`)
+    }
+    lines.push('')
+  }
+
+  // ★★ 被剔除的内容**如实告知**（不能悄悄删）
+  const removed = Array.isArray(clean.removed) ? clean.removed : []
+  if (removed.length > 0) {
+    lines.push('## 以下内容与表格对不上，已剔除')
+    lines.push('')
+    for (const r of removed) {
+      const t = String(r ?? '').trim()
+      if (t) lines.push(`- ${t}`)
+    }
+    lines.push('')
+  }
+
+  lines.push('---')
+  lines.push('')
+  if (stats?.statsText) {
+    lines.push('## 程序算好的统计')
+    lines.push('')
+    lines.push(stats.statsText)
+    lines.push('')
+  }
+  if (stats?.tableText) {
+    lines.push('## 原始表格')
+    lines.push('')
+    lines.push(stats.tableText)
+    lines.push('')
+  }
+
+  return lines.join('\n')
 }

@@ -63,8 +63,31 @@ impl Permissions {
     }
 
     /// 撤销授权
+    ///
+    /// ★★★★ 第三十八轮：改用 `canonicalize_best_effort`（与 `grant` 一致）★★★★
+    ///
+    /// ★★★ 为什么必须改（这是一个**静默失效**的真实缺陷）★★★
+    ///   `grant()` 存的是**真实路径**（`canonicalize_best_effort`）：
+    ///     macOS 上 `/tmp` 本身是 `/private/tmp` 的符号链接
+    ///     → 授权 `/tmp/x` 实际存入 `/private/tmp/x`
+    ///   而原来的 `revoke()` 比的是**词法路径**（`normalize`）：
+    ///     撤销时传 `/tmp/x` → 拿去比的是 `/tmp/x`
+    ///     → 与存入的 `/private/tmp/x` **不相等** → `retain` 保留原记录
+    ///     → ★★ **撤销变成 no-op**（用户以为撤销了，实际授权还在）
+    ///
+    /// ★★ 为什么它极难被发现：
+    ///   ① `revoke` 的调用方（`commands.rs::revoke_directory`）
+    ///      通常先调 `granted_directories()` 拿列表再回传
+    ///      → 拿到的是**已 canonicalize 的路径** → 恰好能命中 → 看起来是好的
+    ///   ② 只有**直接传用户原始路径**（如界面上的「撤销」按钮
+    ///      记着用户当时输入的路径）才会触发
+    ///   ③ 本模块的测试**完全没有覆盖 revoke**（grep 只命中定义与调用点）
+    ///
+    /// ★★★ 判据：**「存」与「取」成对出现时，两边的规范化必须一致** ——
+    ///   `grant` 用 canonicalize，`revoke` 就必须也用 canonicalize。
+    ///   否则「写进去的」和「找出来比的」不是同一个东西 → 静默失效。
     pub fn revoke(&mut self, dir: &Path) {
-        let canon = normalize(dir);
+        let canon = canonicalize_best_effort(&normalize(dir));
         self.granted.retain(|g| g != &canon);
     }
 
@@ -402,6 +425,85 @@ mod tests {
         let out = dir.path().join("new.txt");
         write_file(&perms, &out, "x").unwrap();
         assert!(out.exists(), "应能写出新文件");
+    }
+
+    /// ★★★★ 第三十八轮：`revoke` 必须真的撤销授权 ★★★★
+    ///
+    /// ★★★ 为什么这个测试必须有（它是「静默失效」的守卫）★★★
+    ///   `grant()` 存**真实路径**（canonicalize），
+    ///   而原来的 `revoke()` 比**词法路径**（normalize）
+    ///   → 在符号链接目录下（macOS 的 `/tmp` 就是）→ 撤销是 **no-op**
+    ///   → 用户以为撤销了，实际授权还在 → **隐私承诺失效**
+    ///
+    /// ★★ 判据：**「存」与「取」成对时两边规范化必须一致**
+    #[test]
+    fn revoke_actually_revokes_through_symlinked_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        // ★ 造一个**符号链接目录**，模拟 macOS 的 `/tmp -> /private/tmp`
+        let link_parent = dir.path().join("link_parent");
+        std::fs::create_dir_all(&link_parent).unwrap();
+        let real_dir = link_parent.join("real");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        #[cfg(unix)]
+        let link = link_parent.join("link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real_dir, &link).unwrap();
+
+        let mut perms = Permissions::new();
+
+        #[cfg(unix)]
+        {
+            // ★ 授权**符号链接路径** → 存进去的是真实路径
+            perms.grant(&link).unwrap();
+            assert!(
+                perms.is_granted(&real_dir.join("a.txt")),
+                "授权后应能读到目录内的文件",
+            );
+
+            // ★★★ 撤销时传**同一个符号链接路径** → 必须真的撤销掉
+            perms.revoke(&link);
+            assert!(
+                !perms.is_granted(&real_dir.join("a.txt")),
+                "撤销后不应再能读（撤销曾经是 no-op —— grant 存真实路径，revoke 比词法路径）",
+            );
+            assert!(
+                perms.granted_dirs().is_empty(),
+                "撤销后授权列表应为空，实际：{:?}",
+                perms.granted_dirs(),
+            );
+        }
+
+        // ★ 无论平台，**直接用存进去的路径**撤销也必须生效
+        let mut perms2 = Permissions::new();
+        perms2.grant(&real_dir).unwrap();
+        perms2.revoke(&real_dir);
+        assert!(
+            perms2.granted_dirs().is_empty(),
+            "用已存储路径撤销应生效，实际：{:?}",
+            perms2.granted_dirs(),
+        );
+    }
+
+    /// ★★★★ 第三十八轮：撤销一个**未授权**的目录不应误伤别的授权 ★★★★
+    ///
+    /// ★★ 判据：撤销是「移除一条」，不是「清空全部」——
+    ///   若实现写成 `self.granted.clear()` → 撤销 A 会把 B 也删掉
+    #[test]
+    fn revoke_only_removes_the_target_directory() {
+        let mut perms = Permissions::new();
+        perms.grant(&p("/tmp/keep_me")).unwrap();
+        perms.grant(&p("/tmp/remove_me")).unwrap();
+        assert_eq!(perms.granted_dirs().len(), 2);
+
+        perms.revoke(&p("/tmp/remove_me"));
+        assert_eq!(
+            perms.granted_dirs().len(),
+            1,
+            "只应撤销目标目录，实际剩余：{:?}",
+            perms.granted_dirs(),
+        );
+        assert!(perms.is_granted(&p("/tmp/keep_me/a.txt")));
+        assert!(!perms.is_granted(&p("/tmp/remove_me/a.txt")));
     }
 
     #[test]

@@ -489,26 +489,59 @@ export function preflightParams(
   const issues: ValidationIssue[] = []
   if (!input) return { ok: true, issues }
 
-  const file = input['file']
-  if (file !== undefined) {
-    if (typeof file !== 'string' || file.trim().length === 0) {
+  // ★★★★ 第三十八轮：检查**所有**路径类输入，不只是 `file` ★★★★
+  //
+  // ★★★ 为什么（这是一个「守卫有盲区」的真实缺陷）★★★
+  //   原来只检查 `input['file']` → 而场景的输入类型有 **4 种**：
+  //     `file`（单文件）/ `files`（多选）/ `text`（文本）/ `dir`（选文件夹）
+  //   → `invoice-booking` 用 `files`、`email-polish` 用 `dir`
+  //   → 它们的路径**完全不做参数预检**：
+  //     相对路径不报、路径穿越（`..`）不报
+  //   → ★★ 而「路径穿越」是**安全相关**的检查
+  //     （虽然 Rust 授权层还会再查一遍，但那是最后一道防线，
+  //       前端这层是**给用户友好提示**的）
+  //
+  // ★★ 判据：**守卫要覆盖它声明要守的全部场景**
+  //   → 「只查 file」= 声明了「路径预检」却只覆盖了 1/4 的路径类型
+  //
+  // ★★ 怎么知道哪些是路径？—— **看值的形态**，不看字段名：
+  //   `files` 类型是**换行分隔的多个路径**（见 scenario-controller 的注释：
+  //   文件路径里不能有换行，所以换行做分隔符是安全的）
+  //   `dir` 类型是**单个目录路径**
+  //   → 所以：把值按换行拆开，逐个检查
+  const PATH_KEYS = ['file', 'files', 'dir', 'out_dir', 'output_dir', 'input_dir']
+
+  for (const key of PATH_KEYS) {
+    const value = input[key]
+    if (value === undefined || value === null) continue
+
+    // ★ 多选类型（`files`）的值是**换行分隔**的路径串
+    const paths = String(value)
+      .split('\n')
+      .map((p) => p.trim())
+      .filter((p) => p.length > 0)
+
+    if (paths.length === 0) {
       issues.push({
-        path: '$.file',
-        message: '未指定要处理的文件',
+        path: `$.${key}`,
+        message: `未指定要处理的路径: ${key}`,
         level: 'error',
       })
-    } else {
-      if (!file.startsWith('/') && !/^[A-Za-z]:[\\/]/.test(file)) {
+      continue
+    }
+
+    for (const p of paths) {
+      if (!p.startsWith('/') && !/^[A-Za-z]:[\\/]/.test(p)) {
         issues.push({
-          path: '$.file',
-          message: `文件路径必须是绝对路径: ${file}`,
+          path: `$.${key}`,
+          message: `路径必须是绝对路径: ${p}`,
           level: 'error',
         })
       }
-      if (file.split(/[\\/]/).includes('..')) {
+      if (p.split(/[\\/]/).includes('..')) {
         issues.push({
-          path: '$.file',
-          message: `文件路径包含穿越字符，已拒绝: ${file}`,
+          path: `$.${key}`,
+          message: `路径包含穿越字符，已拒绝: ${p}`,
           level: 'error',
         })
       }

@@ -187,10 +187,16 @@ async function main(): Promise<void> {
       ),
     )
     check(
-      '有业务规则（不编数字）',
-      loaded.steps.some(
-        (s) => s.type === 'llm' && (s.businessRules?.length ?? 0) > 0,
-      ),
+      // ★★★ 第三十八轮：业务规则已从 LLM 步骤移到清理步骤 ★★★
+      //   旧设计「LLM 步骤挂业务规则」→ 模型偶发编数字就被拦 → 重试耗尽 → 整个分析失败
+      //   → 而统计（程序算的）完全正确 → 用户什么都拿不到
+      //   → 新设计：**剔除违规部分 + 保留正确部分 + 如实告知**（部分成功 ≠ 失败）
+      '★ LLM 步骤**不挂**业务规则（挂了会阻断整个分析）',
+      !loaded.steps.some((s) => s.type === 'llm' && (s.businessRules?.length ?? 0) > 0),
+    )
+    check(
+      '★ 有清理步骤承担「剔除对不上的数字」职责',
+      loaded.steps.some((s) => s.type === 'script' && (s.output ?? '') === 'clean'),
     )
     check(
       '★ 工具自己读文件（统计需要结构化）',

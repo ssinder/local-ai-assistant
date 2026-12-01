@@ -241,7 +241,7 @@ impl SidecarManager {
     ///
     /// ★ 两个都找不到 → 返回 `None` → 上层按「只有 CPU」保守处理。
     pub fn candidate_binary_paths() -> Vec<PathBuf> {
-        let exe = if cfg!(target_os = "windows") {
+        let exe_name = if cfg!(target_os = "windows") {
             "llama-server.exe"
         } else {
             "llama-server"
@@ -252,13 +252,52 @@ impl SidecarManager {
         // 1. 源码树（dev 态）：从 CARGO_MANIFEST_DIR 推算
         //    app/src-tauri/ → app/src-tauri/binaries/
         if let Ok(manifest) = std::env::var("CARGO_MANIFEST_DIR") {
-            let p = PathBuf::from(&manifest).join("binaries").join(exe);
+            let p = PathBuf::from(&manifest).join("binaries").join(exe_name);
             if p.exists() {
                 paths.push(p);
             }
         }
 
-        // 2. 当前工作目录向上找（源码运行时 cwd 通常是 app/ 或 app/src-tauri/）
+        // 2. ★★★★★ 打包态：Tauri 资源目录下的 `binaries/`（第三十九轮补）★★★★★
+        //
+        // ★★★★ 为什么必须加（这是**打包形态下的严重缺陷**）★★★：
+        //   ① 打包后二进制在 `.app/Contents/Resources/binaries/`
+        //      （`tauri.conf.json` 的 `bundle.resources: ["binaries/*"]`）
+        //   ② 而上面的路径 1 依赖 `CARGO_MANIFEST_DIR`
+        //      → 那是**编译期**环境变量 → 运行时**不存在**
+        //   ③ 路径 2 靠 cwd 向上找 → 用户从 `/Applications/xxx.app` 启动时
+        //      cwd 是 `/` → **找不到**
+        //   → ★★ 结果：`candidate_binary_paths()` 为空
+        //     → `backend_usable = false`
+        //     → 「当前计算后端不可用」→ **所有模型被拒**
+        //     → ★★★ 用户装好 App 后**一个场景都跑不了**
+        //     → 而这段函数的注释里明明写着「打包态：Tauri 资源目录」
+        //       —— **声明了但没实现**（空承诺）
+        //
+        // ★ 怎么找到资源目录：`.app` 就在可执行文件旁边
+        //   → 从 `std::env::current_exe()` 往上找 `Contents/Resources`
+        //   → 不依赖 Tauri AppHandle（这个函数是纯函数式的）
+        if let Ok(exe) = std::env::current_exe() {
+            // .../本地 AI 助手.app/Contents/MacOS/local-ai-assistant
+            // → 往上两级是 Contents/ → 再上一级是 .app/ → Resources/
+            let mut dir: Option<&Path> = exe.parent();
+            for _ in 0..4 {
+                let cur = match dir {
+                    Some(d) => d,
+                    None => break,
+                };
+                // macOS: Contents/Resources/binaries；Windows/Linux: 旁边就是 binaries
+                for base in [cur.join("Resources"), cur.to_path_buf()] {
+                    let p = base.join("binaries").join(exe_name);
+                    if p.exists() && !paths.contains(&p) {
+                        paths.push(p);
+                    }
+                }
+                dir = cur.parent();
+            }
+        }
+
+        // 3. 当前工作目录向上找（源码运行时 cwd 通常是 app/ 或 app/src-tauri/）
         if let Ok(cwd) = std::env::current_dir() {
             let mut dir: Option<&Path> = Some(cwd.as_path());
             // 最多向上找 4 层，够覆盖 app/ → app/src-tauri/ 的层级
@@ -267,12 +306,12 @@ impl SidecarManager {
                     Some(d) => d,
                     None => break,
                 };
-                let p = cur.join("binaries").join(exe);
+                let p = cur.join("binaries").join(exe_name);
                 if p.exists() && !paths.contains(&p) {
                     paths.push(p);
                 }
                 // 命中 src-tauri/binaries 就停
-                let p2 = cur.join("src-tauri").join("binaries").join(exe);
+                let p2 = cur.join("src-tauri").join("binaries").join(exe_name);
                 if p2.exists() && !paths.contains(&p2) {
                     paths.push(p2);
                 }

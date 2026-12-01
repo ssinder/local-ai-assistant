@@ -216,7 +216,25 @@ function extractNumberFacts(text: string): NumberFacts {
  *
  * ★ 取最大值而非第一个 —— 见上面 NumberFacts 的长注释。
  */
-function maxOf(facts: NumberFacts, kind: keyof NumberFacts): number | null {
+/**
+ * ★★★★ 收窄 kind（第三十八轮）★★★★
+ *
+ * ★★ 为什么不能是 `keyof NumberFacts`：
+ *   `NumberFacts` 里有一个 `dayFacts` 字段，类型是
+ *   `Array<{ value: number; context: string }>`（带出处，不是纯数字）
+ *   → `facts[kind]` 的类型就是 `number[] | {value,context}[]`
+ *   → `Math.max(...arr)` 要求 `number[]` → tsc 报 TS2345
+ *
+ * ★★ 为什么**收窄类型**而不是加断言：
+ *   实际调用点只用 `'percent'` / `'years'` / `'days'` / `'months'`，
+ *   **从不用** `dayFacts`（它需要带出处，走另一条路径）
+ *   → 所以正确做法是让类型**表达真实的约束**
+ *   → 而不是 `as number[]` 硬转（那是「断言掩盖真实契约」）
+ */
+function maxOf(
+  facts: NumberFacts,
+  kind: Exclude<keyof NumberFacts, 'dayFacts'>,
+): number | null {
   const arr = facts[kind]
   return arr.length ? Math.max(...arr) : null
 }

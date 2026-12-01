@@ -88,7 +88,10 @@ import { decodeCsvBytes, parseCsv } from './csv-tools.ts'
 //   ★★ 而且 PDF 有**三种形态**（有文本层/扫描件/矢量图），
 //     后两种提取必为空 → 必须**明确拒绝**，不能静默产出空白。
 import { extractPdfText } from './pdf-tools.ts'
-import { buildChangeRecords, renderChangeReport, type PaperParagraph } from './paper-tools.ts'
+// ★ 第三十八轮：删掉重复的 `type PaperParagraph` 导入
+//   （上面第 60-65 行已经从同一个模块导入过了）
+//   → TS 报 TS2300「Duplicate identifier」；运行时被擦除所以一直没事
+import { buildChangeRecords, renderChangeReport } from './paper-tools.ts'
 
 /**
  * 路径是否在授权目录内。

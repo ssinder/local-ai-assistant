@@ -1321,35 +1321,69 @@ impl<'a> Selector<'a> {
                     limiting_factor: Self::limiting_factor(disk_blocked, mem_blocked),
                 }
             }
-            None => Selection {
-                file_name: String::new(),
-                size_bytes: 0,
-                tier: ceiling,
-                reason: "没有找到任何可用的模型文件".to_string(),
-                measured_accuracy: 0,
-                measured: false,
-                degraded_note: String::new(),
-                rejected,
-                can_run: false,
-                // ★ 一个模型都没有 → 必然是 Blocked
-                fit_level: FitLevel::Blocked,
-                // ★ 没有模型 → 没有替代品
-                comfortable_alternative: None,
-                blocked_reason:
-                    "模型文件夹里没有 .gguf 文件。\n→ 请下载一个模型（推荐 Qwen3.5 系列）后再试。"
-                        .to_string(),
-                blocked: Some(BlockedInfo {
-                    kind: BlockedKind::NoModel,
-                    required_memory_gb: 0.0,
-                    available_memory_gb: self.device.available_memory_gb,
-                    required_disk_gb: 0,
-                    free_disk_gb: self.device.free_disk_gb,
-                    message:
+            None => {
+                // ★★★★★ 第三十九轮：区分「真的没有模型」与「模型都跑不动」★★★★★
+                //
+                // ★★★★ 原来这里**一律**说「模型文件夹里没有 .gguf 文件」★★★★：
+                //   → 但 `rejected` 里明明记着每个模型被拒的**真实原因**
+                //     （如「需要 4B 档（你的电脑是 2B 档，跑不了这么大的模型）」）
+                //   → ★★ 结果：**报错与事实相反** ——
+                //     文件明明在磁盘上，用户却被告知「没有 .gguf 文件」
+                //     → 用户会重新下载一个**同样跑不动**的模型
+                //   → ★ 而 `rejected` 的信息**本来就算出来了**，只是没被用上
+                //
+                // ★★ 这正是代码里那条老教训（「磁盘不足时也报『没有 .gguf』」）
+                //   的**另一条路径**：那条修的是「磁盘」，这条是「档位门槛」
+                //
+                // ★★ 判据：**失败提示必须说真实原因**
+                let (reason, blocked_reason) = if rejected.is_empty() {
+                    (
+                        "没有找到任何可用的模型文件".to_string(),
                         "模型文件夹里没有 .gguf 文件。\n→ 请下载一个模型（推荐 Qwen3.5 系列）后再试。"
                             .to_string(),
-                }),
-                limiting_factor: None,
-            },
+                    )
+                } else {
+                    // ★ 有模型但都被拒 → 说清楚**每一个**为什么
+                    let why = rejected
+                        .iter()
+                        .map(|r| format!("· {}：{}", r.file_name, r.reason))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    (
+                        "文件夹里有模型，但都跑不动".to_string(),
+                        format!(
+                            "文件夹里有模型，但这台电脑跑不动它们：\n{}\n→ 换一个更小的模型（推荐 Qwen3.5-0.8B，约 500MB），或关掉一些程序腾出内存后重试。",
+                            why
+                        ),
+                    )
+                };
+
+                Selection {
+                    file_name: String::new(),
+                    size_bytes: 0,
+                    tier: ceiling,
+                    reason,
+                    measured_accuracy: 0,
+                    measured: false,
+                    degraded_note: String::new(),
+                    rejected,
+                    can_run: false,
+                    // ★ 一个模型都没有 → 必然是 Blocked
+                    fit_level: FitLevel::Blocked,
+                    // ★ 没有模型 → 没有替代品
+                    comfortable_alternative: None,
+                    blocked_reason: blocked_reason.clone(),
+                    blocked: Some(BlockedInfo {
+                        kind: BlockedKind::NoModel,
+                        required_memory_gb: 0.0,
+                        available_memory_gb: self.device.available_memory_gb,
+                        required_disk_gb: 0,
+                        free_disk_gb: self.device.free_disk_gb,
+                        message: blocked_reason,
+                    }),
+                    limiting_factor: None,
+                }
+            }
         }
     }
 

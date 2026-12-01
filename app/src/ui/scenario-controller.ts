@@ -48,7 +48,8 @@ import {
   renderPermissionBadge,
   type PermissionState,
 } from './permission-badge.ts'
-import { renderFileCard } from './file-card.ts'
+// ★ 第三十八轮：补上 `renderFilesCard` —— 多文件卡片重绘要用它
+import { renderFileCard, renderFilesCard, renderDirCard } from './file-card.ts'
 
 /** 一个场景在界面上的全部状态 */
 export interface ScenarioUiState {
@@ -75,6 +76,26 @@ export interface ScenarioUiState {
    *   前者每个文件一个，后者是**整个场景**一个。
    */
   permission: PermissionState
+  /**
+   * ★★★★ 用户**手动改过**的字段（第三十九轮新增）★★★★
+   *
+   * ★★★ 为什么需要它（这是「预填不生效」的真缺陷）★★★
+   *   enum 字段在**初始化时就有值**（默认值或第一个选项）：
+   *     `values[f.name] = f.defaultValue ?? f.choices[0].value`
+   *   → 所以「预填时若已有值就不覆盖」这条规则会**把默认值当成用户的选择**
+   *   → 预填**永远不生效**
+   *   → 实测（真机）：输入「帮我翻译成日文」→ 路由到翻译场景
+   *     → 「译成什么语言」仍是 English（而不是 Japanese）
+   *     → ★★ 这正是第三十七轮修的那个缺陷（预填写进死变量）的**残留**
+   *
+   * ★★ 修法：区分「**默认值**」与「**用户的选择**」★★
+   *   → 只有**用户手动改过**的字段才不被预填覆盖
+   *   → 默认值可以被预填覆盖（这正是预填的意义）
+   *
+   * ★★ 判据：**「已有值」不等于「用户选过」** ——
+   *   前者可能是系统填的默认值，后者才是用户的意图
+   */
+  userEdited: Record<string, boolean>
 }
 
 /** 控制器对外的回调 */
@@ -104,6 +125,28 @@ export interface ScenarioControllerHooks {
    *   → 场景工具自己 split（票据场景知道怎么拆）。
    */
   pickFiles: (accept: string[]) => Promise<string>
+  /**
+   * ★★★★★ 授权一个目录（第三十八轮补）★★★★★
+   *
+   * ★★★ 为什么必须声明（这是**类型缺口**，不是功能缺陷）★★★
+   *   调用侧早就用它了：
+   *     → 选多文件时授权每个文件所在目录（`scenario-controller.ts:241`）
+   *     → 选文件夹时授权那个目录（`:271`）
+   *   而 `main.ts:1818` 也**传了**实现（`grantDirForScenario`）
+   *   → 运行时**完全正常**（属性照常挂上、调用照常成功）
+   *
+   * ★★ 但它**没在接口里声明** → 后果：
+   *   ① `tsc` 报 TS2353（对象字面量多了属性）
+   *   ② ★★ 更危险的是：**这个洞是靠「typecheck 不查类型」才没暴露的**
+   *      → 装了 tsc 立刻抓到 → 这正是「两个缺陷互相掩护」的实证：
+   *         接口缺字段（TS 层）+ typecheck 无类型检查（工具层）
+   *   ③ 将来若有人「清理」接口里「没用到的字段」，这个会**被删掉**
+   *      → 而它是**被用到的** → 目录/多文件授权静默失效
+   *
+   * ★★ 判据：**接口是契约** —— 声明「宿主能给我什么」，
+   *   而不只是「我目前用到了什么」。
+   */
+  grantDir?: (dir: string) => Promise<void>
   /** 状态变化时通知外部（更新按钮等） */
   onStateChange: (ready: { ok: boolean; reason?: string }) => void
   /**
@@ -143,6 +186,7 @@ export class ScenarioController {
     // ★ 初始化每个场景的默认值（enum 的默认选项）
     const values: Record<string, string> = {}
     const fileStates: Record<string, { state: FileState; message?: string }> = {}
+    const userEdited: Record<string, boolean> = {}
     for (const v of views.values()) {
       for (const f of v.fields) {
         values[f.name] = f.kind === 'enum' ? (f.defaultValue ?? f.choices?.[0]?.value ?? '') : ''
@@ -151,7 +195,7 @@ export class ScenarioController {
     }
 
     const first = [...views.keys()][0] ?? ''
-    this.state = { activeId: first, views, values, fileStates, permission: 'none' }
+    this.state = { activeId: first, views, values, fileStates, permission: 'none', userEdited }
   }
 
   /** 当前场景的视图模型 */
@@ -186,7 +230,9 @@ export class ScenarioController {
     const host = this.root.querySelector('#scenario-panel-host')
     if (host) {
       const view = this.current()
-      host.innerHTML = view ? renderScenarioPanel(view) : ''
+      // ★ 第三十八轮：把当前值传进去 ——
+      //   否则多文件卡片渲染成空态（用户选了文件，界面却显示「还没有选择文件」）
+      host.innerHTML = view ? renderScenarioPanel(view, this.state.values) : ''
     }
 
     const titleEl = this.root.querySelector('#scenario-card-title')
@@ -213,50 +259,23 @@ export class ScenarioController {
       if (!name) continue
       input.oninput = () => {
         this.state.values[name] = input.value
+        // ★ 第三十九轮：标记「用户手动改过」→ 预填不再覆盖它
+        this.state.userEdited[name] = true
         clearFieldError(this.root, name)
         this.notifyState()
       }
     }
 
     // ── 多文件选择（第三十五轮：票据录入场景）──
+    // ★★★ 第三十八轮：把「选文件」「移出文件」抽成方法 ★★★★
+    //   原因：多文件卡片**需要重绘**（选完/移出后界面要显示已选列表），
+    //   而重绘 = 替换 DOM = **onclick 绑定丢失**
+    //   → 所以初次绑定与重绘后必须用**同一套逻辑** → 抽成方法
     for (const btn of this.root.querySelectorAll<HTMLElement>('[data-files-pick]')) {
-      const name = btn.dataset['filesPick']
-      if (!name) continue
-      btn.onclick = async () => {
-        const picked = await this.hooks.pickFiles(
-          this.current()?.fields.find((f) => f.name === name)?.accept ?? [],
-        )
-        if (!picked) return
-        // ★★★ 追加（不覆盖）—— 用户可以「先选一批，再补几个」
-        const existing = (this.state.values[name] ?? '')
-          .split('\n')
-          .map((p) => p.trim())
-          .filter(Boolean)
-        const incoming = picked.split('\n').map((p) => p.trim()).filter(Boolean)
-        // ★ 去重（同一文件不重复算）
-        const merged = [...new Set([...existing, ...incoming])]
-        this.state.values[name] = merged.join('\n')
-        // ★ 授权每个文件所在的目录
-        for (const dir of new Set(merged.map((p) => p.replace(/[\\/][^\\/]*$/, '')))) {
-          await this.hooks.grantDir?.(dir)
-        }
-        clearFieldError(this.root, name)
-        this.notifyState()
-      }
+      this.bindFilesPick(btn)
     }
     for (const btn of this.root.querySelectorAll<HTMLElement>('[data-file-remove]')) {
-      const name = btn.dataset['fileRemove']
-      const idx = Number(btn.dataset['index'])
-      if (!name || Number.isNaN(idx)) continue
-      btn.onclick = () => {
-        const list = (this.state.values[name] ?? '')
-          .split('\n')
-          .map((p) => p.trim())
-          .filter(Boolean)
-        list.splice(idx, 1)
-        this.state.values[name] = list.join('\n')
-        this.notifyState()
-      }
+      this.bindFileRemove(btn)
     }
 
     // ── 目录选择（第三十五轮：纯文本场景用）──
@@ -270,6 +289,8 @@ export class ScenarioController {
         // ★ 目录也要授权（读写都在那里）
         await this.hooks.grantDir?.(dir)
         clearFieldError(this.root, name)
+        // ★ 第三十八轮：重绘卡片 —— 否则选了目录，界面仍显示「还没有选择文件夹」
+        this.renderDirCardFor(name)
         this.notifyState()
       }
     }
@@ -278,6 +299,8 @@ export class ScenarioController {
       if (!name) continue
       btn.onclick = () => {
         this.state.values[name] = ''
+        // ★ 第三十八轮：清空后也要重绘（否则界面还显示旧目录）
+        this.renderDirCardFor(name)
         this.notifyState()
       }
     }
@@ -331,12 +354,155 @@ export class ScenarioController {
       if (!name || value === undefined) continue
       btn.onclick = () => {
         this.state.values[name] = value
+        // ★ 第三十九轮：标记「用户手动改过」→ 预填不再覆盖它
+        this.state.userEdited[name] = true
         // 切换 aria-pressed（分段控件的选中态）
         for (const sib of this.root.querySelectorAll<HTMLElement>(
           `[data-kind="enum"][data-input="${CSS.escape(name)}"]`,
         )) {
           sib.setAttribute('aria-pressed', sib.dataset['value'] === value ? 'true' : 'false')
         }
+        this.notifyState()
+      }
+    }
+  }
+
+  /**
+   * ★★★★ 绑定「选择多个文件」按钮（第三十八轮抽出）★★★★
+   *
+   * ★★ 为什么要抽成方法：
+   *   多文件卡片在选完/移出后**必须重绘**（否则界面一直显示「还没有选择文件」），
+   *   而重绘 = 替换 DOM = onclick 绑定丢失
+   *   → 初次绑定与重绘后必须用**同一套逻辑**，否则两处会漂移
+   */
+  private bindFilesPick(btn: HTMLElement): void {
+    const name = btn.dataset['filesPick']
+    if (!name) return
+    btn.onclick = async () => {
+      const picked = await this.hooks.pickFiles(
+        this.current()?.fields.find((f) => f.name === name)?.accept ?? [],
+      )
+      if (!picked) return
+      // ★★★ 追加（不覆盖）—— 用户可以「先选一批，再补几个」
+      const existing = (this.state.values[name] ?? '')
+        .split('\n')
+        .map((p) => p.trim())
+        .filter(Boolean)
+      const incoming = picked.split('\n').map((p) => p.trim()).filter(Boolean)
+      // ★ 去重（同一文件不重复算）
+      const merged = [...new Set([...existing, ...incoming])]
+      this.state.values[name] = merged.join('\n')
+      // ★ 授权每个文件所在的目录
+      for (const dir of new Set(merged.map((p) => p.replace(/[\\/][^\\/]*$/, '')))) {
+        await this.hooks.grantDir?.(dir)
+      }
+      clearFieldError(this.root, name)
+      // ★★★ 重绘卡片 —— 否则界面还停在「还没有选择文件」
+      this.renderFilesCard(name)
+      this.notifyState()
+    }
+  }
+
+  /**
+   * ★★★★ 绑定「移出一个文件」按钮（第三十八轮抽出）★★★★
+   */
+  private bindFileRemove(btn: HTMLElement): void {
+    const name = btn.dataset['fileRemove']
+    const idx = Number(btn.dataset['index'])
+    if (!name || Number.isNaN(idx)) return
+    btn.onclick = () => {
+      const list = (this.state.values[name] ?? '')
+        .split('\n')
+        .map((p) => p.trim())
+        .filter(Boolean)
+      list.splice(idx, 1)
+      this.state.values[name] = list.join('\n')
+      // ★★★ 重绘卡片 —— 否则列表不更新（用户点了 ✕ 但界面没变）
+      this.renderFilesCard(name)
+      this.notifyState()
+    }
+  }
+
+  /**
+   * ★★★★ 重绘多文件卡片（第三十八轮新增）★★★★
+   *
+   * ★★★★ 为什么必须有（这是一个**用户可见的功能失效**）★★★★
+   *   `scenario-render.ts` 渲染 `files` 类型时**永远传空数组**：
+   *     `control = renderFilesCard([], f.name)`
+   *   → 卡片内容（已选几个、文件名列表、✕ 按钮）**永远是空态**
+   *   → 用户选了 3 张发票，界面仍显示「还没有选择文件」
+   *   → 而 `[data-file-remove]` 按钮**根本不存在** → **删除功能不可达**
+   *
+   * ★★ 判据：**界面必须反映它所知道的状态** ——
+   *   控制器明明知道选了哪些文件（`this.state.values[name]`），
+   *   界面却显示「没选」→ 界面在**说谎**。
+   *
+   * ★★★ 为什么不能整体重渲染面板：
+   *   `render()` 会**丢失用户正在输入的其他字段**（如目标岗位）
+   *   → 所以只替换卡片自身（同 `setFileState` 的做法）
+   */
+  private renderFilesCard(name: string): void {
+    const host = this.root.querySelector(
+      `[data-files-card="${CSS.escape(name)}"]`,
+    ) as HTMLElement | null
+    if (!host) return
+
+    const paths = (this.state.values[name] ?? '')
+      .split('\n')
+      .map((p) => p.trim())
+      .filter(Boolean)
+
+    const holder = document.createElement('div')
+    holder.innerHTML = renderFilesCard(paths, name)
+    const fresh = holder.firstElementChild
+    if (!fresh) return
+
+    // ★ 只替换卡片自身，不重渲染整个面板（会丢失其他字段的输入）
+    host.replaceWith(fresh)
+
+    // ★★★ 重绘 = 新 DOM = 绑定丢失 → **必须重新绑定**
+    for (const btn of (fresh as HTMLElement).querySelectorAll<HTMLElement>('[data-files-pick]')) {
+      this.bindFilesPick(btn)
+    }
+    for (const btn of (fresh as HTMLElement).querySelectorAll<HTMLElement>('[data-file-remove]')) {
+      this.bindFileRemove(btn)
+    }
+  }
+
+  /**
+   * ★★★★ 重绘目录卡片（第三十八轮新增）★★★★
+   *
+   * ★★ 与 `renderFilesCard` 同因：选了目录后不重绘 → 界面一直显示
+   *   「还没有选择文件夹」→ **界面在说谎**（用户明明选了）
+   */
+  private renderDirCardFor(name: string): void {
+    const host = this.root.querySelector(
+      `[data-dir-card="${CSS.escape(name)}"]`,
+    ) as HTMLElement | null
+    if (!host) return
+
+    const holder = document.createElement('div')
+    holder.innerHTML = renderDirCard(this.state.values[name] ?? '', name)
+    const fresh = holder.firstElementChild
+    if (!fresh) return
+    host.replaceWith(fresh)
+
+    // ★ 重绘 = 新 DOM = 绑定丢失 → 重新绑定
+    for (const btn of (fresh as HTMLElement).querySelectorAll<HTMLElement>('[data-dir-pick]')) {
+      btn.onclick = async () => {
+        const dir = await this.hooks.pickDir()
+        if (!dir) return
+        this.state.values[name] = dir
+        await this.hooks.grantDir?.(dir)
+        clearFieldError(this.root, name)
+        this.renderDirCardFor(name)
+        this.notifyState()
+      }
+    }
+    for (const btn of (fresh as HTMLElement).querySelectorAll<HTMLElement>('[data-dir-clear]')) {
+      btn.onclick = () => {
+        this.state.values[name] = ''
+        this.renderDirCardFor(name)
         this.notifyState()
       }
     }
@@ -442,6 +608,62 @@ export class ScenarioController {
     }
 
     return canRunScenario(view, this.state.values)
+  }
+
+  /**
+   * ★★★★ 预填输入值（第三十八轮新增）★★★★
+   *
+   * ★★★★ 为什么必须有这个方法（这是一个「写进死变量」的功能失效）★★★★
+   *   意图路由命中后，`main.ts` 把预填值写进 `state.scenario.values`
+   *   → 但**控制器用的是自己的私有状态** `this.state.values`
+   *   → `state.scenario.values` 全项目**只被写、从不被读**（死变量）
+   *   → ★★ 所以预填**从来没有生效过**：
+   *     用户说「帮我翻译成日文」→ 路由到翻译场景
+   *     → 「译成什么语言」应该已经是「日文」→ 实际仍是默认的 English
+   *     → **用户少点一次的价值完全落空**
+   *
+   * ★★ 判据：**「声明了≠生效了」** ——
+   *   预填的意图写在注释里、代码也在跑，但值没进到真正被消费的地方
+   *   → ★ 这正是「同一份语义有多个真相源」的典型：
+   *     `state.scenario.values`（main.ts 的）与 `this.state.values`（控制器的）
+   *
+   * ★★ 顺序也重要：**必须先设值再渲染**
+   *   → 否则 `render()` 会用默认值覆盖掉刚设的值
+   *   → 而 `switchTo()` 内部就会调 `render()`
+   */
+  setPrefillValues(values: Record<string, string>): void {
+    const keys = Object.keys(values ?? {})
+    if (keys.length === 0) return
+
+    // ★ 只填**当前场景**的字段（别把别的场景的字段也塞进来）
+    const view = this.current()
+    const fields = new Set((view?.fields ?? []).map((f) => f.name))
+
+    let changed = false
+    for (const [name, value] of Object.entries(values)) {
+      if (!fields.has(name)) continue
+      // ★★★★ 第三十九轮：只跳过「**用户手动改过**」的字段 ★★★★
+      //   ★★ 之前是「已有值就不覆盖」→ 但 enum 字段初始化时就有默认值
+      //     → 默认值被当成「用户的选择」→ **预填永远不生效**（真机实测）
+      //   → 现在按「用户是否动过」判断 → 默认值可被覆盖，用户选择受保护
+      if (this.state.userEdited[name]) continue
+      this.state.values[name] = value
+      changed = true
+    }
+    if (!changed) return
+
+    this.render()
+    // ★ enum 的选中态是**分段控件**（aria-pressed）→ 渲染后要同步
+    for (const name of Object.keys(values)) {
+      const target = this.state.values[name] ?? ''
+      if (!target) continue
+      for (const sib of this.root.querySelectorAll<HTMLElement>(
+        `[data-kind="enum"][data-input="${CSS.escape(name)}"]`,
+      )) {
+        sib.setAttribute('aria-pressed', sib.dataset['value'] === target ? 'true' : 'false')
+      }
+    }
+    this.notifyState()
   }
 
   /** 通知外部状态变化 */

@@ -25,6 +25,8 @@ import {
   isLooseNumber,
   isMarkedAsInference,
   findExtraNumbersWithInference,
+  isDerivableNumber,
+  findExtraNumbersSmart,
   withThousands,
 } from '../app/src/orchestrator/numbers.ts'
 
@@ -322,6 +324,42 @@ function main(): void {
     check('★ 识别「预计」', isMarkedAsInference('预计达到 240000', '240000'))
     check('★ 没有限定词则不算推断', !isMarkedAsInference('年收入 240000 元', '240000'))
     check('★ 原文有的数字不算推断（它不需要标注）', !isMarkedAsInference('金额 15000', '15000'))
+  }
+
+  section('§3.7 可推导豁免（第三十八轮第二轮）')
+  {
+    // ★★ 真机 e2e 第二次抓到：模型写「年收入 255000」而**没标注**「约」
+    //   → prompt 与 schema 都已要求「推算要标注」→ **模型仍可能不照做**
+    //   → ★★ prompt 约束**不可靠** → 需要**机制层**兜底
+    const src = '月份,销售额\n1月,100000\n2月,100000'
+    check(
+      '★★ 年化（月均 × 12）可推导 → 放过',
+      isDerivableNumber(src, 1200000),
+      '月均 100000 → 年化 1200000 应当被认可',
+    )
+    check(
+      '★★ 季度（× 3）可推导',
+      isDerivableNumber(src, 300000),
+    )
+    check(
+      '★★ 翻倍（× 2）可推导',
+      isDerivableNumber(src, 200000),
+    )
+    check(
+      '★★ 随便编的数字**不可推导** → 仍然要拦',
+      !isDerivableNumber(src, 255000),
+      '255000 不是任何允许来源的常见倍数',
+    )
+    check(
+      '★★ 智能版：可推导的数字不报',
+      findExtraNumbersSmart(src, '年化收入可达 1200000').length === 0,
+      `实际 ${JSON.stringify(findExtraNumbersSmart(src, '年化收入可达 1200000'))}`,
+    )
+    check(
+      '★★ 智能版：编的数字仍要报',
+      findExtraNumbersSmart(src, '年收入 255000').length === 1,
+      `实际 ${JSON.stringify(findExtraNumbersSmart(src, '年收入 255000'))}`,
+    )
   }
 
   section('§4 判决性实验')

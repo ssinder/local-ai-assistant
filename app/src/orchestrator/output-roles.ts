@@ -40,6 +40,25 @@
 export interface OutputLike {
   name: string
   role?: 'primary' | 'extra'
+  /**
+   * ★★★★ 产出文件名（第三十八轮补）★★★★
+   *
+   * ★★ 为什么补（运行时一直有，类型里却没声明）：
+   *   场景 manifest 的 `outputs[]` 里 `file` 与 `label` 是**真实存在的字段**，
+   *   `main.ts` 一直在读它们（`primary?.file` / `primary?.label`）
+   *   → 但 `OutputLike` 只声明了 `name` / `role`
+   *   → tsc 报 TS2339 ×5
+   *
+   * ★★ 之前是怎么绕过去的：`output-roles.ts` 自己在别处用
+   *   `(o as { file?: string }).file` 做**绕过式断言**
+   *   → 那正是「用断言掩盖类型缺口」的典型 → 断言会掩盖别的错误
+   *   → ★ 现在补进类型，那个断言也可以一并去掉。
+   *
+   * ★ 均为可选：不是所有产出都有独立文件（如纯内存里的中间态）。
+   */
+  file?: string
+  /** 产出的人类可读标签（如「解释完成，结果已保存到：」） */
+  label?: string
 }
 
 /** 角色解析的结果 */
