@@ -685,9 +685,30 @@ async function initMockIntentEntry(): Promise<void> {
           el.appendChild(d)
           const w = document.createElement('span')
           w.className = 'intent-candidate-why'
-          w.textContent = `因为你说的是「${c.matched.join('、')}」`
-          el.appendChild(w)
+          // ★★ 第五十一轮修正：只在**真命中**时显示「因为你说的是…」
+          //
+          //   ★★★ 实测踩到的 bug：
+          //     「没匹配上」分支列出的候选，其 `matched` 是**空数组**
+          //     → 无条件渲染就会得到「因为你说的是「」」
+          //     → **空引号比不显示更糟**（它看起来像界面出错了）。
+          //   → 产品侧（main.ts）本来就有 `matched.length > 0` 的守卫，
+          //     但 **mock 漏了** → 预览页与产品在这一点上**不一致**
+          //     → 而预览页存在的意义恰恰是「展示产品长什么样」。
+          if (c.matched.length > 0) {
+            w.textContent = `因为你说的是「${c.matched.join('、')}」`
+            el.appendChild(w)
+          }
           el.onclick = () => {
+            // ★★ 通用处理**不是场景** → 没有 tab 可切
+            //   （产品侧走 runGeneralEntry，mock 侧只做提示）
+            if (c.isGeneral) {
+              const msg = document.getElementById('intent-msg')
+              if (msg) {
+                msg.textContent = '通用处理需要在桌面应用里运行（这里只是界面预览）。'
+                msg.style.display = ''
+              }
+              return
+            }
             // ★ mock：点候选 = 切到那个 tab（与产品一致）
             const tab = document.querySelector<HTMLElement>(
               `.scenario-tab[data-scenario="${c.scenarioId}"]`,

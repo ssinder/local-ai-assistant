@@ -68,6 +68,44 @@ def sync_json(path: Path, version: str, check_only: bool) -> bool:
     return True
 
 
+def sync_package_lock(path: Path, version: str, check_only: bool) -> bool:
+    """
+    同步 package-lock.json —— ★ **两处**，且不能碰依赖包的版本。
+
+    ★★ 实测踩到的两个坑：
+      ① 只改第一处 → 守卫抓到 `packages[""].version` 仍是旧值
+      ② 改成「替换所有 version」→ **把依赖包的版本也改了**
+         （`uglify-js` 的版本被写成 0.1.1）→ 锁文件直接损坏。
+
+    → 正确做法：**结构化解析后按路径精确写回**，
+      再用 json.dump 序列化（lock 文件是机器生成的，格式由 npm 管，
+      我们只需要它「内容正确」）。
+    """
+    original = path.read_text()
+    doc = json.loads(original)
+
+    top = doc.get("version")
+    root = (doc.get("packages") or {}).get("", {}).get("version")
+
+    if top == version and root == version:
+        return True
+
+    if check_only:
+        print(
+            f"✗ {path.relative_to(ROOT)} 的 version：顶层={top} 根包={root}，应为 {version}"
+        )
+        return False
+
+    doc["version"] = version
+    packages = doc.get("packages")
+    if isinstance(packages, dict) and isinstance(packages.get(""), dict):
+        packages[""]["version"] = version
+
+    path.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n")
+    print(f"✓ 已更新 {path.relative_to(ROOT)} → {version}（顶层 + 根包条目）")
+    return True
+
+
 def sync_cargo(path: Path, version: str, check_only: bool) -> bool:
     original = path.read_text()
     m = re.search(r'^version\s*=\s*"([^"]+)"', original, re.M)
@@ -99,8 +137,8 @@ def main():
     ok &= sync_json(PKG_JSON, version, check_only)
     ok &= sync_json(TAURI_JSON, version, check_only)
     ok &= sync_cargo(CARGO_TOML, version, check_only)
-    # ★ package-lock 由 npm 管理，但根条目必须一致 → 同步它让 `npm ci` 不 complain
-    ok &= sync_json(LOCK_JSON, version, check_only)
+    # ★ package-lock 由 npm 管理，但顶层与根包条目必须一致 → `npm ci` 才不 complain
+    ok &= sync_package_lock(LOCK_JSON, version, check_only)
 
     if check_only:
         if not ok:
