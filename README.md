@@ -206,8 +206,19 @@ cd app && npm install && npm run tauri dev
 | Linux | ⚠️ 未验证 |
 
 **Windows 是当前最大的空白,也是最需要社区帮忙的地方。**
-如果你有 Windows 机器,按 [`docs/testing-guide.md`](./docs/testing-guide.md) 的验收清单跑一遍并开 issue,
-你的机器号就是本项目最缺的一块拼图 —— 顺便就是一次 star。
+本项目的核心主张「8GB 核显也能跑」目前只有**公式外推**,没有实测 —— 而中国 65–80% 的 PC 是纯核显。
+
+**你有一台 Windows 电脑就能帮忙,约 20 分钟,不需要会编程**:
+
+```bash
+git clone <仓库地址> && cd <仓库目录>
+python scripts/diagnose.py          # 诊断环境
+```
+
+完整步骤见 [`docs/windows-acceptance.md`](./docs/windows-acceptance.md) ·
+模板已备好,开 issue 直接选 **「🪟 Windows 验收」** 即可。
+
+**测出问题也算成功贡献** —— 尤其「界面说 Vulkan、实际跑纯 CPU」这类*声明与实况不符*的 bug。
 
 ---
 
@@ -257,6 +268,7 @@ cargo test --lib      # 全量 Rust 单测
 
 | 文档 | 内容 |
 |---|---|
+| [`docs/windows-acceptance.md`](./docs/windows-acceptance.md) | **Windows 验收清单** —— 20 分钟帮我们补最关键的一块 |
 | [`docs/development-plan.md`](./docs/development-plan.md) | 设计决策与实测(49 轮迭代的一手记录) |
 | [`docs/testing-guide.md`](./docs/testing-guide.md) | 怎么当用户用一遍 / 怎么跑测试 / **怎么可视化验证界面** / 常见问题 |
 | [`docs/benchmarks-summary.md`](./docs/benchmarks-summary.md) | 可靠性与性能一页摘要(区分实测 / 外推 / 未验证) |

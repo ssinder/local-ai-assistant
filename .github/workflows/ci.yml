@@ -55,6 +55,23 @@ jobs:
       - name: 检查版本号一致性
         run: python3 scripts/sync_version.py --check
 
+  # ★★★ 诊断脚本守卫（Windows 社区验收的入口）★★★ #
+  #   —— 诊断脚本的输出要贴进**公开 issue**，
+  #      所以「不泄露路径 / 不泄露文件名」是隐私承诺的一部分，
+  #      必须有**可执行**的守卫盯着，而不是靠人自觉。
+  diagnostics:
+    name: 环境诊断脚本（隐私 + 可用性）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: 诊断脚本守卫
+        run: node --experimental-strip-types scripts/test_diagnose.ts
+
   rust:
     name: Rust 测试（162 项）
     runs-on: ${{ matrix.os }}

@@ -1,0 +1,85 @@
+name: 🪟 Windows 验收（帮我们补最关键的一块）
+description: 有一台 Windows 电脑就能帮忙 —— 约 20 分钟
+title: "[Windows 验收] "
+labels: ["需要 Windows 实测"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ## 为什么需要你
+
+        这个项目目前**只有 macOS arm64 真机验证过**。
+
+        而它的核心主张是「**大多数人的设备都能流畅使用**」——
+        中国 65–80% 的 PC 是**纯核显**。
+        这个主张目前只有**公式外推**，没有实测。
+
+        **你测一次，就是在把外推变成实测。**
+
+        没有编程经验也能做 —— 全部是复制粘贴命令。
+
+  - type: input
+    id: machine
+    attributes:
+      label: 你的机器
+      description: 内存 / 显卡 / 系统版本，一句话就行
+      placeholder: "8GB 内存 · Intel Iris Xe 核显 · Windows 11 23H2"
+    validations:
+      required: true
+
+  - type: markdown
+    attributes:
+      value: |
+        ## 步骤
+
+        完整清单在仓库的 [`docs/windows-acceptance.md`](docs/windows-acceptance.md)，
+        核心是这几条：
+
+        ```powershell
+        # 1. 诊断（把输出贴进下面）
+        python scripts\diagnose.py --markdown
+
+        # 2. 装运行时 + 模型
+        python scripts\setup_sidecar_binaries.py --from-release b12038
+        python scripts\fetch_model.py Qwen/Qwen3.5-2B-GGUF qwen3.5-2b-q4km.gguf .\models\
+
+        # 3. 看引擎认不认得你的核显（★ 这条最关键）
+        .\app\src-tauri\binaries\llama-server.exe --list-devices
+        ```
+
+  - type: textarea
+    id: devices
+    attributes:
+      label: `--list-devices` 的输出
+      description: |
+        **照实贴** —— 如果只有 `CPU` 没有 `Vulkan`，
+        那说明「界面显示 Vulkan、实际跑纯 CPU」，这是我们要找的**最关键的一类 bug**。
+      render: text
+    validations:
+      required: true
+
+  - type: input
+    id: tps
+    attributes:
+      label: 实测 tok/s（如果看到了）
+      description: 引擎窗口会打印 `... Z tokens per second`，把 Z 填进来
+    validations:
+      required: false
+
+  - type: textarea
+    id: app-result
+    attributes:
+      label: 桌面应用跑通场景了吗？
+      description: |
+        选一个场景（建议「审合同」），跑一个 `.txt` 文件：
+        - 跑通了吗？是 / 否
+        - 大概多少秒？
+        - 有报错吗？报什么？
+    validations:
+      required: false
+
+  - type: markdown
+    attributes:
+      value: |
+        ---
+        **测出问题也算成功贡献** —— 如实报告比顺利通过更有价值。

@@ -1,0 +1,114 @@
+name: 报告问题 / Report a bug
+description: 遇到任何不正常的行为都请报告 —— 包括「看起来不对但不确定」
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ## 👋 先说一句
+
+        这个项目目前**只有 macOS arm64 真机验证过**，Windows / Linux 尚未验收。
+        如果你在别的平台上发现问题 —— **那正是我们最需要的资料**，谢谢。
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: 发生了什么
+      description: 你做了什么，然后看到了什么？尽量具体（「点了什么」「期望看到什么」）。
+      placeholder: |
+        1. 打开应用 → 点「检测我的电脑并自动配置」
+        2. 选模型文件夹
+        3. 点「开始审查」
+        4. 期望：看到风险清单；实际：界面一片空白，右上角有个红字
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: 你期望什么
+      description: 如果这是 bug，「期望」是什么？
+    validations:
+      required: false
+
+  - type: textarea
+    id: env-info
+    attributes:
+      label: 环境信息
+      description: |
+        **最省事的方式**：在仓库根目录跑下面这条命令，把输出整段粘进来：
+
+        ```bash
+        python3 scripts/diagnose.py --markdown
+        ```
+
+        Windows 用 `python scripts\diagnose.py --markdown`。
+
+        它只采集数值与版本，**不含路径、不含文件内容**。
+      render: markdown
+      value: |
+        <!-- 粘贴诊断输出到这里即可 -->
+    validations:
+      required: false
+
+  - type: input
+    id: version
+    attributes:
+      label: 版本
+      description: 应用里显示的版本号（界面左下角或「关于」里）
+    validations:
+      required: false
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: 平台
+      multiple: true
+      options:
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+        - Windows x64
+        - Windows ARM
+        - Linux
+        - 其他 / 不确定
+    validations:
+      required: true
+
+  - type: dropdown
+    id: scenario
+    attributes:
+      label: 哪个场景
+      options:
+        - 改简历
+        - 润论文
+        - 审合同
+        - 翻译
+        - 分析表格
+        - 长文摘要
+        - 会议纪要
+        - 邮件润色
+        - 票据录入
+        - 看代码
+        - 配置阶段（检测电脑 / 选模型 / 启动引擎）
+        - 不确定
+    validations:
+      required: true
+
+  - type: textarea
+    id: error-code
+    attributes:
+      label: 错误码（如果界面显示了）
+      description: |
+        展开结果区下面的 **「本次运行诊断」** 面板，里面有结构化错误码。
+        有它的话定位会快很多。
+      render: text
+    validations:
+      required: false
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 其它信息
+      description: 截图、日志、任何你觉得相关的线索
+    validations:
+      required: false

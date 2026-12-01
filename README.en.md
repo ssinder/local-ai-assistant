@@ -220,8 +220,21 @@ Full walkthrough and acceptance checklist: [`docs/testing-guide.md`](./docs/test
 | Linux | ⚠️ Not verified |
 
 **Windows is the biggest gap, and the place community help matters most.**
-If you have a Windows machine, run the acceptance checklist in [`docs/testing-guide.md`](./docs/testing-guide.md)
-and open an issue — your machine number is the missing piece this project needs most.
+The project's core claim — "an 8GB integrated-graphics laptop can run this" — currently rests on
+**formula-based extrapolation**, not measurement. And 65–80% of PCs in China use integrated graphics only.
+
+**Have a Windows machine? You can help in ~20 minutes, no programming required:**
+
+```bash
+git clone <repo-url> && cd <repo-dir>
+python scripts\diagnose.py          # diagnose your environment
+```
+
+Full steps: [`docs/windows-acceptance.md`](./docs/windows-acceptance.md).
+A ready-made issue template is included — just pick **"🪟 Windows 验收"** when opening one.
+
+**Reporting a failure counts as a successful contribution** — especially for *declared-vs-actual* mismatches
+like "the UI says Vulkan but it actually runs on CPU".
 
 ---
 
@@ -274,6 +287,7 @@ Live e2e requires the engine running (**always with `--reasoning off`**), see
 
 | Doc | Contents |
 |---|---|
+| [`docs/windows-acceptance.md`](./docs/windows-acceptance.md) | **Windows acceptance checklist** — 20 minutes to fill our biggest gap |
 | [`docs/development-plan.md`](./docs/development-plan.md) | Design decisions and measurements (49 rounds of first-hand records) |
 | [`docs/testing-guide.md`](./docs/testing-guide.md) | How to use it as a user / how to run tests / **how to verify the UI visually** / troubleshooting |
 | [`docs/benchmarks-summary.md`](./docs/benchmarks-summary.md) | Reliability & performance one-pager (measured / extrapolated / unverified kept apart) |
