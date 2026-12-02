@@ -596,6 +596,91 @@ pub fn error_hint(code: &str) -> &'static str {
 /// ★ 只依赖 `Available` 一列，不依赖 `Capacity`：
 ///   macOS 的 `df -g` 表头是 `Capacity`，Linux 是 `Use%`，
 ///   两者不同 —— 如果把 `Capacity` 当成必需项，Linux 上会直接解析失败。
+/// ★★★★ 解析「带单位后缀」的大小（GNU `df -h` 风格）→ GB ★★★★
+///
+/// ★★★ 实测踩到（CI 的 ubuntu runner 上的真实输出）：
+/// ```text
+/// Filesystem      1G-blocks  Used Available Use% Mounted on
+/// /dev/root            145G   61G       84G  43% /
+/// ```
+/// ★ 值是 **`84G`** 而不是 `84` → `parse::<u64>()` 失败
+/// ★ 根因：GNU 的 `-BG` **隐含 `-h`**（人类可读）→ 自动加单位后缀
+///
+/// ★★ 支持的后缀：
+///   · 无后缀 → 已经是 GB（macOS 的 `df -g` 就是这样）
+///   · `G` / `GB` → 直接取
+///   · `T` / `TB` → × 1024
+///   · `M` / `MB` → ÷ 1024
+///   · `K` / `KB` → ÷ 1024²
+///   · `E` / `EB` → × 1024²
+///
+/// ★★ 判据：**只解析整数部分**（`84.5G` → 84）
+///   → 与旧的 `parse::<u64>()` 行为一致（旧的遇到小数会失败并跳过该行）
+///   → 但带单位的必须能解析（这是 Linux 的常态）
+pub fn parse_human_size_gb(token: &str) -> Option<u64> {
+    let t = token.trim();
+    if t.is_empty() || t == "-" {
+        return None;
+    }
+
+    // ★ 剥掉后缀（区分大小写不敏感）
+    let lower = t.to_ascii_lowercase();
+    let (num_part, unit) = if let Some(rest) = lower.strip_suffix("gb") {
+        (rest, Unit::G)
+    } else if let Some(rest) = lower.strip_suffix('g') {
+        (rest, Unit::G)
+    } else if let Some(rest) = lower.strip_suffix("tb") {
+        (rest, Unit::T)
+    } else if let Some(rest) = lower.strip_suffix('t') {
+        (rest, Unit::T)
+    } else if let Some(rest) = lower.strip_suffix("mb") {
+        (rest, Unit::M)
+    } else if let Some(rest) = lower.strip_suffix('m') {
+        (rest, Unit::M)
+    } else if let Some(rest) = lower.strip_suffix("kb") {
+        (rest, Unit::K)
+    } else if let Some(rest) = lower.strip_suffix('k') {
+        (rest, Unit::K)
+    } else if let Some(rest) = lower.strip_suffix("eb") {
+        (rest, Unit::E)
+    } else if let Some(rest) = lower.strip_suffix('e') {
+        (rest, Unit::E)
+    } else {
+        // ★ 无后缀 → 纯数字（macOS 的 df -g）
+        (lower.as_str(), Unit::Raw)
+    };
+
+    // ★ 只取整数部分（`84.5` → `84`）
+    let digits: String = num_part
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if digits.is_empty() {
+        return None;
+    }
+    let n: u64 = digits.parse().ok()?;
+
+    Some(match unit {
+        Unit::Raw => n,
+        Unit::K => n / 1024 / 1024,
+        Unit::M => n / 1024,
+        Unit::G => n,
+        Unit::T => n.saturating_mul(1024),
+        Unit::E => n.saturating_mul(1024 * 1024),
+    })
+}
+
+/// ★ 大小单位
+#[derive(Clone, Copy)]
+enum Unit {
+    Raw,
+    K,
+    M,
+    G,
+    T,
+    E,
+}
+
 pub fn parse_df_available_gb(df_output: &str) -> Option<u64> {
     let mut lines = df_output.lines();
     let header = lines.next()?;
@@ -628,11 +713,25 @@ pub fn parse_df_available_gb(df_output: &str) -> Option<u64> {
         if f.len() <= avail_idx {
             continue;
         }
-        // 某些虚拟文件系统的可用列是 "-" —— 跳过这行而不是整体失败
-        match f[avail_idx].parse::<u64>() {
-            Ok(v) => return Some(v),
-            Err(_) => continue,
+        // ★★★★ 第五十一轮修正：值可能**带单位后缀** ★★★★
+        //
+        //   ★★★ 实测（CI 的 ubuntu runner 上的真实输出）：
+        //     Filesystem      1G-blocks  Used Available Use% Mounted on
+        //     /dev/root            145G   61G       84G  43% /
+        //   ★ 注意值是 **`84G`** 而不是 `84`！
+        //   → `parse::<u64>()` 直接失败 → 整个解析返回 None
+        //   → 根因：GNU 的 `-BG` **隐含了 `-h`**（人类可读）→ 自动加单位后缀。
+        //   → 而 macOS 的 `df -g` 输出的是纯数字（`84`）。
+        //
+        //   ★★ 修法：解析时**剥掉单位后缀**（G/M/T/K/E/P）。
+        //     · 只认 G 及以上（因为我们请求的就是 GB 单位）
+        //     · 其他单位 → 换算成 GB
+        let parsed = parse_human_size_gb(f[avail_idx]);
+        if let Some(v) = parsed {
+            return Some(v);
         }
+        // 某些虚拟文件系统的可用列是 "-" —— 跳过这行而不是整体失败
+        continue;
     }
     None
 }
@@ -1053,6 +1152,48 @@ mod tests {
             Some(50),
             "★ macOS 的 df 表头是 Available —— 必须能解析"
         );
+    }
+
+    /// ★★★★ 第五十一轮：GNU `df -BG` 的**真实输出**（含单位后缀）★★★★
+    ///
+    /// ★★★ 这是 CI 的 ubuntu runner 上的**原样输出**（实测抓取）：
+    /// ```text
+    /// Filesystem      1G-blocks  Used Available Use% Mounted on
+    /// /dev/root            145G   61G       84G  43% /
+    /// tmpfs                  8G    0G        8G   0% /dev/shm
+    /// ```
+    /// ★ 两个坑：
+    ///   ① 表头是 **Available**（不是 Avail）
+    ///   ② 值是 **`84G`**（带单位后缀）→ `parse::<u64>()` 直接失败
+    #[test]
+    fn df_parse_handles_gnu_human_readable_output() {
+        let gnu = "Filesystem      1G-blocks  Used Available Use% Mounted on\n\
+                   /dev/root            145G   61G       84G  43% /\n\
+                   tmpfs                  8G    0G        8G   0% /dev/shm\n";
+        assert_eq!(
+            parse_df_available_gb(gnu),
+            Some(84),
+            "★ GNU 的 df 输出带单位后缀（84G）—— 必须能解析"
+        );
+    }
+
+    /// ★ 单位换算（G/T/M/K/E）
+    #[test]
+    fn human_size_gb_handles_all_units() {
+        assert_eq!(parse_human_size_gb("84"), Some(84));
+        assert_eq!(parse_human_size_gb("84G"), Some(84));
+        assert_eq!(parse_human_size_gb("84GB"), Some(84));
+        assert_eq!(parse_human_size_gb("2T"), Some(2048));
+        assert_eq!(parse_human_size_gb("2048M"), Some(2));
+        assert_eq!(parse_human_size_gb("1048576K"), Some(1));
+        assert_eq!(parse_human_size_gb("1E"), Some(1024 * 1024));
+        // ★ 小数只取整数部分
+        assert_eq!(parse_human_size_gb("84.5G"), Some(84));
+        // ★ 无效输入
+        assert_eq!(parse_human_size_gb(""), None);
+        assert_eq!(parse_human_size_gb("-"), None);
+        assert_eq!(parse_human_size_gb("none"), None);
+        assert_eq!(parse_human_size_gb("G"), None);
     }
 
     /// ★ 表头被截断时的兜底（某些系统会截断成 "Availabl"）

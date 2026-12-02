@@ -146,15 +146,36 @@ check(
   '缺少依据注释 → 以后有人会改回去',
 )
 
-console.log('\n§3 ★ 解析器兼容两种表头')
+console.log('\n§3 ★ 解析器兼容各种 df 输出格式')
 
 const hw = readFileSync(join(RS_DIR, 'hw.rs'), 'utf8')
 check('★ 解析器接受 "Available"', hw.includes('"Available"'))
-check('★ 解析器接受 "Avail"（GNU 表头）', hw.includes('"Avail"'))
+check('★ 解析器接受 "Avail"（GNU 表头变体）', hw.includes('"Avail"'))
 check(
   '★ 有构造样本的测试（不依赖机器）',
   hw.includes('df_parse_handles_linux_avail_column') &&
     hw.includes('df_parse_handles_macos_available_column'),
+)
+
+console.log('\n§4 ★ 解析器能处理**带单位后缀**的值（GNU -BG 的真实行为）')
+
+// ★★★★ 实测（CI 的 ubuntu runner 上的原样输出）:
+//   Filesystem      1G-blocks  Used Available Use% Mounted on
+//   /dev/root            145G   61G       84G  43% /
+// → 值是 `84G` 而不是 `84` → parse::<u64>() 失败 → 整个解析 None
+// ★ 而且 `-BG` **隐含 `-h`** → 一定会带单位 → 这是 Linux 的常态，不是边角
+check('★ 有带单位后缀的解析函数', hw.includes('fn parse_human_size_gb'))
+check(
+  '★ 解析函数处理 G/T/M/K/E 多种单位',
+  ['Unit::G', 'Unit::T', 'Unit::M', 'Unit::K', 'Unit::E'].every((u) => hw.includes(u)),
+)
+check(
+  '★ 有针对 GNU 真实输出的测试',
+  hw.includes('df_parse_handles_gnu_human_readable_output'),
+)
+check(
+  '★ 有单位换算的测试',
+  hw.includes('human_size_gb_handles_all_units'),
 )
 
 console.log(`\n${asserter.summary()}`)
