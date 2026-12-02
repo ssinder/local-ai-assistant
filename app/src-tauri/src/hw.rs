@@ -1077,8 +1077,10 @@ mod tests {
             .args(["logicaldisk", "get", "freespace"])
             .output()
             .unwrap();
+        // ★ Linux 用 `-BG`（GNU 支持）；`-g` 是 BSD 专属 → GNU 会直接报错退出
+        //   → stdout 为空 → 解析必然失败（实测：CI 的 ubuntu runner 上暴露）
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        let out = std::process::Command::new("df").arg("-g").output().unwrap();
+        let out = std::process::Command::new("df").arg("-BG").output().unwrap();
 
         let text = String::from_utf8_lossy(&out.stdout).to_string();
         let avail = parse_df_available_gb(&text);

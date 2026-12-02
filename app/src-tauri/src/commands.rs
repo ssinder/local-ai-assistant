@@ -135,6 +135,14 @@ pub fn detect_hardware() -> Result<HardwareProfile, String> {
 ///   而不是当成 0 GB（那会让所有模型都启动不了）。
 ///   解析逻辑在 `hw::parse_df_available_gb` 里 —— 那里有针对
 ///   「取错列」的回归测试。
+///
+/// ★★★★ 第五十一轮修正：Linux 上 `df -g` **不可用** ★★★★
+/// ★ GNU coreutils 的 `df` 没有 `-g`（那是 BSD/macOS 的）
+///   → `df -g` 在 Linux 上**直接报错退出** → stdout 完全为空
+///   → `out.status.success()` 为 false → 返回 `None`
+///   → **Linux 上磁盘空间永远读不到**（实测：CI 的 ubuntu runner 上暴露）
+/// → 修法：Linux 用 `-BG`（POSIX 风格的 GB 块），单位仍是 GB
+///   → 解析器「按列名定位」的逻辑不用改。
 fn free_disk_gb() -> Option<u64> {
     #[cfg(target_os = "macos")]
     let out = std::process::Command::new("df").arg("-g").output();
@@ -145,7 +153,7 @@ fn free_disk_gb() -> Option<u64> {
         .output();
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let out = std::process::Command::new("df").arg("-g").output();
+    let out = std::process::Command::new("df").arg("-BG").output();
 
     let out = out.ok()?;
     if !out.status.success() {
