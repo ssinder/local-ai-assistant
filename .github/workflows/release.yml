@@ -28,6 +28,11 @@ jobs:
   verify:
     name: 校验 tag 与版本号一致
     runs-on: ubuntu-latest
+    # ★★★ tag 的**唯一来源** —— 后续 job 都从这里取 ★★★
+    #   （不能各自去猜：push tag 时 GITHUB_REF 是 refs/tags/vX，
+    #     手动触发时是 refs/heads/main → 各猜各的必然不一致）
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -36,8 +41,22 @@ jobs:
       - name: 读 tag
         id: tag
         run: |
-          TAG="${GITHUB_REF#refs/tags/}"
-          if [ -z "$TAG" ]; then TAG="${{ github.event.inputs.tag }}"; fi
+          # ★★★ 两种触发方式，tag 的来源完全不同 ★★★
+          #   ① push tag:  GITHUB_REF = refs/tags/v0.1.1
+          #   ② 手动触发:   GITHUB_REF = refs/heads/main（**不是 tag**！）
+          #      → 必须用 workflow_dispatch 的输入值
+          #
+          # ★★★ 实测踩到的坑（首次 workflow_dispatch 直接失败）：
+          #   `${GITHUB_REF#refs/tags/}` 在 ② 的情况下**剥不掉** `refs/heads/`
+          #   → TAG 变成 "refs/heads/main" → 格式校验失败 → 11 秒就挂。
+          #
+          #   → 修法：**优先用显式输入**，没有才从 GITHUB_REF 推导，
+          #     且推导时把 refs/tags/ 与 refs/heads/ 都处理掉。
+          TAG="${{ github.event.inputs.tag }}"
+          if [ -z "$TAG" ]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+            TAG="${TAG#refs/heads/}"
+          fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "检测到 tag：$TAG"
 
@@ -152,7 +171,7 @@ jobs:
   # ── 发布：把产物挂到 GitHub Release ──
   publish:
     name: 发布到 GitHub Release
-    needs: build
+    needs: [verify, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -173,8 +192,10 @@ jobs:
       - name: 创建 Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
-          name: ${{ github.event.inputs.tag || github.ref_name }}
+          # ★★★ tag 的**唯一来源** = verify job 的输出 ★★★
+          #   （手动触发时 `github.ref_name` 是 "main"，不是 tag）
+          tag_name: ${{ needs.verify.outputs.tag }}
+          name: ${{ needs.verify.outputs.tag }}
           draft: true
           generate_release_notes: true
           files: artifacts/*
