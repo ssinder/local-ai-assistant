@@ -74,12 +74,19 @@ jobs:
           - os: macos-latest
             label: macOS (Apple Silicon)
             args: '--target aarch64-apple-darwin'
+            # ★ runner 是 arm64 → 运行时取 arm64 产物
+            plat: macos-arm64
           - os: macos-latest
             label: macOS (Intel)
             args: '--target x86_64-apple-darwin'
+            # ★★★ 交叉编译 Intel 版需要 **x64 的运行时**
+            #   → runner 本身是 arm64，`sys.platform` 判断不出目标架构
+            #   → 必须显式指定平台段（否则会把 arm64 产物塞进 Intel 包）
+            plat: macos-x64
           - os: windows-latest
             label: Windows (x64)
             args: '--target x86_64-pc-windows-msvc'
+            plat: win-vulkan-x64
 
     steps:
       - uses: actions/checkout@v4
@@ -113,12 +120,15 @@ jobs:
       # ★★★ 运行时二进制（llama-server）不进版本库（约 40MB）★★★
       #   → 构建前必须先准备好，否则安装包里没有推理引擎 = 装完不能跑。
       #
-      # ★ 后端按平台自动选（脚本内 DEFAULT_BACKEND）：
-      #   macOS → metal｜Windows → vulkan（含核显）｜Linux → cpu
-      #   → 界面显示的后端与实际下载的产物**一致**。
+      # ★ 平台段由矩阵显式给出（`--plat`）：
+      #   → 「macOS (Intel)」那一项的 runner 是 arm64，
+      #     但要构建 x86_64 目标 → 交叉编译需要 x64 运行时
+      #   → 不显式指定就会把 arm64 产物塞进 Intel 安装包（用户装了跑不了）。
+      #
+      # ★ 后端：Windows 走 Vulkan（含核显）→ 与界面显示一致。
       - name: 准备 llama-server 运行时二进制
         working-directory: app
-        run: python3 ../scripts/setup_sidecar_binaries.py --from-release b12038
+        run: python3 ../scripts/setup_sidecar_binaries.py --from-release b12038 --plat ${{ matrix.plat }}
 
       - name: 校验运行时二进制齐全
         working-directory: app

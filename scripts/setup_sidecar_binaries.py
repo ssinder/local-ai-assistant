@@ -156,33 +156,151 @@ def from_local(src_dir):
     return check_only()
 
 
-def from_release(tag, backend=None):
-    """从 llama.cpp GitHub Release 下载预编译包。"""
+def archive_name_for(tag, plat):
+    """
+    ★★★ 拼出 llama.cpp release 的**完整产物文件名** ★★★
+    （第五十一轮实测修正 —— 这是一个**真缺陷**）
+
+    ════════════════════════════════════════════════════════════════════
+    【踩到的坑】
+    ════════════════════════════════════════════════════════════════════
+
+    ★★★ 原实现无条件拼 `llama-{tag}-bin-{plat}.zip` →
+       **macOS / Linux 的真实产物是 `.tar.gz`，只有 Windows 才是 `.zip`**。
+       → GitHub Actions 上直接 404：
+         `curl: (56) The requested URL returned error: 404`
+
+    ★★★ 为什么这个缺陷一直没被发现：
+       本机的 `binaries/` 是**手工放进去**的 → 从没跑过下载路径。
+       → 而「本机能跑」≠「CI 能构建」——
+         这正是记忆里的铁律：「**打包形态是独立于 dev 形态的一层**」。
+
+    ════════════════════════════════════════════════════════════════════
+    【实测的官方产物名（b12038）】
+    ════════════════════════════════════════════════════════════════════
+
+        llama-b12038-bin-macos-arm64.tar.gz
+        llama-b12038-bin-macos-x64.tar.gz
+        llama-b12038-bin-ubuntu-x64.tar.gz
+        llama-b12038-bin-win-vulkan-x64.zip
+        llama-b12038-bin-win-cpu-x64.zip
+
+    → 规律：**Windows = .zip，其余（macOS/Linux）= .tar.gz**
+    """
+    ext = "zip" if plat.startswith("win-") else "tar.gz"
+    return f"llama-{tag}-bin-{plat}.{ext}"
+
+
+def from_release(tag, backend=None, plat_override=None):
+    """
+    从 llama.cpp GitHub Release 下载预编译包。
+
+    ★ `plat_override` 的用途（第五十一轮 CI 实测修正）：
+      GitHub Actions 的 `macos-latest` 现在是 **arm64**，
+      但矩阵里还有「macOS (Intel)」项要构建 `x86_64-apple-darwin`
+      → 交叉编译需要 **x64 的运行时**
+      → 而按 `sys.platform` 只能拿到 arm64 产物
+      → 所以必须能**显式指定平台段**。
+    """
     backend = backend or DEFAULT_BACKEND.get(sys.platform, "cpu")
-    plat = platform_tag_for(backend)
-    name = f"llama-{tag}-bin-{plat}.zip"
+    plat = plat_override or platform_tag_for(backend)
+    name = archive_name_for(tag, plat)
     url = f"https://github.com/ggml-org/llama.cpp/releases/download/{tag}/{name}"
     log(f"下载: {url}")
     log(f"  （平台={sys.platform} 后端={backend} 产物段={plat}）")
 
     os.makedirs(DEST, exist_ok=True)
-    tmp_zip = os.path.join(DEST, name)
+    tmp_archive = os.path.join(DEST, name)
 
     # curl 自己读 HTTPS_PROXY 环境变量；没有就把代理设置交给环境，不在此写死。
     r = subprocess.run(
-        ["curl", "-L", "--fail", "-o", tmp_zip, url],
+        ["curl", "-L", "--fail", "-o", tmp_archive, url],
         capture_output=True,
         text=True,
     )
     if r.returncode != 0:
         log(f"❌ 下载失败: {r.stderr[-500:]}")
+        # ★★★ 404 时的诊断提示（这是本次实测最有价值的部分）★★★
+        if "404" in r.stderr:
+            log("")
+            log("💡 404 通常意味着「产物文件名规则变了」。")
+            log("   llama.cpp 的 release 产物名会随版本调整（例如压缩格式变化）。")
+            log("   → 用下面的命令查看该 tag 的真实产物名，再对齐：")
+            log(f'     gh release view {tag} --repo ggml-org/llama.cpp --json assets --jq \'.assets[].name\'')
         return False
 
-    with zipfile.ZipFile(tmp_zip) as z:
-        z.extractall(DEST)
-    os.remove(tmp_zip)
+    # ★ 按扩展名选解压方式
+    if name.endswith(".zip"):
+        with zipfile.ZipFile(tmp_archive) as z:
+            z.extractall(DEST)
+    else:
+        import tarfile
+
+        with tarfile.open(tmp_archive, "r:gz") as t:
+            t.extractall(DEST)
+
+    os.remove(tmp_archive)
+
+    # ★★★★ 第五十一轮实测修正：产物在**子目录**里 ★★★★
+    #
+    #   ★★★ 实测（真实下载 b12038 的 macOS 产物）：
+    #     压缩包内的结构是 `llama-b12038/llama-server`、`llama-b12038/libggml*.dylib`
+    #     → 解压到 DEST 后是 `DEST/llama-b12038/llama-server`
+    #     → 而 `check_only()` 找的是 `DEST/llama-server`
+    #     → **找不到** → 又是一次失败。
+    #
+    #   ★★ 修法：解压后把**唯一的顶层目录**里的内容上提到 DEST。
+    #     → 这样 DEST 里就是扁平的 `llama-server` + `lib*.dylib`（与现有布局一致）。
+    flatten_single_subdir(DEST)
+
     log("✅ 解压完成")
     return check_only()
+
+
+def flatten_single_subdir(dest):
+    """
+    ★ 把 dest 下**唯一**的顶层目录里的内容上提到 dest 本身。
+
+    ★ 为什么需要：llama.cpp 的 release 产物在压缩包内有一层 `llama-<tag>/`，
+      解压后二进制落在子目录里，而本项目期望它们**直接**在 `binaries/` 下。
+      → 不 flatten 的话，`check_only()` 找不到 `llama-server` → 整个流程失败。
+
+    ★ 安全约束：
+      ① 只有当 dest 下**恰好一个**目录、且它里面有 `llama-server` 时才动手
+         → 否则可能是别的东西，不乱动。
+      ② 用 `shutil.move` 而不是改路径 → 跨设备也安全。
+    """
+    if not os.path.isdir(dest):
+        return
+
+    entries = [e for e in os.listdir(dest) if not e.startswith(".")]
+    dirs = [e for e in entries if os.path.isdir(os.path.join(dest, e))]
+
+    # ★ 条件：恰好一个顶层目录，且里面确实有 llama-server
+    if len(dirs) != 1:
+        return
+
+    inner = os.path.join(dest, dirs[0])
+    has_server = any(
+        f in ("llama-server", "llama-server.exe") for f in os.listdir(inner)
+    )
+    if not has_server:
+        return
+
+    log(f"  （产物在子目录 {dirs[0]}/ 里 → 上提到 binaries/ 根下）")
+    for f in os.listdir(inner):
+        src = os.path.join(inner, f)
+        dst = os.path.join(dest, f)
+        if os.path.exists(dst):
+            continue
+        shutil.move(src, dst)
+
+    # 子目录空了再删
+    try:
+        os.rmdir(inner)
+    except OSError:
+        # 非空（可能有子目录）→ 留着也无妨
+        pass
 
 
 def main():
@@ -194,6 +312,13 @@ def main():
         choices=["metal", "cuda", "vulkan", "cpu"],
         help="目标计算后端（Windows 下决定下载 CPU 还是 Vulkan 产物）",
     )
+    ap.add_argument(
+        "--plat",
+        help=(
+            "显式指定 llama.cpp release 的平台段（如 macos-arm64 / macos-x64 / "
+            "ubuntu-x64 / win-vulkan-x64）—— 交叉编译时必须用"
+        ),
+    )
     ap.add_argument("--check-only", action="store_true", help="只检查，不修改")
     args = ap.parse_args()
     if args.check_only:
@@ -201,7 +326,9 @@ def main():
     if args.from_local:
         sys.exit(0 if from_local(args.from_local) else 1)
     if args.from_release:
-        sys.exit(0 if from_release(args.from_release, args.backend) else 1)
+        sys.exit(
+            0 if from_release(args.from_release, args.backend, args.plat) else 1
+        )
     ap.print_help()
     sys.exit(1)
 
