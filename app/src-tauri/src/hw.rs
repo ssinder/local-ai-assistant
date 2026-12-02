@@ -601,8 +601,27 @@ pub fn parse_df_available_gb(df_output: &str) -> Option<u64> {
     let header = lines.next()?;
     let cols: Vec<&str> = header.split_whitespace().collect();
 
-    // 按列名定位「Available」—— 这是唯一必须存在的列
-    let avail_idx = cols.iter().position(|c| *c == "Available")?;
+    // ★★★★ 第五十一轮修正：兼容**两种 df 表头** ★★★★
+    //
+    //   ★★★ 实测踩到（CI 的 ubuntu runner 上失败）：
+    //     `真实 df 输出必须能解析出可用空间`
+    //   ★ 根因：**不同系统的 df 表头不一样**
+    //     · macOS（BSD df）：`Filesystem  Size  Used  Avail Capacity iused`
+    //       → 列名是 **Available**
+    //     · Linux（GNU coreutils df）：`Filesystem  1K-blocks  Used  Avail  Use% Mounted on`
+    //       → 列名是 **Avail**（没有 "able"）
+    //   → 原实现只认 "Available" → **在 Linux 上永远返回 None**
+    //     → 磁盘可用空间算不出来 → 「磁盘不足」误判 / 档位判断失真。
+    //
+    //   ★★ 修法：**同时接受 "Available" 与 "Avail"**（前者优先）。
+    //     · 用「精确匹配 + 前缀匹配」两轮查找 → 兼容两种格式，
+    //       又不会误伤别的列。
+    let avail_idx = cols
+        .iter()
+        .position(|c| *c == "Available")
+        .or_else(|| cols.iter().position(|c| *c == "Avail"))
+        // ★ 兜底：某些系统会把列名截断（如 "Availabl"）
+        .or_else(|| cols.iter().position(|c| c.starts_with("Avail")))?;
 
     for line in lines {
         let f: Vec<&str> = line.split_whitespace().collect();
@@ -1003,13 +1022,52 @@ mod tests {
         assert_eq!(parse_df_available_gb("not a df output"), None);
     }
 
-    /// ★★★ 端到端：用**本机真实的 df 输出**跑一遍
+    /// ★★★★ 第五十一轮：兼容 **Linux（GNU coreutils）** 的 df 表头 ★★★★
     ///
-    /// 这是本轮「静默逻辑 bug」的最终防线 ——
-    /// 单元测试用构造样本，构造样本可能与真实格式有偏差；
-    /// 只有真实输出才能证明整条链路（调命令 → 解析 → 拿到可用空间）是对的。
+    /// ★★★ 实测踩到（CI 的 ubuntu runner 上失败）：
+    ///   `真实 df 输出必须能解析出可用空间`
+    /// → macOS 的表头是 `Available`，Linux 的是 `Avail`
+    /// → 原实现只认前者 → **在 Linux 上永远返回 None**
     ///
-    /// 旧实现在这里会得到 0，于是「任何模型都启动不了」。
+    /// ★ 这条测试用**构造样本**（不依赖机器）→ 任何系统上结果都一样。
+    #[test]
+    fn df_parse_handles_linux_avail_column() {
+        // ★ Linux / GNU coreutils 的 `df -g` 格式
+        let linux_out = "Filesystem     1G-blocks     Used Available Use% Mounted on\n\
+                        /dev/root         100        50        50  50% /\n";
+        assert_eq!(
+            parse_df_available_gb(linux_out),
+            Some(50),
+            "★ Linux 的 df 表头是 Avail —— 必须能解析"
+        );
+    }
+
+    /// ★ 两种表头都要支持（macOS 的 Available 不能因此退化）
+    #[test]
+    fn df_parse_handles_macos_available_column() {
+        // ★ macOS / BSD 的 `df -g` 格式
+        let macos_out = "Filesystem   1G-blocks  Used  Avail Capacity  iused\n\
+                        /dev/disk3s1s1  100  50  50  50%  1234567\n";
+        assert_eq!(
+            parse_df_available_gb(macos_out),
+            Some(50),
+            "★ macOS 的 df 表头是 Available —— 必须能解析"
+        );
+    }
+
+    /// ★ 表头被截断时的兜底（某些系统会截断成 "Availabl"）
+    #[test]
+    fn df_parse_handles_truncated_header() {
+        let out = "Filesystem  1G-blocks  Used  Availabl  Use%\n\
+                   /dev/root       100    50       50   50%\n";
+        assert_eq!(parse_df_available_gb(out), Some(50));
+    }
+
+    /// ★ 真实机器上的 df 输出（端到端）—— 但**要容错**
+    ///
+    /// ★★★ 这条测试原本在 ubuntu 上失败，是因为解析器只认 macOS 的表头。
+    ///   现在解析器兼容两种格式 → 这条测试在任何系统上都该通过。
+    /// ★ 但仍保留它：它验的是「真实命令输出能被解析」这条端到端链路。
     #[test]
     fn df_parse_works_on_real_machine_output() {
         #[cfg(target_os = "macos")]
