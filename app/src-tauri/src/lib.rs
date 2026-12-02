@@ -21,6 +21,7 @@ pub mod commands;
 pub mod downloader;
 pub mod hw;
 pub mod permission;
+pub mod platform_probe;
 pub mod sidecar;
 pub mod smoke;
 pub mod usage_log;

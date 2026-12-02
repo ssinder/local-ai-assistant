@@ -9,6 +9,7 @@
 //! - `--chat-template-file` 剥离思考，23.5s → 0.5s
 //! - `--parallel`          默认 4 路并发，8GB 机器必须降到 1
 
+use crate::platform_probe;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -609,8 +610,10 @@ pub fn total_memory_gb() -> u32 {
             .args(["-n", "hw.memsize"])
             .output()
         {
-            if let Ok(s) = String::from_utf8_lossy(&out.stdout).trim().parse::<u64>() {
-                return (s / 1024 / 1024 / 1024) as u32;
+            // ★ 判定逻辑抽到 platform_probe（平台无关 → 可测）
+            let text = String::from_utf8_lossy(&out.stdout);
+            if let Some(bytes) = platform_probe::parse_macos_total_memory_bytes(&text) {
+                return platform_probe::bytes_to_gb(bytes);
             }
         }
     }
@@ -626,13 +629,10 @@ pub fn total_memory_gb() -> u32 {
             ])
             .output()
         {
-            if let Ok(s) = String::from_utf8_lossy(&out.stdout)
-                .trim()
-                .parse::<u64>()
-            {
-                if s > 0 {
-                    return (s / 1024 / 1024 / 1024) as u32;
-                }
+            // ★ 判定逻辑抽到 platform_probe（平台无关 → 可测）
+            let text = String::from_utf8_lossy(&out.stdout);
+            if let Some(bytes) = platform_probe::parse_windows_total_memory_bytes(&text) {
+                return platform_probe::bytes_to_gb(bytes);
             }
         }
         // 兜底：wmic（Windows 10 早期版本）
@@ -640,13 +640,10 @@ pub fn total_memory_gb() -> u32 {
             .args(["OS", "get", "TotalVisibleMemorySize"])
             .output()
         {
-            if let Some(line) = String::from_utf8_lossy(&out.stdout)
-                .lines()
-                .find(|l| l.trim().chars().all(|c| c.is_ascii_digit()) && l.trim().len() > 3)
-            {
-                if let Ok(kb) = line.trim().parse::<u64>() {
-                    return (kb / 1024 / 1024) as u32;
-                }
+            // ★ 判定逻辑抽到 platform_probe（平台无关 → 可测）
+            let text = String::from_utf8_lossy(&out.stdout);
+            if let Some(kb) = platform_probe::parse_wmic_total_memory_kb(&text) {
+                return (kb / 1024 / 1024) as u32;
             }
         }
     }
@@ -830,12 +827,23 @@ pub fn detect_backend() -> Backend {
             .args(["--query-gpu=memory.total", "--format=csv,noheader,nounits"])
             .output()
         {
-            if let Ok(s) = String::from_utf8_lossy(&out.stdout) {
-                if let Some(v) = s.lines().next().and_then(|l| l.trim().parse::<u64>().ok()) {
-                    if v >= 2048 {
-                        return Backend::Cuda;
-                    }
-                }
+            // ★★★★ 第五十一轮修正：判定逻辑抽到 `platform_probe`（平台无关，可测）★★★★
+            //
+            //   ★★★ 双重缺陷（都只在 **Windows** 上暴露，因为整段在 `#[cfg(windows)]` 里）：
+            //     ① **编译不过** —— `String::from_utf8_lossy()` 返回的是
+            //        `Cow<'_, str>`（永不出错的借用/拥有切换），
+            //        **不是 `Result`** → `if let Ok(s) = ...` 类型不匹配
+            //        → `error[E0308]: mismatched types` → **Windows 构建直接失败**
+            //     ② **即使能编译也永远不匹配** —— `Ok` 分支永远进不去
+            //        → Windows + NVIDIA 独显的用户**永远拿不到 CUDA**
+            //
+            //   ★★★ 修法不只是「改对写法」，而是**把判定逻辑挪出平台分支**：
+            //     → `platform_probe::nvidia_vram_sufficient()` 是平台无关的纯函数
+            //     → **macOS 上也能编译、也能测** → 不再有平台盲区
+            //     → 这里只负责「拿到 nvidia-smi 的文本」
+            let text = String::from_utf8_lossy(&out.stdout);
+            if platform_probe::nvidia_vram_sufficient(&text, 2048) {
+                return Backend::Cuda;
             }
         }
         // 核显 / AMD 独显 → Vulkan

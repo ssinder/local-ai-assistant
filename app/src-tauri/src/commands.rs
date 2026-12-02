@@ -322,8 +322,10 @@ fn cpu_cores() -> u32 {
             .args(["-n", "hw.logicalcpu"])
             .output()
         {
-            if let Ok(s) = String::from_utf8_lossy(&out.stdout).trim().parse::<u32>() {
-                return s;
+            // ★ 判定逻辑抽到 platform_probe（平台无关 → macOS 上也能测）
+            let text = String::from_utf8_lossy(&out.stdout);
+            if let Some(n) = crate::platform_probe::parse_u32(&text) {
+                return n;
             }
         }
     }
@@ -338,8 +340,10 @@ fn cpu_cores() -> u32 {
             ])
             .output()
         {
-            if let Ok(s) = String::from_utf8_lossy(&out.stdout).trim().parse::<u32>() {
-                return s;
+            // ★ 判定逻辑抽到 platform_probe（平台无关 → macOS 上也能测）
+            let text = String::from_utf8_lossy(&out.stdout);
+            if let Some(n) = crate::platform_probe::parse_u32(&text) {
+                return n;
             }
         }
     }
