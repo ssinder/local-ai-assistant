@@ -116,10 +116,18 @@ jobs:
           cache: npm
           cache-dependency-path: app/package-lock.json
 
-      # ★ Rust 工具链 —— Tauri 2 需要 1.77+
+      # ★ Rust 工具链 —— 实测最低 1.90（依赖链要求，见下）
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: '1.77'
+          toolchain: '1.90'
+          # ★★★ 必须**显式声明 targets** —— 否则交叉编译会失败 ★★★
+          #   实测（首次 CI）：「macOS (Intel)」项报
+          #     `Target x86_64-apple-darwin is not installed
+          #      (installed targets: aarch64-apple-darwin)`
+          #   → 因为 runner 本身是 arm64，默认只装了宿主 target。
+          - aarch64-apple-darwin
+          - x86_64-apple-darwin
+          - x86_64-pc-windows-msvc
 
       - uses: Swatinem/rust-cache@v2
         with:

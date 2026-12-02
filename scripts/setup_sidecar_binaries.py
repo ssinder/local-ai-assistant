@@ -82,7 +82,51 @@ DEFAULT_BACKEND = {
 
 
 def log(msg):
+    """
+    ★ 打印一行日志。
+
+    ★★★★ 第五十一轮实测修正（Windows 真实踩到）：★★★★
+
+    ★★★ 症状（GitHub Actions 的 Windows runner）：
+        UnicodeEncodeError: 'charmap' codec can't encode characters in
+        position 0-1: character maps to <undefined>
+
+    ★★★ 根因：
+        Windows 的 `sys.stdout` 默认编码是 **cp1252**（不是 UTF-8），
+        而本脚本的日志里有 ✅ ❌ 💡 等**非 cp1252 字符**
+        → `print()` 直接抛异常 → 脚本挂掉
+        → ★ 注意：**连「打印日志」这一步都会失败**，
+          所以这不是「日志不好看」，是「脚本根本跑不完」。
+
+    ★★ 修法：把 stdout/stderr 重配成 UTF-8，且**用 errors='replace' 兜底**
+      —— 即使还有别的字符漏网，也只是显示成 ? 而**不会让脚本崩掉**。
+    """
     print(msg, flush=True)
+
+
+def _force_utf8_stdout():
+    """
+    ★ 把 stdout / stderr 切到 UTF-8（Windows 上是必须的）。
+
+    ★ 用 `errors="replace"` 而不是 `strict`：
+      → 遇到无法编码的字符时替换而不是抛异常
+      → **日志永远不该让流程失败**。
+    """
+    for stream_name in ("stdout", "stderr"):
+        stream = getattr(sys, stream_name, None)
+        if stream is None:
+            continue
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            # ★ Python < 3.7 或被包装过的流 → 退而求其次，用环境变量兜底
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except (ValueError, OSError):
+            pass
+
+
+_force_utf8_stdout()
 
 
 def platform_tag_for(backend: str):

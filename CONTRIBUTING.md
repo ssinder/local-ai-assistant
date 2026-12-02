@@ -21,7 +21,24 @@ export PATH="$HOME/.cargo/bin:$PATH"
 cargo test --lib      # 全量 Rust 单测
 ```
 
-**Node.js 需要 22.6+**（用到了 `--experimental-strip-types` 和 type-only import）。Rust 1.77+。
+**Node.js 需要 22.6+**（用到了 `--experimental-strip-types` 和 type-only import）。
+
+### ★ 为什么 Rust 要 1.90+
+
+这个数字不是拍脑袋定的，是**实测出来的**——照着 CI 的失败日志一步步降级试出来的：
+
+| 版本 | 结果 |
+|---|---|
+| 1.77 | ❌ `feature edition2024 is required`（`icu_locale_core` 要 edition2024） |
+| 1.85 | ❌ `uuid@1.29.0 requires rustc 1.89.0`、`time@0.1.9 requires rustc 1.88.0` |
+| 1.89 | ❌ `tauri-utils@2.10.2 requires rustc 1.90` |
+| **1.90** | ✅ **编译通过** |
+
+> **不要把它改回 1.77** —— 那会让 CI 在 `cargo build` 阶段挂掉，
+> 而且报错信息（"feature edition2024 is required"）**完全看不出是版本问题**。
+>
+> 如果将来某个依赖又要求更高的 Rust，重复上面这张表的降级实测流程即可。
+
 
 ## 三类贡献及各自要求
 

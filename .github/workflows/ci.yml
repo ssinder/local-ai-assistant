@@ -86,7 +86,7 @@ jobs:
       # ★ 不需要真机：real_device / weak_device 测试用合成输入，不依赖本机真实模型
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: '1.77'
+          toolchain: '1.90'
 
       - uses: Swatinem/rust-cache@v2
         with:
