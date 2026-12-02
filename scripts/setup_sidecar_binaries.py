@@ -53,6 +53,12 @@ import subprocess
 import sys
 import zipfile
 
+# ★★ Windows 上 stdout 默认 cp1252 → 打印 emoji 会抛 UnicodeEncodeError ★★
+#   （实测：CI 的 Windows runner 上因此直接失败）
+# → import 即生效
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import utf8_stdout  # noqa: F401,E402  （导入即生效）
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEST = os.path.join(ROOT, "app", "src-tauri", "binaries")
 # ★ 不写死代理端口：curl 自己会读 HTTPS_PROXY / https_proxy 环境变量。
@@ -105,25 +111,8 @@ def log(msg):
 
 
 def _force_utf8_stdout():
-    """
-    ★ 把 stdout / stderr 切到 UTF-8（Windows 上是必须的）。
-
-    ★ 用 `errors="replace"` 而不是 `strict`：
-      → 遇到无法编码的字符时替换而不是抛异常
-      → **日志永远不该让流程失败**。
-    """
-    for stream_name in ("stdout", "stderr"):
-        stream = getattr(sys, stream_name, None)
-        if stream is None:
-            continue
-        reconfigure = getattr(stream, "reconfigure", None)
-        if reconfigure is None:
-            # ★ Python < 3.7 或被包装过的流 → 退而求其次，用环境变量兜底
-            continue
-        try:
-            reconfigure(encoding="utf-8", errors="replace")
-        except (ValueError, OSError):
-            pass
+    """★ 委托给共享模块（见 utf8_stdout.py 的完整说明）。"""
+    return utf8_stdout.force_utf8()
 
 
 _force_utf8_stdout()

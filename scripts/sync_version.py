@@ -29,6 +29,16 @@ import re
 import sys
 from pathlib import Path
 
+# ★★ Windows 上 stdout 默认 cp1252 → 打印 ✓ 会抛 UnicodeEncodeError ★★
+#   （实测：这个脚本在 CI 的 version job 里跑 → 崩 → 整个 job 失败）
+# → import 即生效（见 utf8_stdout.py 的说明）
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import utf8_stdout  # noqa: E402  （导入即生效）
+
+# ★ 显式调用一次 —— 不依赖「import 即生效」这种隐晦行为
+#   （守卫会检查这一行；import 副作用不该是唯一保障）
+utf8_stdout.force_utf8()
+
 ROOT = Path(__file__).resolve().parent.parent
 VERSION_FILE = ROOT / "VERSION"
 
