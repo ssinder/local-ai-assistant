@@ -198,5 +198,53 @@ if (!GH_AVAILABLE) {
   }
 }
 
+console.log('\n§4 ★ 矩阵里的 runner 不能互相抢')
+
+// ★★★★ 实测踩到（连续两轮各挂一个 macOS job）：
+//   一轮「macOS (Apple Silicon)」被 cancelled，另一轮「macOS (Intel)」被 cancelled
+//   → 两个 job **都用 macos-latest** → 抢**同一个 arm64 runner 池**
+//   → 抢不到的那个**一直排队**（runner_name 为空、没有任何步骤）
+//   → 直到 15 分钟后被取消
+//
+// ★ 判据：**同一个 os 标签不能被两个 job 同时用**
+//   → macOS 的 arm64 runner 池数量有限，两个 job 抢同一个必有一个排队
+//   → 修法：Intel 版用 macos-13（Intel 原生 runner，**独立池**）
+const releaseDoc = parsed.get('release.yml')
+if (releaseDoc) {
+  const build = (releaseDoc['jobs'] as Record<string, { strategy?: { matrix?: { include?: Array<{ os?: string; plat?: string }> } } }>)
+    ['build']
+  const include = build?.strategy?.matrix?.include ?? []
+
+  const byOs = new Map<string, string[]>()
+  for (const m of include) {
+    if (!m.os) continue
+    const list = byOs.get(m.os) ?? []
+    list.push(m.plat ?? '?')
+    byOs.set(m.os, list)
+  }
+
+  for (const [os, plats] of byOs) {
+    const unique = [...new Set(plats)]
+    check(
+      `★ ${os} 上没有两个 job 用同一个 runner 池（plats: ${plats.join(', ')}）`,
+      unique.length === plats.length,
+      `★ 两个 job 都用 ${os} → 抢同一个 runner 池 → 抢不到的那个会排队到被取消`,
+    )
+  }
+
+  // ★ macOS 的两个变体必须用**不同的 os 标签**
+  const macOs = include.filter((m) => (m.os ?? '').startsWith('macos')).map((m) => m.os!)
+  check(
+    '★ macOS 的多个变体用不同的 os 标签（arm64 与 x64 分开）',
+    new Set(macOs).size === macOs.length,
+    `实际：${macOs.join(', ')}`,
+  )
+
+  // ★ 每个 job 都要显式给 plat（否则运行时二进制会错配）
+  for (const m of include) {
+    check(`★ ${m.os} 的 plat 已显式声明`, typeof m.plat === 'string' && m.plat.length > 0)
+  }
+}
+
 console.log(`\n${asserter.summary()}`)
 if (asserter.counts.failed > 0) process.exit(1)
