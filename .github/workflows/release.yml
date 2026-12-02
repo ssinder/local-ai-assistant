@@ -209,7 +209,15 @@ jobs:
       - name: 列出产物
         run: |
           ls -la artifacts/
-          find artifacts -type f \( -name '*.dmg' -o -name '*.exe' -o -name '*.tar.gz' \) | head -20
+          echo "── 递归找安装包 ──"
+          find artifacts -type f \( -name '*.dmg' -o -name '*.exe' -o -name '*.tar.gz' \)
+          # ★ 断言：至少要找到几个（否则后面上传会静默失效）
+          COUNT=$(find artifacts -type f \( -name '*.dmg' -o -name '*.exe' -o -name '*.tar.gz' \) | wc -l)
+          echo "找到安装包：$COUNT 个"
+          if [ "$COUNT" -eq 0 ]; then
+            echo "::error::artifacts 里没有安装包 —— 检查 build job 的产物路径与 upload-artifact 配置"
+            exit 1
+          fi
 
       - name: 创建 Release
         uses: softprops/action-gh-release@v2
@@ -220,7 +228,41 @@ jobs:
           name: ${{ needs.verify.outputs.tag }}
           draft: true
           generate_release_notes: true
-          files: artifacts/*
+          # ★★★★ 必须是 **递归** 通配（★★ 实测踩到）★★★
+          #
+          #   ★★★ 症状（Release 创建成功，但**资产为空**）：
+          #     `🤔 Pattern 'artifacts/*' does not match any files.`
+          #     `🤔 artifacts/* does not include a valid file.`
+          #   ★ 根因：artifact 解压后的结构是**嵌套目录**：
+          #     artifacts/<platform>/release/bundle/dmg/*.dmg
+          #     而 `artifacts/*` 只匹配**一层** → 匹配不到任何文件。
+          #
+          #   ★★ 更糟的是：这个 action 在**没有文件时也不失败**
+          #     → job 显示 success → **整个发布链路「静默失效」**
+          #     → Release 建出来了，却是**空的** → 用户下载不到任何东西。
+          #   → 这正是记忆里的铁律：「**静默失效比报错危险**」。
+          #
+          #   → 修法：`artifacts/**` 递归匹配
+          #   → 并且在**下一步加断言**：资产数必须 > 0，否则让 job 失败。
+          files: artifacts/**
+
+      # ★★★ 断言：Release 必须**真的有资产** ★★★
+      #
+      # ★★★ 为什么必须有这一步（实测踩到）：
+      #   `softprops/action-gh-release` 在**匹配不到文件时也不失败**
+      #   → job 显示 success → 但 Release 是**空的**
+      #   → 用户点进去下载不到任何东西 → **静默失效**
+      # → 所以必须**独立断言**：资产数必须 > 0，否则让 job 明确失败。
+      - name: 断言 Release 里有资产（防止静默失效）
+        run: |
+          set -e
+          COUNT=$(gh release view "${{ needs.verify.outputs.tag }}" --json assets --jq '.assets | length')
+          echo "Release 资产数：$COUNT"
+          if [ "$COUNT" -eq 0 ]; then
+            echo "::error::Release 里没有任何资产 —— 产物上传静默失效（检查 files 通配符与 artifact 路径）"
+            exit 1
+          fi
+          gh release view "${{ needs.verify.outputs.tag }}" --json assets --jq '.assets[] | {name, size}'
 
       - name: 提醒：Release 处于 draft 状态，需人工确认后发布
         run: |

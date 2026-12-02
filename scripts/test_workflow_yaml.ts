@@ -246,5 +246,56 @@ if (releaseDoc) {
   }
 }
 
+console.log('\n§5 ★ Release 上传不能「静默失效」')
+
+if (releaseDoc) {
+  const publish = (releaseDoc['jobs'] as Record<string, {
+    steps?: Array<{ name?: string; with?: Record<string, unknown>; run?: string }>
+  }>)['publish']
+  const steps = publish?.steps ?? []
+
+  // ★ 找「创建 Release」那一步
+  const createStep = steps.find((s) => s.with && 'files' in s.with)
+  check('★ publish job 有「创建 Release」步骤（带 files 参数）', !!createStep)
+
+  if (createStep) {
+    const files = String(createStep.with!['files'] ?? '')
+    // ★★★ 核心断言：必须**递归**通配 ★★★
+    //   `artifacts/*` 只匹配一层 → 匹配不到嵌套目录里的文件
+    //   → 而 action 在无文件时**不失败** → job 绿但 Release 空 → 静默失效
+    check(
+      '★ files 用递归通配（artifacts/**）',
+      files.includes('**'),
+      `实际 "${files}" —— 单层通配匹配不到嵌套目录里的安装包`,
+    )
+  }
+
+  // ★ 必须有「资产数 > 0」的断言步骤
+  const assertStep = steps.find((s) => (s.run ?? '').includes('assets | length'))
+  check(
+    '★ publish job 有「断言 Release 里有资产」步骤',
+    !!assertStep,
+    '★ 没有它的话，产物上传失败会「静默失效」（job 绿但 Release 空）',
+  )
+  if (assertStep) {
+    check(
+      '★ 断言步骤里真的做了数量比较',
+      /\[.*-eq 0.*\]/.test(assertStep.run ?? '') || (assertStep.run ?? '').includes('-eq 0'),
+      '断言步骤里没看到「数量为 0 则失败」的逻辑',
+    )
+  }
+
+  // ★ 列出产物那步也要断言
+  const listStep = steps.find((s) => (s.run ?? '').includes('find artifacts'))
+  check('★ publish job 有「列出产物」步骤', !!listStep)
+  if (listStep) {
+    check(
+      '★ 列出产物步骤里也有数量断言',
+      (listStep.run ?? '').includes('-eq 0'),
+      '列出产物却不检查数量 → 空目录也会通过',
+    )
+  }
+}
+
 console.log(`\n${asserter.summary()}`)
 if (asserter.counts.failed > 0) process.exit(1)
