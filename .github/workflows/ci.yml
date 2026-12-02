@@ -81,7 +81,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        include:
+          - os: ubuntu-latest
+            plat: ubuntu-x64
+          - os: macos-latest
+            plat: macos-arm64
 
     steps:
       - uses: actions/checkout@v4
@@ -95,32 +99,29 @@ jobs:
         with:
           workspaces: app/src-tauri
 
-      # ★★★ 准备 binaries/ 目录（★★ 否则 tauri-build 直接失败）★★★
+      # ★★★ 准备 binaries/（★★ 否则两处失败）★★★
       #
-      #   ★ 症状（实测）：
+      #   ★ 症状 1（实测）：
       #     `glob pattern binaries/* path not found or didn't match any files.`
       #     → tauri.conf.json 声明了 `"resources": ["binaries/*"]`
       #     → 而 `binaries/` **不进版本库**（40MB 且平台相关）
       #     → CI 上它是空的 → glob 匹配不到 → **build.rs 失败**
       #     → `cargo test --lib` 整个挂掉（连 Rust 单测都跑不了）
       #
-      #   ★★ 为什么本机从来没暴露：
-      #     本机 `binaries/` 是手工放好的 → 永远存在 → 永远不出错。
-      #     → 又一个「**dev 态 ≠ CI 态**」的实例。
+      #   ★ 症状 2（实测）：**占位文件不够**！
+      #     `autoconfig_smoke::candidate_binary_paths_finds_the_bundled_engine` 失败
+      #     → 它守的是一个**真实缺陷**：打包后找不到引擎 → 后端判为不可用
+      #       → **所有模型被拒** → 用户装好一个场景都跑不了
+      #     → 它要求「至少有一个**真实存在**的引擎二进制」
+      #     → 占位文件（叫 `.ci-placeholder`）**不算**引擎 → 测试仍红
       #
-      #   ★★ 为什么这里用**占位文件**而不是真的下载 40MB 运行时：
-      #     这个 job 只跑 **Rust 单测**（不打包、不启动引擎）
-      #     → tauri-build 只要求「glob 能匹配到东西」
-      #     → 下载真运行时对单测毫无用处，只是浪费 CI 时间与带宽。
-      #     → ★ 但**打包**那个 job（release.yml）必须下真的 ——
-      #       否则打出来的安装包里没有推理引擎 = 装完一个场景都跑不了。
-      - name: 准备 binaries/ 目录（tauri-build 需要 glob 能匹配）
+      #   ★★ 结论：**必须真的下载运行时**（约 40MB，但缓存后很快）。
+      #     → 这一步同时让 CI 验的是**真实产物形态**，而不是假象。
+      - name: 准备 llama-server 运行时（tauri-build 与打包态测试都需要）
+        working-directory: app
         run: |
-          mkdir -p app/src-tauri/binaries
-          # 占位文件：内容不重要，只要 glob 匹配得到
-          printf 'placeholder for CI unit tests (real runtime is bundled in release builds)\n' \
-            > app/src-tauri/binaries/.ci-placeholder
-          ls -la app/src-tauri/binaries/
+          python3 ../scripts/setup_sidecar_binaries.py --from-release b12038 --plat ${{ matrix.plat }}
+          python3 ../scripts/setup_sidecar_binaries.py --check-only
 
       # Linux 上 Tauri 需要 WebKit 系统库（测试不启动窗口，但链接需要）
       - name: 安装 Linux 系统依赖

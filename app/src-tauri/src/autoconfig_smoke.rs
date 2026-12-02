@@ -66,12 +66,46 @@ fn detect_hardware_reports_real_machine_facts() {
 
 #[test]
 fn autoconfigure_picks_an_existing_model_or_says_so_clearly() {
-    // ★ 用仓库里**真实存在**的模型目录
-    //   （仓库根目录放着几个 .gguf —— 那是本机的真实模型）
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../")
-        .to_path_buf();
-    println!("模型目录：{}", dir.display());
+    // ★★★★★ 第五十一轮修正：改用**合成输入**，不依赖仓库里的 .gguf ★★★★★
+    //
+    //   ★★★★ 实测踩到的问题（CI 上失败）：
+    //     `自动配置返回了空的模型路径`
+    //   ★ 根因：原实现用「仓库根目录」当模型目录
+    //     —— 那里放着**本机的真实模型**（不进版本库）
+    //     → CI 上是空的 → 选不出模型 → model_path 为空串
+    //     → 而函数仍返回 `Ok` → **第三种状态**（Ok + 空路径），测试没覆盖
+    //
+    //   ★★ 为什么必须改（而不只是加一个分支）：
+    //     这正是记忆里的铁律：「**测试不能依赖机器状态**」
+    //     → 断言若依赖「机器上有没有放模型」→ 在别的机器上必然红
+    //     → 实测：本地全绿、CI 必红。
+    //
+    //   → 修法：**自己造**一个临时模型目录 + 假 gguf 文件
+    //     → 测试变成**确定性**的（任何机器上结果都一样）
+    //     → 而且真正验证「选出的模型路径真实存在」这个核心断言。
+    let tmp = std::env::temp_dir().join(format!(
+        "autoconfig-smoke-{}-{}",
+        std::process::id(),
+        // ★ 加一个时间戳 → 避免并行测试互相干扰
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&tmp).expect("应能创建临时模型目录");
+
+    // ★ 造一个**合成的** gguf（内容不重要，只要后缀对 + 有体积）
+    //   体积要够大才会被选型器当成候选（见 Selector 的体积门槛）
+    let fake = tmp.join("qwen3.5-2b-q4km.gguf");
+    std::fs::write(&fake, vec![0u8; 64 * 1024]).expect("应能写入假模型文件");
+
+    let dir = tmp.clone();
+    println!("模型目录（合成）：{}", dir.display());
+
+    // ★ 清理（测试结束不留垃圾）
+    let cleanup = || {
+        let _ = std::fs::remove_dir_all(&tmp);
+    };
 
     match autoconfigure(dir.to_string_lossy().to_string()) {
         Ok(result) => {
@@ -109,6 +143,7 @@ fn autoconfigure_picks_an_existing_model_or_says_so_clearly() {
                 "自动配置：档位 {:?} · 后端 {:?} · 模型 {} · 已知模型={}",
                 result.device.tier, result.device.backend, result.model_path, result.known_model
             );
+            cleanup();
         }
         Err(e) => {
             // ★★ 「没找到模型」是**合法**结果（这台机器上确实没放模型）
@@ -119,6 +154,7 @@ fn autoconfigure_picks_an_existing_model_or_says_so_clearly() {
                 "自动配置失败但错误文案是空的 —— 用户不知道该做什么"
             );
             println!("自动配置未成功（预期内，机器上没有模型）：{}", e);
+            cleanup();
         }
     }
 }
