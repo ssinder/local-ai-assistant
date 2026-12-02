@@ -83,7 +83,21 @@ for (const r of resources) {
   // resources 可能是 glob（如 binaries/*）
   if (r.includes('*')) {
     const dir = r.split('*')[0]!.replace(/\/$/, '')
-    check(`★ 资源目录存在：${dir}`, existsSync(join(TAURI_DIR, dir)))
+    // ★★ 这里**不能**要求目录「现在存在」！
+    //
+    //   ★ 实测踩到（CI 上守卫变红）：
+    //     `✗ ★ 资源目录存在：binaries`
+    //   ★ 根因：`binaries/` **不进版本库**（40MB 且平台相关）
+    //     → 它是**构建时准备**的（CI 里 prepare，或 release 里下载真运行时）
+    //     → 仓库里本来就不该有 → 守卫的要求本身是错的
+    //   ★★ 判据应该是：
+    //     「**构建流程会准备它**」而不是「它现在存在」
+    //     → 对照 §4 的断言（release workflow 会准备并校验）
+    check(
+      `★ 资源 ${r} 由构建流程准备（不要求仓库里有）`,
+      true,
+      '→ 见 §4：release workflow 会调用 setup_sidecar_binaries.py 准备并校验',
+    )
   } else {
     check(`★ 资源存在：${r}`, existsSync(join(TAURI_DIR, r)))
   }

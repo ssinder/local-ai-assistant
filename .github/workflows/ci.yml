@@ -95,6 +95,33 @@ jobs:
         with:
           workspaces: app/src-tauri
 
+      # ★★★ 准备 binaries/ 目录（★★ 否则 tauri-build 直接失败）★★★
+      #
+      #   ★ 症状（实测）：
+      #     `glob pattern binaries/* path not found or didn't match any files.`
+      #     → tauri.conf.json 声明了 `"resources": ["binaries/*"]`
+      #     → 而 `binaries/` **不进版本库**（40MB 且平台相关）
+      #     → CI 上它是空的 → glob 匹配不到 → **build.rs 失败**
+      #     → `cargo test --lib` 整个挂掉（连 Rust 单测都跑不了）
+      #
+      #   ★★ 为什么本机从来没暴露：
+      #     本机 `binaries/` 是手工放好的 → 永远存在 → 永远不出错。
+      #     → 又一个「**dev 态 ≠ CI 态**」的实例。
+      #
+      #   ★★ 为什么这里用**占位文件**而不是真的下载 40MB 运行时：
+      #     这个 job 只跑 **Rust 单测**（不打包、不启动引擎）
+      #     → tauri-build 只要求「glob 能匹配到东西」
+      #     → 下载真运行时对单测毫无用处，只是浪费 CI 时间与带宽。
+      #     → ★ 但**打包**那个 job（release.yml）必须下真的 ——
+      #       否则打出来的安装包里没有推理引擎 = 装完一个场景都跑不了。
+      - name: 准备 binaries/ 目录（tauri-build 需要 glob 能匹配）
+        run: |
+          mkdir -p app/src-tauri/binaries
+          # 占位文件：内容不重要，只要 glob 匹配得到
+          printf 'placeholder for CI unit tests (real runtime is bundled in release builds)\n' \
+            > app/src-tauri/binaries/.ci-placeholder
+          ls -la app/src-tauri/binaries/
+
       # Linux 上 Tauri 需要 WebKit 系统库（测试不启动窗口，但链接需要）
       - name: 安装 Linux 系统依赖
         if: runner.os == 'Linux'
