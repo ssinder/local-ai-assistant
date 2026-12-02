@@ -7,17 +7,17 @@
  *
  * ★★★ 实测踩到的真缺陷（**推上去才知道**）：
  *
- *   GitHub 显示：`This run likely failed because of a workflow file issue.`
- *   本地 `yaml.safe_load` 也报错：
- *     `expected <block end>, but found '-' (line 128)`
+ *   GitHub 显示：This run likely failed because of a workflow file issue.
+ *   本地 yaml.safe_load 也报错：
+ *     expected <block end>, but found '-' (line 128)
  *
- *   根因：我把 `targets` 的**列表**直接挂在 `with:` 下面，
- *   但 `dtolnay/rust-toolchain` 的 `targets` 是 `with:` 下的**一个键**，
+ *   根因：我把 targets 的**列表**直接挂在 with: 下面，
+ *   但 dtolnay/rust-toolchain 的 targets 是 with: 下的**一个键**，
  *   它的值才是列表 → YAML 结构错误。
  *
  * ★★★ 为什么值得单独守：
  *   ① 这类错误**只在 GitHub 上暴露**（0 秒就挂，但错误信息完全不提 YAML）
- *   ② 本地 `yaml.safe_load` 能抓到，但**没有任何机制保证有人在推之前跑它**
+ *   ② 本地 yaml.safe_load 能抓到，但**没有任何机制保证有人在推之前跑它**
  *   ③ 两个 workflow 都要验，且**必须验解析后的结构**（不只是「能解析」）
  *
  * ★★ 与项目既有纪律同源：「**过期文档比没有文档更危险**」
@@ -39,15 +39,13 @@ const check = asserter.check
 /** ★ 用 Python 的 yaml 解析（Node 侧没有内置 YAML 解析器） */
 function parseYaml(file: string): { ok: boolean; error?: string; doc?: Record<string, unknown> } {
   try {
+    // ★★★ 用**外部 python 脚本**，不内联 Python 代码 ★★★
+    //   理由：Node 的 strip-types 解析器对「注释/字符串里的反引号」敏感
+    //   → 内联模板字符串会踩到解析错位（报错指向几十行之后，真凶在文件头）
+    //   → 外部脚本没有嵌套引号 → 没有这类问题
     const out = execFileSync(
       'python3',
-      [
-        '-c',
-        `import yaml,json,sys
-d=yaml.safe_load(open(sys.argv[1]))
-print(json.dumps(d, ensure_ascii=False))`,
-        file,
-      ],
+      [join(ROOT, 'scripts', 'parse_yaml.py'), file],
       { encoding: 'utf8', timeout: 30000 },
     )
     return { ok: true, doc: JSON.parse(out) as Record<string, unknown> }
@@ -78,7 +76,7 @@ for (const [f, doc] of parsed) {
   const on = doc['on'] ?? doc[true]
   check(`★ ${f} 有 on 段（触发条件）`, on !== undefined)
 
-  // ★★★ 注意：YAML 1.1 会把 `on` 解析成布尔 true ★★★
+  // ★★★ 注意：YAML 1.1 会把 on 解析成布尔 true ★★★
   //   → 所以要同时检查 doc['on'] 和 doc[true]
   const triggers = on as Record<string, unknown> | undefined
   if (triggers) {
@@ -102,7 +100,7 @@ for (const [f, doc] of parsed) {
 
     for (const step of steps) {
       const s = step as { uses?: string; with?: Record<string, unknown> }
-      // ★★★ 关键断言：`dtolnay/rust-toolchain` 的 with 里，
+      // ★★★ 关键断言：dtolnay/rust-toolchain 的 with 里，
       //   targets 必须是**逗号分隔的字符串**（action.yml 明确写
       //   「Comma-separated list of target triples」）
       //   → 写成 YAML 列表时 GitHub 报「A sequence was not expected」
@@ -128,6 +126,70 @@ for (const [f, doc] of parsed) {
         }
       }
     }
+  }
+}
+
+console.log('\n§3 ★ GitHub 自己的解析器是否接受（最强判据）')
+
+// ★★★ 这一节的价值：本地 yaml.safe_load **能解析 ≠ GitHub 接受** ★★★
+//
+//   实测踩到两个只有 GitHub 才暴露的问题：
+//     ① 「A sequence was not expected」—— YAML 结构对，但 action input 类型不对
+//        （dtolnay/rust-toolchain 的 targets 要**逗号分隔字符串**，不是列表）
+//     ② GitHub 显示「This run likely failed because of a workflow file issue」
+//        —— **完全不提 YAML**，本地毫无线索
+//
+//   → 所以判据不能只看本地解析，**要让 GitHub 自己说一遍**。
+//   → 用 gh workflow list 查状态：能被 GitHub 识别为 active 的
+//     才说明它通过了 GitHub 的解析器。
+//
+// ★★★ 离线时（无网络 / 未装 gh）**跳过**这一节而不是判失败 ——
+//   守卫不该因为环境问题误报红。
+
+const GH_AVAILABLE: string | null = (() => {
+  // ★ gh 可能装在 ~/.local/bin（不在 PATH 里）→ 逐个候选路径找
+  const candidates = ['gh', join(process.env['HOME'] ?? '', '.local', 'bin', 'gh')]
+  for (const c of candidates) {
+    try {
+      execFileSync(c, ['--version'], { stdio: 'ignore', timeout: 10000 })
+      return c
+    } catch {
+      /* 试下一个 */
+    }
+  }
+  return null
+})()
+
+if (!GH_AVAILABLE) {
+  console.log('  · [skip] 未找到 gh CLI —— 跳过「GitHub 解析器」这一节')
+} else {
+  try {
+    const out = execFileSync(
+      GH_AVAILABLE,
+      ['api', 'repos/ssinder/local-ai-assistant/actions/workflows'],
+      { encoding: 'utf8', timeout: 30000 },
+    )
+    const list = JSON.parse(out) as { workflows: Array<{ name: string; path: string; state: string }> }
+    const byPath = new Map(list.workflows.map((w) => [w.path, w]))
+
+    for (const f of files) {
+      const path = `.github/workflows/${f}`
+      const wf = byPath.get(path)
+      check(
+        `★ ${f} 被 GitHub 识别（不是「workflow file issue」）`,
+        wf !== undefined,
+        `GitHub 上找不到 ${path} → 说明它没通过 GitHub 的解析器`,
+      )
+      if (wf) {
+        check(
+          `★ ${f} 在 GitHub 上是 active`,
+          wf.state === 'active',
+          `实际状态 ${wf.state}`,
+        )
+      }
+    }
+  } catch (e) {
+    console.log('  · [skip] gh API 调用失败（网络或权限）—— 跳过这一节')
   }
 }
 
