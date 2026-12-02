@@ -125,9 +125,14 @@ jobs:
           #     `Target x86_64-apple-darwin is not installed
           #      (installed targets: aarch64-apple-darwin)`
           #   → 因为 runner 本身是 arm64，默认只装了宿主 target。
-          - aarch64-apple-darwin
-          - x86_64-apple-darwin
-          - x86_64-pc-windows-msvc
+          # ★★ 注意：targets 是 `with:` 下的**一个键**，
+          #   它的值才是列表 —— 直接把列表挂在 `with:` 下会导致 YAML 解析失败。
+          #   （实测踩到：GitHub 报「This run likely failed because of a
+          #     workflow file issue」，本地 yaml.safe_load 也报错）
+          targets:
+            - aarch64-apple-darwin
+            - x86_64-apple-darwin
+            - x86_64-pc-windows-msvc
 
       - uses: Swatinem/rust-cache@v2
         with:
