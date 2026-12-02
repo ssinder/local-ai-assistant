@@ -125,14 +125,14 @@ jobs:
           #     `Target x86_64-apple-darwin is not installed
           #      (installed targets: aarch64-apple-darwin)`
           #   → 因为 runner 本身是 arm64，默认只装了宿主 target。
-          # ★★ 注意：targets 是 `with:` 下的**一个键**，
-          #   它的值才是列表 —— 直接把列表挂在 `with:` 下会导致 YAML 解析失败。
-          #   （实测踩到：GitHub 报「This run likely failed because of a
-          #     workflow file issue」，本地 yaml.safe_load 也报错）
-          targets:
-            - aarch64-apple-darwin
-            - x86_64-apple-darwin
-            - x86_64-pc-windows-msvc
+          # ★★ 注意：targets 要的是**逗号分隔的字符串**，不是 YAML 列表 ★★
+          #   action.yml 里写的是「Comma-separated list of target triples」。
+          #   → 写成 YAML 列表时 GitHub 报：
+          #     `A sequence was not expected (Line: 133, Col: 13)`
+          #   ★ 而且本地 `yaml.safe_load` **能解析**（列表是合法 YAML）
+          #     → 所以本地校验通过 ≠ GitHub 接受
+          #     → 这就是「打包形态是独立于 dev 形态的一层」的又一个实例。
+          targets: aarch64-apple-darwin, x86_64-apple-darwin, x86_64-pc-windows-msvc
 
       - uses: Swatinem/rust-cache@v2
         with:

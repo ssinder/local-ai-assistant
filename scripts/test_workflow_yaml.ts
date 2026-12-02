@@ -103,7 +103,10 @@ for (const [f, doc] of parsed) {
     for (const step of steps) {
       const s = step as { uses?: string; with?: Record<string, unknown> }
       // ★★★ 关键断言：`dtolnay/rust-toolchain` 的 with 里，
-      //   targets 必须是**一个键**，值是列表 —— 不能把列表直接挂在 with 下
+      //   targets 必须是**逗号分隔的字符串**（action.yml 明确写
+      //   「Comma-separated list of target triples」）
+      //   → 写成 YAML 列表时 GitHub 报「A sequence was not expected」
+      //   → 而本地 yaml.safe_load **能解析** → 本地绿 ≠ GitHub 接受
       if (s.uses === 'dtolnay/rust-toolchain@stable') {
         const w = s.with ?? {}
         check(
@@ -113,9 +116,14 @@ for (const [f, doc] of parsed) {
         )
         if ('targets' in w) {
           check(
-            `★ ${f}/${jobName}：targets 是列表（不是字符串）`,
-            Array.isArray(w['targets']),
-            `实际类型 ${typeof w['targets']}`,
+            `★ ${f}/${jobName}：targets 是逗号分隔的字符串（不是 YAML 列表）`,
+            typeof w['targets'] === 'string' && w['targets'].includes(','),
+            `实际类型 ${Array.isArray(w['targets']) ? 'list' : typeof w['targets']}`,
+          )
+          check(
+            `★ ${f}/${jobName}：targets 里有 x86_64-apple-darwin（交叉编译需要）`,
+            String(w['targets']).includes('x86_64-apple-darwin'),
+            `实际 ${String(w['targets'])}`,
           )
         }
       }
