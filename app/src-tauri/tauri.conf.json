@@ -28,7 +28,10 @@
   "bundle": {
     "active": true,
     "targets": ["dmg", "nsis", "app"],
-    "icon": ["icons/icon.png"],
+    "icon": [
+      "icons/icon.png",
+      "icons/icon.ico"
+    ],
     "resources": ["binaries/*"],
     "copyright": "Local AI Assistant",
     "category": "Productivity",
