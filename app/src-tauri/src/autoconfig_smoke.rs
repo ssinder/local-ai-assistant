@@ -94,10 +94,29 @@ fn autoconfigure_picks_an_existing_model_or_says_so_clearly() {
     ));
     std::fs::create_dir_all(&tmp).expect("应能创建临时模型目录");
 
-    // ★ 造一个**合成的** gguf（内容不重要，只要后缀对 + 有体积）
-    //   体积要够大才会被选型器当成候选（见 Selector 的体积门槛）
-    let fake = tmp.join("qwen3.5-2b-q4km.gguf");
-    std::fs::write(&fake, vec![0u8; 64 * 1024]).expect("应能写入假模型文件");
+    // ★★ 造**多个档位**的合成 gguf（不只是 2B）★★
+    //
+    // ★★★★ 实测踩到（CI 的 macOS runner 上失败）：
+    //   `自动配置返回了空的模型路径`
+    // ★ 根因：选型器会按**当前机器的档位**过滤候选
+    //   → CI runner 内存小 → 判为低档 → **2B 模型被排除**
+    //   → 而我只造了 2B 一个 → 无可选 → model_path 为空
+    //   → ★★ 本机（24GB）选 2B 没问题，CI（7GB）就挂 → 又一个机器状态依赖。
+    //
+    // → 修法：造 **0.8B / 2B / 4B** 三个档位的假模型
+    //   → 任何内存档位都至少有一个可选 → 测试变**确定性**。
+    //
+    // ★ 体积要**符合各档位的真实量级**（档位判断走文件名，
+    //   但磁盘检查会用体积 → 太小会触发「磁盘不足」分支）。
+    let fake_models: Vec<(&str, usize)> = vec![
+        ("qwen3.5-0.8b-q4km.gguf", 532 * 1024),
+        ("qwen3.5-2b-q4km.gguf", 1280 * 1024),
+        ("qwen3.5-4b-q4km.gguf", 2740 * 1024),
+    ];
+    for (name, size) in &fake_models {
+        let f = tmp.join(name);
+        std::fs::write(&f, vec![0u8; *size]).expect("应能写入假模型文件");
+    }
 
     let dir = tmp.clone();
     println!("模型目录（合成）：{}", dir.display());
@@ -107,12 +126,24 @@ fn autoconfigure_picks_an_existing_model_or_says_so_clearly() {
         let _ = std::fs::remove_dir_all(&tmp);
     };
 
+    // ★★ 额外断言：多个档位的模型都在 → **任何内存档位都能选出** ★★
+    //   （这条是「测试不依赖机器状态」的关键 ——
+    //     上一版只造 2B 一个 → CI runner 内存小 → 2B 被排除 → 选不出）
+    for (name, _) in &fake_models {
+        assert!(
+            tmp.join(name).exists(),
+            "合成模型 {} 应该存在",
+            name
+        );
+    }
+
     match autoconfigure(dir.to_string_lossy().to_string()) {
         Ok(result) => {
             // ★ 选出的模型路径必须**真实存在**
             assert!(
                 !result.model_path.is_empty(),
-                "自动配置返回了空的模型路径"
+                "自动配置返回了空的模型路径（可能所有候选都被当前档位排除了 —— \
+                 合成模型要覆盖多个档位）"
             );
             let p = std::path::Path::new(&result.model_path);
             assert!(

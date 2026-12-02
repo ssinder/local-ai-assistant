@@ -26,9 +26,21 @@
  */
 
 import { execFileSync } from 'node:child_process'
-import { readdirSync } from 'node:fs'
+import { readFileSync, readdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { createAsserter } from './test_assert.ts'
+// ★★★ 用 Node 的 yaml 包解析，**不依赖 Python** ★★★
+//
+// ★★★★ 实测踩到（CI 的 macOS runner 上失败）：
+//   `ModuleNotFoundError: No module named 'yaml'`
+//   → macOS runner 的 Python **没装 PyYAML**（ubuntu 有）
+//   → 同一份代码在两个 runner 上行为不同 → 又一个「环境差异」盲区。
+//
+// ★★ 改用 Node 的解法（更好）：
+//   · `yaml` 是 app/package.json 的**正式依赖**（^2.9.1）
+//   · 守卫跑在 app/ 下 → 直接 import，**零外部依赖**
+//   → 不再受「某个 runner 缺某个 Python 模块」影响
+import { parse as parseYamlText } from '../app/node_modules/yaml/dist/index.js'
 
 const ROOT = resolve(import.meta.dirname, '..')
 const WF_DIR = join(ROOT, '.github', 'workflows')
@@ -39,19 +51,12 @@ const check = asserter.check
 /** ★ 用 Python 的 yaml 解析（Node 侧没有内置 YAML 解析器） */
 function parseYaml(file: string): { ok: boolean; error?: string; doc?: Record<string, unknown> } {
   try {
-    // ★★★ 用**外部 python 脚本**，不内联 Python 代码 ★★★
-    //   理由：Node 的 strip-types 解析器对「注释/字符串里的反引号」敏感
-    //   → 内联模板字符串会踩到解析错位（报错指向几十行之后，真凶在文件头）
-    //   → 外部脚本没有嵌套引号 → 没有这类问题
-    const out = execFileSync(
-      'python3',
-      [join(ROOT, 'scripts', 'parse_yaml.py'), file],
-      { encoding: 'utf8', timeout: 30000 },
-    )
-    return { ok: true, doc: JSON.parse(out) as Record<string, unknown> }
+    // ★ 用 Node 的 yaml 包 —— 零外部依赖（见文件头的说明）
+    const text = readFileSync(file, 'utf8')
+    const doc = parseYamlText(text) as Record<string, unknown>
+    return { ok: true, doc }
   } catch (e) {
-    const err = e as { stderr?: string }
-    return { ok: false, error: (err.stderr ?? String(e)).slice(0, 400) }
+    return { ok: false, error: (e as Error).message.slice(0, 400) }
   }
 }
 
