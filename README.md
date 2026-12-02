@@ -217,7 +217,8 @@ cd app && npm install && npm run tauri dev
 
 | 平台 | 状态 |
 |---|---|
-| macOS arm64 | ✅ **真机验证** |
+| macOS arm64 (Apple Silicon) | ✅ **真机验证** |
+| macOS Intel | ⚠️ 构建队列紧张,可能缺席某个 Release |
 | Windows x64 / 核显 | ⚠️ 二进制已备,**真机验收进行中** —— [认领一台机器帮我们验](#参与) |
 | Linux | ⚠️ 未验证 |
 

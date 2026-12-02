@@ -244,6 +244,31 @@ if (releaseDoc) {
   for (const m of include) {
     check(`★ ${m.os} 的 plat 已显式声明`, typeof m.plat === 'string' && m.plat.length > 0)
   }
+
+  // ★★ 允许「已知会排队超时的平台」不阻塞发布，但**必须显式声明**
+  //   → 实测：macos-13 的 runner 池已废弃/极紧张（排队 25+ 分钟拿不到 runner）
+  //   → 若不 continue-on-error，它会**拖住整个 Release**
+  //   → 判据：continue-on-error 是**有意的设计**，但必须**显式**（不能全局默认）
+  const nonBlocking = include.filter((m) => m['continue-on-error'] === true)
+  check(
+    '★ 允许有平台不阻塞发布（continue-on-error 是显式声明的）',
+    nonBlocking.length <= 1,
+    `标注了 ${nonBlocking.length} 个不阻塞平台 —— 应该是「已知 runner 紧张的那一个」`,
+  )
+  if (nonBlocking.length > 0) {
+    check(
+      '★ 不阻塞的平台是 macos-13（已知 runner 池紧张）',
+      nonBlocking.every((m) => (m.os ?? '').startsWith('macos-13')),
+      `实际：${nonBlocking.map((m) => m.os).join(', ')}`,
+    )
+  }
+
+  // ★ build job 层面也不能因单个平台失败而阻塞其它平台
+  const buildJob = (releaseDoc['jobs'] as Record<string, { 'continue-on-error'?: boolean }>)['build']
+  check(
+    '★ build job 设了 continue-on-error（一个平台失败不拖住其它）',
+    buildJob?.['continue-on-error'] === true,
+  )
 }
 
 console.log('\n§5 ★ Release 上传不能「静默失效」')

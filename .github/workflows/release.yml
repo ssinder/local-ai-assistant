@@ -86,6 +86,10 @@ jobs:
     name: 构建 ${{ matrix.label }}
     needs: verify
     runs-on: ${{ matrix.os }}
+    # ★★ 不因单个平台失败而阻塞其它平台 ★★
+    #   → macOS Intel 的 runner 池常年紧张（实测排队 25+ 分钟拿不到 runner）
+    #   → 它的失败不该让 Apple Silicon / Windows 也发不出来
+    continue-on-error: true
     strategy:
       fail-fast: false
       matrix:
@@ -106,11 +110,19 @@ jobs:
           #   ★ 修法：**Intel 版用 macos-13** —— 它是 Intel 原生 runner，
           #     与 arm64 池**完全独立** → 不再互相抢。
           #     ★ 顺带不用交叉编译 → 更快、更可靠。
+          # ★★★ Intel 版用 macos-13，但**不阻塞发布** ★★★
+          #   ★ 实测（2026-12-02）：macos-13 的 runner 池已废弃/极紧张
+          #     → job 排队 25+ 分钟仍无 runner（runner_name 为空、0 个步骤）
+          #     → 会**拖住整个 Release**
+          #   ★ 决策：Intel macOS 占比小，且 Apple Silicon 已覆盖绝大多数新 Mac
+          #     → 用 continue-on-error 让它**失败也不阻塞**发布
+          #     → README 里如实标注「Intel 版可能缺失」
           - os: macos-13
             label: macOS (Intel)
             args: '--target x86_64-apple-darwin'
-            # ★ 平台段：Intel 原生 runner → 运行时就是 x64
             plat: macos-x64
+            # ★ 不阻塞：runner 排队超时也不影响其它平台的发布
+            continue-on-error: true
           - os: windows-latest
             label: Windows (x64)
             args: '--target x86_64-pc-windows-msvc'

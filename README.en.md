@@ -215,7 +215,8 @@ Full walkthrough and acceptance checklist: [`docs/testing-guide.md`](./docs/test
 
 | Platform | Status |
 |---|---|
-| macOS arm64 | ✅ **Verified on real hardware** |
+| macOS arm64 (Apple Silicon) | ✅ **Verified on real hardware** |
+| macOS Intel | ⚠️ Build queue is tight — may be missing from some releases |
 | Windows x64 / iGPU | ⚠️ Binaries ready, **real-hardware validation in progress** — [claim a machine and help us verify](#contribute) |
 | Linux | ⚠️ Not verified |
 
