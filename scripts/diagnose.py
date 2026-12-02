@@ -304,7 +304,19 @@ def main():
     if total is not None and total < 4:
         problems.append(f"总内存 {total} GB 低于最低要求 4 GB")
     if not model_list:
-        problems.append("没有找到 gguf 模型 → 跑 `python3 scripts/fetch_model.py Qwen/Qwen3.5-2B-GGUF qwen3.5-2b-q4km.gguf ./models/`")
+        # ★★ 隐私约束：这条建议里**不能出现 .gguf 文件名** ★★
+        #
+        #   ★★★ 实测踩到的守卫报警（CI 上）：
+        #     `✗ 输出里没有模型文件名（只应报档位与体积）`
+        #   ★ 根因：CI 上没有模型文件 → 走「没找到模型」分支
+        #     → 那条建议里写了具体的模型文件名 → 守卫判红。
+        #   ★★ 但守卫是**对的**：这份报告要贴进**公开 issue**，
+        #     文件名可能含用户信息（有人会把自己的名字写进模型文件名）。
+        #   → 修法：建议里只说「怎么下」，**不写具体文件名**。
+        problems.append(
+            "没有找到 gguf 模型 → 跑 `python3 scripts/fetch_model.py Qwen/Qwen3.5-2B-GGUF "
+            "<文件名> ./models/`（文件名见 README 的「快速开始」）"
+        )
 
     info["problems"] = problems
     info["verdict"] = "✅ 可以跑" if not problems else "⚠️ 有问题需要先处理"
