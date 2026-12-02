@@ -99,30 +99,10 @@ jobs:
             args: '--target aarch64-apple-darwin'
             # ★ runner 是 arm64 → 运行时取 arm64 产物
             plat: macos-arm64
-          # ★★★ Intel 版用 **macos-13**（Intel 原生 runner），不是 macos-latest ★★★
-          #   ★★★ 实测踩到（连续两轮各挂一个 macOS job）：
-          #     一轮「macOS (Apple Silicon)」被 cancelled，另一轮「macOS (Intel)」被 cancelled
-          #     → 两个 job **都用 macos-latest**，抢**同一个 arm64 runner 池**
-          #     → 抢不到的那个**一直排队**（runner_name 为空、没有任何步骤）
-          #     → 直到 15 分钟后被取消
-          #   → 证据：被取消的 job `runner_name` 是空字符串（从未拿到 runner）
-          #
-          #   ★ 修法：**Intel 版用 macos-13** —— 它是 Intel 原生 runner，
-          #     与 arm64 池**完全独立** → 不再互相抢。
-          #     ★ 顺带不用交叉编译 → 更快、更可靠。
-          # ★★★ Intel 版用 macos-13，但**不阻塞发布** ★★★
-          #   ★ 实测（2026-12-02）：macos-13 的 runner 池已废弃/极紧张
-          #     → job 排队 25+ 分钟仍无 runner（runner_name 为空、0 个步骤）
-          #     → 会**拖住整个 Release**
-          #   ★ 决策：Intel macOS 占比小，且 Apple Silicon 已覆盖绝大多数新 Mac
-          #     → 用 continue-on-error 让它**失败也不阻塞**发布
-          #     → README 里如实标注「Intel 版可能缺失」
-          - os: macos-13
-            label: macOS (Intel)
-            args: '--target x86_64-apple-darwin'
-            plat: macos-x64
-            # ★ 不阻塞：runner 排队超时也不影响其它平台的发布
-            continue-on-error: true
+          # ★★★ macOS Intel **不在这个矩阵里**（见下面的 build-intel 独立 job）★★★
+          #   → 原因：macos-13 的 runner 池常年排不上（实测 25+ 分钟拿不到 runner）
+          #   → 放在同一矩阵里会让**整个 build job**一直 pending → 拖住 publish
+          #   → 拆成独立 job + `if: always()` → 它排队也不影响其它平台发布
           - os: windows-latest
             label: Windows (x64)
             args: '--target x86_64-pc-windows-msvc'
@@ -202,10 +182,74 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  # ── macOS Intel：**独立 job**，不与其它平台争 runner ──
+  #
+  # ★★★ 为什么必须独立（实测踩到）★★★
+  #   · macos-13 的 runner 池常年排不上（实测排队 25+ 分钟仍无 runner）
+  #   · ★ 若它留在同一个 matrix 里 → **整个 build job 一直 pending**
+  #     → publish 拿不到依赖 → **整个 Release 发不出来**
+  #   · ★ 而 `continue-on-error` 只在 job「失败」时生效，**解决不了「排队」**
+  #   → 唯一解法：**独立 job** + publish 用 `if: always()`
+  #     → 它排队也不影响其它平台发布
+  #
+  # ★ 后果（诚实记录）：某些 Release 可能**没有 Intel 版**。
+  #   README 已如实标注「Intel 版可能缺席」。
+  build-intel:
+    name: 构建 macOS (Intel)（不阻塞发布）
+    needs: verify
+    runs-on: macos-13
+    # ★ 排队超时也不会让整个 workflow 失败
+    continue-on-error: true
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.90'
+          targets: x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app/src-tauri
+
+      - name: 准备 llama-server 运行时二进制
+        working-directory: app
+        run: |
+          python3 ../scripts/setup_sidecar_binaries.py --from-release b12038 --plat macos-x64
+          python3 ../scripts/setup_sidecar_binaries.py --check-only
+
+      - name: 安装前端依赖
+        working-directory: app
+        run: npm ci
+
+      - name: 构建 Tauri 应用
+        working-directory: app
+        run: npx tauri build --target x86_64-apple-darwin
+
+      - name: 收集产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-macos-intel---target x86_64-apple-darwin
+          path: |
+            app/src-tauri/target/*/release/bundle/dmg/*.dmg
+            app/src-tauri/target/*/release/bundle/macos/*.app.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+
   # ── 发布：把产物挂到 GitHub Release ──
   publish:
     name: 发布到 GitHub Release
-    needs: [verify, build]
+    needs: [verify, build, build-intel]
+    # ★★ `always()` —— 即使 build-intel 失败/被跳过也要发布 ★★
+    #   → Intel 版缺失不该让整个 Release 发不出来
+    if: always()
     runs-on: ubuntu-latest
     permissions:
       contents: write

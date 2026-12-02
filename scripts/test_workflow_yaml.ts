@@ -118,10 +118,14 @@ for (const [f, doc] of parsed) {
           `实际 ${JSON.stringify(Object.keys(w))}`,
         )
         if ('targets' in w) {
+          // ★★ 判据：「必须是**字符串**」，而不是「必须含逗号」★★
+          //   · 逗号分隔是**多个**目标时的形式
+          //   · 只有一个目标时就是裸字符串（如 `x86_64-apple-darwin`）
+          //   → 所以判据是「字符串」，逗号只是额外的一致性检查
           check(
             `★ ${f}/${jobName}：targets 是逗号分隔的字符串（不是 YAML 列表）`,
-            typeof w['targets'] === 'string' && w['targets'].includes(','),
-            `实际类型 ${Array.isArray(w['targets']) ? 'list' : typeof w['targets']}`,
+            typeof w['targets'] === 'string',
+            `实际类型 ${Array.isArray(w['targets']) ? 'list' : typeof w['targets']} —— GitHub 会拒列表型`,
           )
           check(
             `★ ${f}/${jobName}：targets 里有 x86_64-apple-darwin（交叉编译需要）`,
@@ -245,29 +249,51 @@ if (releaseDoc) {
     check(`★ ${m.os} 的 plat 已显式声明`, typeof m.plat === 'string' && m.plat.length > 0)
   }
 
-  // ★★ 允许「已知会排队超时的平台」不阻塞发布，但**必须显式声明**
-  //   → 实测：macos-13 的 runner 池已废弃/极紧张（排队 25+ 分钟拿不到 runner）
-  //   → 若不 continue-on-error，它会**拖住整个 Release**
-  //   → 判据：continue-on-error 是**有意的设计**，但必须**显式**（不能全局默认）
-  const nonBlocking = include.filter((m) => m['continue-on-error'] === true)
+  // ★★★ macOS Intel 必须是**独立 job**，不能留在 matrix 里 ★★★
+  //
+  // ★ 实测：macos-13 的 runner 池常年排不上（排队 25+ 分钟拿不到 runner）
+  //   · 若它留在 matrix 里 → **整个 build job 一直 pending**
+  //     → publish 拿不到依赖 → **整个 Release 发不出来**
+  //   · ★ `continue-on-error` 只在 job「失败」时生效，**解决不了「排队」**
+  //   → 唯一解法：独立 job + publish 用 `if: always()`
+  const jobs = releaseDoc['jobs'] as Record<string, {
+    'continue-on-error'?: boolean
+    needs?: string[] | string
+    if?: string
+    'runs-on'?: string
+  }>
+
   check(
-    '★ 允许有平台不阻塞发布（continue-on-error 是显式声明的）',
-    nonBlocking.length <= 1,
-    `标注了 ${nonBlocking.length} 个不阻塞平台 —— 应该是「已知 runner 紧张的那一个」`,
+    '★ macOS Intel 是独立 job（build-intel）',
+    'build-intel' in jobs,
+    '★ Intel 必须独立成 job —— 留在 matrix 里会拖住整个 Release',
   )
-  if (nonBlocking.length > 0) {
+
+  const intelJob = jobs['build-intel']
+  if (intelJob) {
     check(
-      '★ 不阻塞的平台是 macos-13（已知 runner 池紧张）',
-      nonBlocking.every((m) => (m.os ?? '').startsWith('macos-13')),
-      `实际：${nonBlocking.map((m) => m.os).join(', ')}`,
+      '★ build-intel 设了 continue-on-error（排队/失败都不阻塞）',
+      intelJob['continue-on-error'] === true,
     )
+    check('★ build-intel 用 macos-13', intelJob['runs-on'] === 'macos-13')
   }
 
-  // ★ build job 层面也不能因单个平台失败而阻塞其它平台
-  const buildJob = (releaseDoc['jobs'] as Record<string, { 'continue-on-error'?: boolean }>)['build']
+  const publishJob = jobs['publish']
   check(
-    '★ build job 设了 continue-on-error（一个平台失败不拖住其它）',
-    buildJob?.['continue-on-error'] === true,
+    '★ publish 依赖 build-intel',
+    Array.isArray(publishJob?.needs) && publishJob.needs.includes('build-intel'),
+  )
+  check(
+    '★ publish 用 if: always()（Intel 缺失也要发布）',
+    String(publishJob?.if ?? '').includes('always()'),
+    `实际 if: ${publishJob?.if}`,
+  )
+
+  // ★ matrix 里不应该再有 macos-13（否则又回到「一起 pending」的问题）
+  check(
+    '★ matrix 里没有 macos-13（它已独立成 job）',
+    !include.some((m) => (m.os ?? '').startsWith('macos-13')),
+    '★ macos-13 在 matrix 里 → 排队会拖住整个 build job',
   )
 }
 
