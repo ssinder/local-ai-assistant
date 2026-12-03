@@ -1,0 +1,241 @@
+/**
+ * ★★★★★ 守卫：一键安装脚本的正确性（第五十三轮新增）★★★★★
+ *
+ * ═══════════════════════════════════════════════════════════════════
+ * 【要守什么】
+ * ═══════════════════════════════════════════════════════════════════
+ *
+ * ★★★ 为什么安装脚本必须单独守：
+ *
+ *   安装脚本是**分发漏斗的最上游** —— 用户还没装上，就先被执行了。
+ *   → 它的失败是「第一印象级」的：一次失败 = 一个流失用户 + 一条差评。
+ *   → 而且它**跑在别人的机器上**，本地 CI 不会自动发现它坏了。
+ *
+ * ★★ 三类高危盲区（本守卫逐个堵）：
+ *
+ *   盲区 ① **两个脚本行为漂移**
+ *     install.sh 与 install.ps1 是同一套安装流程的两份实现。
+ *     → 只改一个 = macOS 用户和 Windows 用户装出来的东西不一样。
+ *     → 用户会在 issue 里说「文档说的和实际不符」→ 信任崩塌。
+ *
+ *   盲区 ② **资产名硬编码**
+ *     Tauri 的产物名由 productName + 版本 + target 拼成，
+ *     而本项目 productName 是中文「本地 AI 助手」→ 文件名带中文与空格。
+ *     → 一旦硬编码 asset 名，Release 一改命名规则就全线装不上。
+ *     → 正确解法：**运行时向 GitHub 要真实资产清单**，按后缀匹配挑。
+ *     → 本守卫断言「脚本里不许出现硬编码的资产名」。
+ *
+ *   盲区 ③ **文档与脚本脱节**
+ *     README 说「一条命令装好」，脚本里却没有对应命令 → 承诺落空。
+ *     → 守卫断言 README 提到的安装命令在脚本里真的存在。
+ *
+ * ═══════════════════════════════════════════════════════════════════
+ * 【判据设计】
+ * ═══════════════════════════════════════════════════════════════════
+ *
+ *   ★ 核心原则：**检查脚本的结构性不变量，而不是逐行比对内容**。
+ *     → 逐行比对 = 脚本一改就红 → 守卫变成噪音 → 没人看。
+ *     → 结构性不变量（关键步骤存在 / 不硬编码资产名 / 两边步骤对齐）
+ *       = 脚本怎么重构都不会假红，真坏了必红。
+ */
+
+import { readFileSync, existsSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+import { createAsserter } from './test_assert.ts'
+
+const ROOT = resolve(import.meta.dirname, '..')
+
+const asserter = createAsserter()
+const check = asserter.check
+
+// ─────────────────────────────────────────────────────────────
+// §1 脚本存在且非空
+// ─────────────────────────────────────────────────────────────
+
+console.log('\n§1 安装脚本存在性')
+
+const shPath = join(ROOT, 'install.sh')
+const psPath = join(ROOT, 'install.ps1')
+
+check('install.sh 存在', existsSync(shPath), '★ 分发漏斗最上游的文件不见了')
+check('install.ps1 存在', existsSync(psPath), '★ Windows 用户没有一键安装路径')
+
+if (!existsSync(shPath) || !existsSync(psPath)) {
+  console.log(`\n${asserter.summary()}`)
+  if (asserter.counts.failed > 0) process.exit(1)
+  process.exit(0)
+}
+
+const sh = readFileSync(shPath, 'utf8')
+const ps = readFileSync(psPath, 'utf8')
+
+check(
+  'install.sh 内容非空',
+  sh.length > 500,
+  `实测 ${sh.length} 字符 —— 可能是空壳`,
+)
+check(
+  'install.ps1 内容非空',
+  ps.length > 500,
+  `实测 ${ps.length} 字符 —— 可能是空壳`,
+)
+
+// ─────────────────────────────────────────────────────────────
+// §2 盲区 ②：资产名不许硬编码
+// ─────────────────────────────────────────────────────────────
+
+console.log('\n§2 资产名不得硬编码')
+
+// ★★★ 判据：脚本必须**向 GitHub 要资产清单**，而不是写死文件名。
+//   → 关键证据是它用了 releases/latest 的 API 并解析 browser_download_url。
+for (const [name, src] of [['install.sh', sh], ['install.ps1', ps]] as const) {
+  check(
+    `${name} 从 GitHub API 取资产清单`,
+    /browser_download_url|releases\/latest/.test(src),
+    '★ 硬编码资产名 = Release 一改命名规则就全线装不上',
+  )
+  check(
+    `${name} 解析真实资产清单`,
+    /browser_download_url/.test(src),
+    '★ 没有解析 browser_download_url → 拿不到真实文件名',
+  )
+}
+
+// ★ 反向检查：不允许出现「看起来像硬编码产物名」的字符串
+//   （形如 xxx_0.1.1_aarch64.dmg / local-ai-assistant_1.0.0.dmg）
+const hardcodedAssetPattern =
+  /[\w\u4e00-\u9fa5-]+_\d+\.\d+\.\d+_(aarch64|x86_64|arm64|x64)\.(dmg|exe|AppImage)/i
+check(
+  'install.sh 没有硬编码版本化产物名',
+  !hardcodedAssetPattern.test(sh),
+  '★ 匹配到硬编码产物名 → 换版本就装不上',
+)
+check(
+  'install.ps1 没有硬编码版本化产物名',
+  !hardcodedAssetPattern.test(ps),
+  '★ 匹配到硬编码产物名 → 换版本就装不上',
+)
+
+// ─────────────────────────────────────────────────────────────
+// §3 关键步骤必须存在（三个脚本都要有的核心能力）
+// ─────────────────────────────────────────────────────────────
+
+console.log('\n§3 核心步骤齐备')
+
+const mustHaveSh: Array<[string, RegExp, string]> = [
+  ['平台检查', /uname -s/, '没有平台检查 → 会在不支持的系统上装到一半崩'],
+  ['架构检查', /uname -m/, '没有架构检查 → 下载错架构的包'],
+  ['版本解析', /releases\/latest/, '拿不到版本 → 不知道装哪个'],
+  ['模型下载', /huggingface\.co/, '没下模型 → 用户装完发现跑不起来'],
+  ['SHA-256 校验', /sha|SHA/i, '模型没校验 → 损坏模型会静默产生垃圾输出'],
+  ['自检步骤', /diagnose/, '没有自检 → 用户不知道下一步做什么'],
+  ['卸载说明', /卸载|uninstall/i, '没告诉用户怎么卸载 → 体验不完整'],
+  ['不装后台服务', /不装后台服务|不写启动项/, '必须显式承诺零残留 —— 这是隐私定位的一部分'],
+]
+
+for (const [label, re, why] of mustHaveSh) {
+  check(`install.sh 含「${label}」`, re.test(sh), `★ ${why}`)
+}
+
+const mustHavePs: Array<[string, RegExp, string]> = [
+  ['平台检查', /Windows_NT|IsWindows/, '没有平台检查 → 会在非 Windows 上崩'],
+  ['架构检查', /PROCESSOR_ARCHITECTURE/, '没有架构检查 → 下载错架构的包'],
+  ['版本解析', /releases\/latest/, '拿不到版本 → 不知道装哪个'],
+  ['模型下载', /huggingface\.co/, '没下模型 → 用户装完发现跑不起来'],
+  ['自检步骤', /diagnose/, '没有自检 → 用户不知道下一步做什么'],
+  ['卸载说明', /卸载/, '没告诉用户怎么卸载 → 体验不完整'],
+  ['静默安装', /\/S/, '没有静默安装标志 → 用户要点一堆下一步'],
+]
+
+for (const [label, re, why] of mustHavePs) {
+  check(`install.ps1 含「${label}」`, re.test(ps), `★ ${why}`)
+}
+
+// ─────────────────────────────────────────────────────────────
+// §4 盲区 ①：两个脚本的关键步骤必须对齐
+// ─────────────────────────────────────────────────────────────
+
+console.log('\n§4 两个脚本步骤对齐')
+
+// ★★ 判据：同一个「能力名」，两个脚本都要实现。
+//   → 新增能力时只改一边 → 这里变红 → 强制补齐。
+const capabilityMarkers: Array<[string, RegExp, RegExp]> = [
+  ['下载模型', /huggingface\.co/, /huggingface\.co/],
+  ['取版本号', /releases\/latest/, /releases\/latest/],
+  ['跑自检', /diagnose/, /diagnose/],
+  ['卸载指引', /卸载/, /卸载/],
+  ['跳过模型开关', /SkipModel|skip-model/, /SkipModel|skip-model/],
+  ['自定义安装目录', /--prefix|Prefix/, /--prefix|Prefix/],
+]
+
+for (const [label, reSh, rePs] of capabilityMarkers) {
+  check(
+    `能力「${label}」两个脚本都实现了`,
+    reSh.test(sh) && rePs.test(ps),
+    `★ 两边不一致 → 用户在不同平台装出不同的东西`,
+  )
+}
+
+// ★★ 隐含的对齐项：模型默认仓库名必须一致
+const modelRepoSh = /Qwen\/Qwen3\.5-2B-GGUF/.test(sh)
+const modelRepoPs = /Qwen\/Qwen3\.5-2B-GGUF/.test(ps)
+check(
+  '两个脚本默认模型一致',
+  modelRepoSh && modelRepoPs,
+  '★ 默认模型不一致 → 用户在不同平台拿到的模型不一样',
+)
+
+const modelFileSh = /qwen3\.5-2b-q4km\.gguf/i.test(sh)
+const modelFilePs = /qwen3\.5-2b-q4km\.gguf/i.test(ps)
+check(
+  '两个脚本默认模型文件名一致',
+  modelFileSh && modelFilePs,
+  '★ 默认文件名不一致 → 一个平台会下不到',
+)
+
+// ─────────────────────────────────────────────────────────────
+// §5 隐私承诺在脚本里也成立（不许悄悄联网拉文档）
+// ─────────────────────────────────────────────────────────────
+
+console.log('\n§5 脚本的隐私边界')
+
+for (const [name, src] of [['install.sh', sh], ['install.ps1', ps]] as const) {
+  // ★ 只允许三类联网：GitHub（拿应用）、HuggingFace（拿模型）、GitHub Pages（项目自己的文档站）
+  const urls = [...src.matchAll(/https?:\/\/[^\s"')]+/g)].map((m) => m[0])
+  const bad = urls.filter((u) => {
+    return !(
+      /github\.com|githubusercontent\.com|huggingface\.co|api\.github\.com/.test(u) ||
+      // ★ 项目自己的 GitHub Pages 文档站 —— 属于「自己人」
+      /ssinder\.github\.io/.test(u)
+    )
+  })
+  check(
+    `${name} 只访问 GitHub 与 HuggingFace`,
+    bad.length === 0,
+    `★ 出现第三方域名：${[...new Set(bad)].join(', ')} → 安装过程不该碰任何别的服务器`,
+  )
+}
+
+// ─────────────────────────────────────────────────────────────
+// §6 README 与脚本对齐（文档承诺 = 脚本能力）
+// ─────────────────────────────────────────────────────────────
+
+console.log('\n§6 README 与脚本对齐')
+
+const readme = readFileSync(join(ROOT, 'README.md'), 'utf8')
+
+check(
+  'README 提到了一键安装',
+  /install\.sh|一键安装/.test(readme),
+  '★ README 没提一键安装 → 用户不知道有这条捷径',
+)
+check(
+  'README 提到 Windows 用 install.ps1',
+  /install\.ps1/.test(readme),
+  '★ README 没提 Windows 安装脚本 → Windows 用户以为只能源码编译',
+)
+
+console.log('\n§7 收尾')
+
+console.log(`\n${asserter.summary()}`)
+if (asserter.counts.failed > 0) process.exit(1)

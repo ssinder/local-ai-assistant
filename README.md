@@ -4,7 +4,7 @@
 
 **把你的简历 / 论文 / 合同放在自己电脑上处理 —— 数据一步都不出本机。**
 
-[English](./README.en.md) · [文档站](https://ssinder.github.io/local-ai-assistant/) · [下载](#快速开始) · [它能做什么](#它能做什么) · [为什么不一样](#为什么它不一样) · [参与](#参与)
+[English](./README.en.md) · [文档站](https://ssinder.github.io/local-ai-assistant/) · [下载](#快速开始) · [它能做什么](#它能做什么) · [为什么不一样](#为什么它不一样) · [用户案例](./SHOWCASE.md) · [参与](#参与)
 
 [![CI](https://github.com/ssinder/local-ai-assistant/actions/workflows/ci.yml/badge.svg)](https://github.com/ssinder/local-ai-assistant/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/ssinder/local-ai-assistant?label=Release&color=blue)](https://github.com/ssinder/local-ai-assistant/releases)
@@ -27,7 +27,7 @@
 - 🖥️ **8GB 核显笔记本也跑得动** —— 2B 模型约 1.28GB，作者机器实测 113 tok/s
 - 🔒 **隐私不是口号，是三条代码不变量** —— 端点拒绝非回环、联网工具加载即失败、本地请求显式绕过系统代理
 - 🧩 **加一个场景 = 写一个 YAML** —— 声明式 manifest，不改核心代码、不用发版
-- 🧪 **87 段测试链 + 3257 处断言 + 213 个 Rust 单测** —— 每道护栏都有「构造它该拦的输入，看它拦不拦」的反向验证
+- 🧪 **88 段测试链 + 3200+ 处断言 + 213 个 Rust 单测** —— 每道护栏都有「构造它该拦的输入，看它拦不拦」的反向验证
 
 > **English version: [README.en.md](./README.en.md)**
 
@@ -107,6 +107,29 @@
 
 大多数「本地 AI」项目只是把 API 换成了 localhost。这个项目不一样的地方在于:
 
+### ★ 和其它本地 AI 工具的区别
+
+先说清楚**这不是什么** —— 不跟通用工具比模型大小，比的是「结果敢不敢复现」。
+
+| | **本项目** | Ollama / LM Studio | Open WebUI / AnythingLLM | ChatGPT / Claude |
+|---|---|---|---|---|
+| **定位** | 离线**文档处理器** | 模型运行时 / GUI | 本地 AI 聊天壳 | 云端 AI 助手 |
+| **需要账号** | 不需要 | 不需要 | 多数要 | 要 |
+| **数据出本机** | **不可能**（三条代码不变量） | 取决于你怎么用 | 取决于你怎么用 | 会 |
+| **算术与统计** | **程序算**，模型无权改写 | 模型自己算 | 模型自己算 | 模型自己算 |
+| **同一输入两次跑** | **结论必须一致** | 不保证 | 不保证 | 不保证 |
+| **流程由谁决定** | **manifest 声明**（编译期确定） | 模型自己 | 模型自己 | 模型自己 |
+| **小模型可用性** | 2B 够用 | — | 需要更大模型 | — |
+| **适合** | 简历 / 论文 / 合同 / 票据 | 想跑自己的模型 | 想要聊天界面 | 想要最强 |
+
+**一句话**：其它工具比「模型多大」，本项目比「**结论敢不敢复现**」。
+
+> 这不是「模型不够聪明所以绕开」的妥协 ——
+> 小模型的**多轮工具调用**协议遵循度是系统性缺陷，不是偶发 bug。
+> 实测：BFCL V4 上 Qwen3-8B 多轮 tool-call 仅 **41.8%**。
+> → 让一个每三步出错一次的多轮循环控制产品，等于让一个失败率 58% 的程序在跑。
+> 📖 完整实测：[docs/benchmarks.md](docs/benchmarks.md)
+
 ### ★ 架构:模型不控制流程,流程控制模型
 
 ```
@@ -167,6 +190,25 @@ tail -3 ~/Library/Application\ Support/com.localai.assistant/usage/records.jsonl
 ---
 
 ## 快速开始
+
+### ★ 方式 0:一条命令(最快)
+
+不想装 Node / Rust / Python?一条命令搞定。
+
+**macOS / Linux:**
+```bash
+curl -fsSL https://ssinder.github.io/local-ai-assistant/install.sh | sh
+```
+
+**Windows**(PowerShell):
+```powershell
+irm https://ssinder.github.io/local-ai-assistant/install.ps1 | iex
+```
+
+脚本会:装应用 → 问你要不要下模型(1.28GB,带 SHA-256 校验) → 跑一次环境自检 → 告诉你下一步做什么。
+
+> **它不会做的事**:不装后台服务、不写启动项、不改系统配置。卸载 = 删掉那个目录,零残留。
+> **它只联网两个地方**:GitHub(拿应用)和 HuggingFace(拿模型)—— 这一条有守卫测试盯着。
 
 ### 方式 A:桌面应用(推荐)
 
@@ -271,7 +313,7 @@ expect:
 
 ```bash
 cd app
-npm test              # 全量前端测试链(87 段)
+npm test              # 全量前端测试链(88 段)
 npm run typecheck     # 真实类型检查(tsc --noEmit)
 
 cd src-tauri
@@ -308,9 +350,42 @@ npm run build         # 构建静态站点
 | [`docs/benchmarks.md`](./docs/benchmarks.md) | 模型矩阵、字段正确率、速度实测(完整一手记录) |
 | [`docs/mcp-evaluation.md`](./docs/mcp-evaluation.md) | MCP 接入决策记录(接什么、不接什么) |
 | [`research/`](./research/) | 架构、模型选型、竞品调研(含深度调研) |
+| [`SHOWCASE.md`](./SHOWCASE.md) | **用户案例** —— 别人真用它做成了什么 |
 | [`CONTRIBUTING.md`](./CONTRIBUTING.md) | 怎么贡献 |
 | [`CHANGELOG.md`](./CHANGELOG.md) | 变更记录 |
 | [`.github/ROADMAP.md`](./.github/ROADMAP.md) | **路线图** —— 现在能做什么,接下来会做什么 |
+
+---
+
+## ★ 常见问题
+
+**需要注册账号吗?需要 API Key 吗?**
+都不需要。装完直接用。
+
+**真的完全离线吗?**
+是,而且不是靠承诺 —— 是三条**代码不变量**:端点拒绝非回环地址、声明离线的场景加载联网工具会**直接失败**、本地请求显式绕过系统代理。遥测 0 条,连文件路径都不落盘。唯一一次联网是**下载模型权重本身**。
+
+**和 ChatGPT / Claude 比差在哪?**
+模型能力确实差一截,这是小模型的事实。但换来两件它们给不了的东西:**你的文档一个字节都不出本机**,以及**同一份合同跑两次结论必须一样**(数字由程序算,不由模型说)。
+
+**为什么要用 2B 这种小模型?**
+因为小模型多轮工具调用的协议遵循度是系统性缺陷(实测 Qwen3-8B 多轮 tool-call 仅 41.8%)。本项目的做法是**不让模型决定流程** —— 流程在编译期就完全确定,模型只负责填它那一步的内容。这样 2B 就能稳定工作,而不是靠更大的模型硬撑。
+
+**8GB 核显笔记本真的跑得动?**
+**公式上跑得动,Windows 上还没实测** —— 这是本项目目前最诚实的短板,也是最需要你帮忙的地方。
+[Windows 验收只要 20 分钟](docs/windows-acceptance.md),不需要会编程。
+
+**为什么不用 MCP / A2A 之类的标准?**
+MCP 值得接,已经有[完整决策记录](docs/mcp-evaluation.md):**只接 stdio 只读工具**,Rust 侧仍是唯一持权进程。A2A 不接 —— 单机桌面场景引入跨组织协作只有净负担。
+
+**我能不能自己加场景?**
+能,而且成本很低:一个 YAML + 一个 schema,契约套件自动遍历所有场景包验证。加场景的测试成本从「400 行复制粘贴」降到「30 行声明」。见 [scenario-authoring.md](docs/scenario-authoring.md)。
+
+**模型下载要多大?会不会占满硬盘?**
+推荐档 2B 约 1.28GB(磁盘),常驻内存约 1.5GB。4B 档约 2.74GB。
+
+**会偷偷上传我的文件吗?**
+你可以自己验:跑完一次后 `tail -3 ~/Library/Application\ Support/com.localai.assistant/usage/records.jsonl`,应该只看到 `scenarioId` / `tokens` / `latencyMs` —— **连路径都没有**,因为路径本身会泄露身份。
 
 ---
 
@@ -335,6 +410,12 @@ npm run build         # 构建静态站点
 项目代码:[**MIT**](./LICENSE)。第三方组件(llama.cpp MIT、Qwen 模型 Apache-2.0 等)各有自己的许可,见 [`NOTICE`](./NOTICE)。
 
 > 注:本项目代码改为 MIT,不影响所下载模型自身的许可 —— Qwen3.5 模型仍是 Apache-2.0,请遵守其条款。
+
+---
+
+## ★ Star 历史
+
+[![Star History Chart](https://api.star-history.com/svg?repos=ssinder/local-ai-assistant&type=Date)](https://star-history.com/#ssinder/local-ai-assistant&Date)
 
 ---
 

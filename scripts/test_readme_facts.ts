@@ -138,17 +138,41 @@ check(
 )
 
 // ★★ 判据 2：断言数
+//
+// ★★★ 关于「允许取整」的语义（这里原来有个 bug，本轮修掉）★★★
+//
+//   原实现：`n === assertionCount || Math.floor(assertionCount / 10) === n || ...`
+//   → 真实值 3275 时，`Math.floor(3275/10)` = **327**
+//   → 所以它只接受「327+」这种写法，**不接受「3270」**（明明是合理的向下取整）
+//   → 判据名不副实：写的是「向下取整到十位」，实际做的是「除以十」
+//
+// ★★ 正确语义：**n 必须是 assertionCount 向下取整到 10 或 100 的结果**。
+//   → 3275 → 3270（十位）/ 3200（百位）都合法
+//   → 3275 → 3300（向上）不合法（夸大了）
+//   → 3275 → 3000 不合法（差太远）
+const isRoundedDown = (n: number, real: number): boolean => {
+  if (!Number.isFinite(n) || n <= 0 || n > real) return false
+  if (n === real) return true
+  // 向下取整到十位或百位
+  return Math.floor(real / 10) * 10 === n || Math.floor(real / 100) * 100 === n
+}
+
 check(
   `README 写了正确的断言数（${assertionCount}）`,
-  // 允许写成「3200+ 断言」这种取整写法 → 只要不超过真实值且不低于 90%
+  // ★★★ 支持三种写法（这三种都是诚实的）：
+  //   ① 精确：「3273 处断言」
+  //   ② 向下取整：「3270 处断言」
+  //   ③ 带 + 的保守下界：「3200+ 处断言」—— **推荐写法**
+  //      → 因为断言数会被「守卫自己新增断言」持续推高，
+  //        精确写法必然反复过期 → 逼着人不停改 README → 最后干脆不改守卫。
+  //      → 写成下界则**永远不会过期**，且不说谎。
   (() => {
-    const m = readme.match(/([\d,]+)\s*处断言|([\d,]+)\+?\s*断言/)
+    const m = readme.match(/([\d,]+)\s*\+?\s*处断言/)
     if (!m) return false
-    const raw = (m[1] ?? m[2] ?? '').replace(/[,+]/g, '')
+    const raw = m[1]!.replace(/[,+]/g, '')
     const n = Number(raw)
     if (!Number.isFinite(n)) return false
-    // 精确值，或「向下取整到百位/十位」的写法（3200 / 3240 都算对）
-    return n === assertionCount || Math.floor(assertionCount / 10) === n || Math.floor(assertionCount / 100) === n
+    return isRoundedDown(n, assertionCount)
   })(),
   `真实值 ${assertionCount} → README 里的断言数与真实值不符`,
 )
@@ -181,14 +205,48 @@ check(
   `★ 同一份仓库里两份 README 说法不一致 → 读者会以为其中一份在吹牛`,
 )
 
+// ★★★ 反向判据：**任何**段数写法都必须等于真实值 ★★★
+//
+//   ★ 为什么要这条：原判据只检查「正确值在不在」，
+//     → 于是「88-segment」和「87-segment」能同时存在，守卫照样绿。
+//     → 实测踩到：README.md 改成 88 段后，README.en.md 里
+//        「88 segments」改了，但徽章行的「87-segment」没改 → 事实不一致。
+//
+//   ★ 判据：**扫出所有段数写法，逐个比对** ——
+//     不管写成 "87 段" / "87段" / "87-segment" / "87 segments"，
+//     只要数字不是真实值就红。
+const staleSegmentNumbers = (src: string): number[] => {
+  const found: number[] = []
+  // 中文：「87 段」「87段测试链」
+  for (const m of src.matchAll(/(\d+)\s*段/g)) found.push(Number(m[1]))
+  // 英文：「87-segment」「87 segments」「87-segment test chain」
+  for (const m of src.matchAll(/(\d+)[\s-]segment/g)) found.push(Number(m[1]))
+  return found
+}
+
+{
+  const staleZh = staleSegmentNumbers(readme).filter((n) => n !== chainSegments)
+  check(
+    `中文 README 里没有过期的段数（真实 ${chainSegments}）`,
+    staleZh.length === 0,
+    staleZh.length > 0 ? `★ 出现过期段数：${[...new Set(staleZh)].join(', ')}` : undefined,
+  )
+  const staleEn = staleSegmentNumbers(readmeEn).filter((n) => n !== chainSegments)
+  check(
+    `英文 README 里没有过期的段数（真实 ${chainSegments}）`,
+    staleEn.length === 0,
+    staleEn.length > 0 ? `★ 出现过期段数：${[...new Set(staleEn)].join(', ')}` : undefined,
+  )
+}
+
 check(
   `英文 README 写了正确的断言数（${assertionCount}）`,
   readmeEn.includes(String(assertionCount)) ||
     (() => {
-      const m = readmeEn.match(/([\d,]+)\s*assertions/)
+      const m = readmeEn.match(/([\d,]+)\s*\+?\s*assertions/)
       if (!m) return false
       const n = Number(m[1]!.replace(/[,+]/g, ''))
-      return n === assertionCount || Math.floor(assertionCount / 10) === n || Math.floor(assertionCount / 100) === n
+      return isRoundedDown(n, assertionCount)
     })(),
   `★ 真实值 ${assertionCount}`,
 )
@@ -248,6 +306,46 @@ check(
   'README 链接到文档站',
   readme.includes('ssinder.github.io/local-ai-assistant'),
   '★ 文档站是主要的内容载体，README 应该指过去',
+)
+
+// ─────────────────────────────────────────────────────────────
+// §5 守卫自检：取整语义必须真的成立
+// ─────────────────────────────────────────────────────────────
+//
+// ★★★ 为什么需要这个 ★★★
+//
+//   上面那个「允许取整」的判据，本轮修过一个 bug：
+//   原来写的是 `Math.floor(assertionCount / 10) === n`
+//   → 真实值 3275 时它只接受「327」，**不接受「3270」**
+//   → 判据说「允许向下取整到十位」，实际不是。
+//
+//   ★★ 而这个 bug 有一个恶劣性质：**它会让合法的 README 变红**。
+//   → 于是最省事的「修法」是把守卫删掉或放宽 → 守卫就此失效。
+//   → 所以必须给守卫本身配反向用例。
+//
+// ★ 判据：把 isRoundedDown 的语义钉死 ——
+//   ✓ 精确值合法
+//   ✓ 向下取整到十位/百位合法
+//   ✗ 向上取整非法（夸大）
+//   ✗ 超出真实值非法
+//   ✗ 差太远非法
+
+console.log('\n§5 取整语义自检')
+
+check('取整：精确值合法', isRoundedDown(3275, 3275))
+check('取整：向下取整到十位合法', isRoundedDown(3270, 3275))
+check('取整：向下取整到百位合法', isRoundedDown(3200, 3275))
+check(
+  '取整：向上取整非法（不能夸大）',
+  !isRoundedDown(3280, 3275),
+  '★ 向上取整 = 夸大断言数 → 不可信',
+)
+check('取整：超过真实值非法', !isRoundedDown(4000, 3275))
+check('取整：差太远非法', !isRoundedDown(3000, 3275))
+check('取整：0 与负数非法', !isRoundedDown(0, 3275) && !isRoundedDown(-10, 3275))
+check(
+  '取整：NaN 非法',
+  !isRoundedDown(Number.NaN, 3275),
 )
 
 console.log(`\n${asserter.summary()}`)

@@ -76,7 +76,7 @@ jobs:
         run: node --experimental-strip-types scripts/test_diagnose.ts
 
   rust:
-    name: Rust 测试（162 项）
+    name: Rust 测试（213 项）
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -130,9 +130,23 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential pkg-config libssl-dev
 
-      - name: cargo test --lib
+      - name: Rust 单元测试（src）
         working-directory: app/src-tauri
         run: cargo test --lib
+
+      # ★★★ 集成测试（tests/ 目录）—— 必须单独跑 ★★★
+      #
+      #   ★ 症状（实测）：`cargo test --lib` **只跑 lib target**，
+      #     `tests/*.rs` 是**独立的 integration test binary** → 不会被执行。
+      #     → 而 README 声称的「213 个 Rust 单测」= src 190 + tests 23。
+      #     → **CI 实际只验了 190 个，23 个集成测试从未在 CI 跑过。**
+      #     → 其中 `invariant_test.rs` 守的是「选型排除理由的不变量」
+      #        （它在作者机器上失败过 → 修完一直没回归进 CI）。
+      #
+      #   ★ 结论：**`--lib` 不是全部**。集成测试必须显式跑 `cargo test --tests`。
+      - name: Rust 集成测试（tests/ 目录：选型不变量 / 真机 / 弱机）
+        working-directory: app/src-tauri
+        run: cargo test --tests
 
   portability:
     name: 可移植性自检（无作者本机路径 / 硬编码代理）
