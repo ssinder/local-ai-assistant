@@ -1,0 +1,518 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "本地 AI 助手 · 场景清单（manifest.yaml）结构",
+  "description": "场景包的唯一入口文件。每个场景包目录下必须有 manifest.yaml，用它声明这个场景叫什么、需要什么输入、会产出什么、以及每一步怎么跑。\n\n★ 这份 schema 是场景清单结构的**唯一真相源** —— 代码里的字段白名单从它派生（见 scripts/test_manifest_schema_parity.ts）。\n★ 改了字段必须同时改这里，否则 CI 会红。\n★ 完整开发指南见 docs/scenario-authoring.md。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "id",
+    "name",
+    "version",
+    "steps"
+  ],
+  "properties": {
+    "id": {
+      "type": "string",
+      "description": "场景的唯一标识。小写字母、数字、连字符。目录名必须与它一致。",
+      "pattern": "^[a-z0-9][a-z0-9-]*$"
+    },
+    "name": {
+      "type": "string",
+      "description": "场景的中文名，显示在界面上。",
+      "minLength": 1
+    },
+    "version": {
+      "type": "string",
+      "description": "场景包版本，格式 x.y.z。",
+      "pattern": "^\\d+\\.\\d+\\.\\d+$"
+    },
+    "description": {
+      "type": "string",
+      "description": "一句话说明这个场景做什么。显示在场景选择列表里。",
+      "minLength": 1
+    },
+    "icon": {
+      "type": "string",
+      "description": "界面图标名。可选。"
+    },
+    "privacy": {
+      "type": "string",
+      "description": "隐私声明。local-only 表示数据不出本机 —— 声明了 local-only 的场景如果包含联网工具，会在加载时直接失败。",
+      "enum": [
+        "local-only"
+      ]
+    },
+    "triggers": {
+      "type": "array",
+      "description": "触发词。用户输入里出现这些词就路由到这个场景。",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "triggerContext": {
+      "type": "array",
+      "description": "触发词的语境约束。歧义句式必须同时命中场景特有的语境词才算命中，避免误选。",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "minRamGB": {
+      "type": "number",
+      "description": "运行这个场景至少需要多少 GB 内存。",
+      "minimum": 0
+    },
+    "minModelTier": {
+      "type": "string",
+      "description": "运行这个场景至少需要哪一档模型。档位从小到大：tiny(0.8B) / small(2B) / medium(4B) / large(9B)。",
+      "enum": [
+        "tiny",
+        "small",
+        "medium",
+        "large"
+      ]
+    },
+    "excludeBackends": {
+      "type": "array",
+      "description": "排除的计算后端。缺省 = 不约束。",
+      "items": {
+        "type": "string"
+      }
+    },
+    "steps": {
+      "type": "array",
+      "description": "场景的步骤列表。至少一步。",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "type"
+        ],
+        "properties": {
+          "id": {
+            "description": "步骤的唯一标识。在其他步骤里用「步骤id.字段路径」引用它的输出。",
+            "type": "string",
+            "minLength": 1
+          },
+          "type": {
+            "description": "步骤类型。script = 确定性工具（程序算，结果可复现）；llm = 模型生成内容；branch = 按上一步结果分流；foreach = 对数组逐项执行。",
+            "type": "string",
+            "enum": [
+              "script",
+              "llm",
+              "branch",
+              "foreach"
+            ]
+          },
+          "label": {
+            "description": "步骤的中文名，显示在界面进度上。",
+            "type": "string"
+          },
+          "output": {
+            "description": "这一步的产出名。其他步骤通过它引用。",
+            "type": "string"
+          },
+          "tool": {
+            "description": "【script 步骤】要调用的内置工具名。",
+            "type": "string"
+          },
+          "args": {
+            "description": "【script 步骤】传给工具的参数。",
+            "type": "object"
+          },
+          "permission": {
+            "description": "【script 步骤】这个工具需要的权限级别。",
+            "type": "string"
+          },
+          "requiresPermission": {
+            "description": "【script 步骤】是否需要用户明确授权。",
+            "type": "boolean"
+          },
+          "system": {
+            "description": "【llm 步骤】系统提示词模板。可以含 {{变量}} 占位符。",
+            "type": "string"
+          },
+          "user": {
+            "description": "【llm 步骤】用户提示词模板。",
+            "type": "string"
+          },
+          "schema": {
+            "description": "【llm 步骤】输出 JSON Schema 的路径（相对场景包目录）。",
+            "type": "string"
+          },
+          "temperature": {
+            "description": "【llm 步骤】采样温度。",
+            "type": "number"
+          },
+          "maxTokens": {
+            "description": "【llm 步骤】单次生成的最大 token 数。",
+            "type": "number"
+          },
+          "promptRef": {
+            "description": "【llm 步骤】提示词模板的引用路径。",
+            "type": "string"
+          },
+          "schemaRef": {
+            "description": "【llm 步骤】输出 JSON Schema 的引用路径。",
+            "type": "string"
+          },
+          "schemaName": {
+            "description": "【llm 步骤】输出 JSON Schema 的名字。",
+            "type": "string"
+          },
+          "sanity": {
+            "description": "【llm 步骤】合理性校验配置。",
+            "type": "object"
+          },
+          "basedOn": {
+            "description": "【branch 步骤】判定依据来自哪个步骤的输出。",
+            "type": "string"
+          },
+          "branches": {
+            "description": "【branch 步骤】条件值 → 下一个步骤 id 的映射。",
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "items": {
+            "description": "【foreach 步骤】数据来源，格式「步骤id.字段路径」，必须指向一个数组。",
+            "type": "string"
+          },
+          "itemVar": {
+            "description": "【foreach 步骤】循环变量在模板里的名字。",
+            "type": "string"
+          },
+          "body": {
+            "description": "【foreach 步骤】循环体里执行的步骤。",
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "onError": {
+            "description": "【foreach 步骤】某一项出错时怎么办。",
+            "type": "string"
+          },
+          "maxItemRetries": {
+            "description": "【foreach 步骤】单项最多重试几次。",
+            "type": "number"
+          },
+          "keepGoing": {
+            "description": "【foreach 步骤】出错后是否继续处理后面的项。",
+            "type": "boolean"
+          },
+          "guard": {
+            "description": "【foreach 步骤】循环体的守卫条件。",
+            "type": "object"
+          },
+          "max_tokens": {
+            "type": "number",
+            "description": "【llm 步骤】单次生成的最大 token 数。maxTokens 的别名（manifest 用 snake_case 也接受）。"
+          },
+          "prompt_ref": {
+            "type": "string",
+            "description": "【llm 步骤】提示词模板的引用路径。promptRef 的别名。"
+          },
+          "schema_ref": {
+            "type": "string",
+            "description": "【llm 步骤】输出 JSON Schema 的引用路径。schemaRef 的别名。"
+          },
+          "schema_name": {
+            "type": "string",
+            "description": "【llm 步骤】输出 JSON Schema 的名字。schemaName 的别名。"
+          },
+          "requires_permission": {
+            "type": "boolean",
+            "description": "【script 步骤】是否需要用户明确授权。requiresPermission 的别名。"
+          },
+          "based_on": {
+            "type": "string",
+            "description": "【branch 步骤】判定依据来自哪个步骤的输出。basedOn 的别名。"
+          },
+          "item_var": {
+            "type": "string",
+            "description": "【foreach 步骤】循环变量在模板里的名字。itemVar 的别名。"
+          },
+          "on_error": {
+            "type": "string",
+            "description": "【foreach 步骤】某一项出错时怎么办。onError 的别名。"
+          },
+          "max_item_retries": {
+            "type": "number",
+            "description": "【foreach 步骤】单项最多重试几次。maxItemRetries 的别名。"
+          },
+          "keep_going": {
+            "type": "boolean",
+            "description": "【foreach 步骤】出错后是否继续处理后面的项。keepGoing 的别名。"
+          }
+        }
+      }
+    },
+    "budget": {
+      "type": "object",
+      "description": "运行预算上限（步数 / token / 时间）。",
+      "additionalProperties": false,
+      "properties": {
+        "maxSteps": {
+          "type": "number",
+          "description": "最多跑多少步。"
+        },
+        "maxTokens": {
+          "type": "number",
+          "description": "最多用多少 token。"
+        },
+        "maxSeconds": {
+          "type": "number",
+          "description": "最多跑多少秒。"
+        },
+        "maxChars": {
+          "type": "number",
+          "description": "上下文最多多少字符。"
+        }
+      }
+    },
+    "preflight": {
+      "type": "object",
+      "description": "输入预检 —— 在跑之前先确认输入是不是「完整的」。",
+      "additionalProperties": false,
+      "properties": {
+        "minChars": {
+          "type": "number",
+          "description": "输入至少多少字符。"
+        },
+        "expectExtensions": {
+          "type": "array",
+          "description": "期望的文件扩展名。",
+          "items": {
+            "type": "string"
+          }
+        },
+        "expectKeywords": {
+          "type": "array",
+          "description": "输入里应该出现的关键词。",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "inputs": {
+      "type": "array",
+      "description": "这个场景需要用户提供什么。每个输入都要有界面入口。",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "type"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "输入项的标识。"
+          },
+          "type": {
+            "type": "string",
+            "description": "输入项的类型。",
+            "enum": [
+              "file",
+              "files",
+              "text",
+              "select"
+            ]
+          },
+          "label": {
+            "type": "string",
+            "description": "界面上的标签。"
+          },
+          "required": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "是否必填。"
+          },
+          "accept": {
+            "type": "array",
+            "description": "允许的文件扩展名。**必须与 preflight.expectExtensions 一致** —— 两处不一致会让用户选了文件却被界面拒绝。",
+            "items": {
+              "type": "string"
+            }
+          },
+          "hint": {
+            "type": "string",
+            "description": "界面上给用户看的提示。"
+          },
+          "options": {
+            "type": "array",
+            "description": "【select 类型】可选值。",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    "outputs": {
+      "type": "array",
+      "description": "这个场景会产出什么。",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "产出物标识。必须与某一步的 output 对得上。"
+          },
+          "role": {
+            "type": "string",
+            "description": "产出的角色。primary = 主产出。",
+            "enum": [
+              "primary",
+              "secondary"
+            ]
+          },
+          "label": {
+            "type": "string",
+            "description": "界面上给用户看的说明。"
+          },
+          "file": {
+            "type": "string",
+            "description": "产出文件名。"
+          },
+          "kind": {
+            "type": "string",
+            "description": "产出的内容类型。",
+            "enum": [
+              "text",
+              "json",
+              "markdown",
+              "diff"
+            ]
+          },
+          "preview": {
+            "type": "string",
+            "description": "界面预览用哪个渲染器。",
+            "enum": [
+              "changes",
+              "contract-report",
+              "translate",
+              "text",
+              "generic"
+            ]
+          },
+          "previewTitle": {
+            "type": "string",
+            "description": "预览的标题。"
+          }
+        }
+      }
+    },
+    "ui": {
+      "type": "object",
+      "description": "界面上的文案。界面用语要让普通用户看得懂。",
+      "additionalProperties": false,
+      "properties": {
+        "tab": {
+          "type": "string",
+          "description": "标签页上的名字。"
+        },
+        "title": {
+          "type": "string",
+          "description": "场景主页的标题。"
+        },
+        "runLabel": {
+          "type": "string",
+          "description": "「开始」按钮上的字。"
+        },
+        "intro": {
+          "type": "string",
+          "description": "一句话说明这个场景做什么。"
+        },
+        "detailsTitle": {
+          "type": "string",
+          "description": "详细说明的标题。"
+        },
+        "details": {
+          "type": "string",
+          "description": "详细说明的正文（支持 Markdown）。"
+        }
+      }
+    },
+    "tools": {
+      "type": "array",
+      "description": "这个场景要用到的额外内置工具。",
+      "items": {
+        "type": "string"
+      }
+    },
+    "capabilities": {
+      "type": "array",
+      "description": "能力对照 —— 让用户一眼看出这个场景能做什么、不会做什么。",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "kind",
+          "text"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "description": "这一条的类别。does = 会做；not = 不会做；guard = 有什么保障。",
+            "enum": [
+              "does",
+              "not",
+              "guard"
+            ]
+          },
+          "text": {
+            "type": "string",
+            "description": "这一条的正文。"
+          }
+        }
+      }
+    },
+    "session": {
+      "type": "object",
+      "description": "会话投影声明 —— 让「再改一下第二段」这类指代能被表达。",
+      "additionalProperties": false,
+      "required": [
+        "from"
+      ],
+      "properties": {
+        "from": {
+          "type": "string",
+          "description": "从哪个产出物取。"
+        },
+        "path": {
+          "type": "string",
+          "description": "取产出的哪个字段路径。"
+        },
+        "titleField": {
+          "type": "string",
+          "description": "用哪个字段当标题。"
+        },
+        "ordinalBase": {
+          "type": "number",
+          "description": "序号从 0 还是 1 开始。"
+        },
+        "unitNoun": {
+          "type": "string",
+          "description": "这些单元叫什么（如「段落」）。"
+        },
+        "replayStep": {
+          "type": "string",
+          "description": "按单元重跑时用哪个步骤。"
+        }
+      }
+    }
+  }
+}

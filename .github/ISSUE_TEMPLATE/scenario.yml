@@ -1,0 +1,100 @@
+name: 🎁 加一个场景包
+description: 想让这个项目能处理某类文档 —— 提议一个新场景，或直接提 PR
+title: "[场景] "
+labels: ["enhancement", "scenario"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ## 场景生态已开放 🎁
+
+        **★ 外部场景包现在可以提了** —— 但必须是**纯声明式**的
+        （不含 `businessRules[].check`，不含场景自带 `tools/`）。
+
+        **★ 你不用写测试** —— 场景包自己声明「我期望什么」（`contract.yaml`），
+        通用契约套件会自动遍历所有场景包验证。
+
+        最快的路径：
+
+        ```bash
+        cd app
+        npm run scenario:new -- my-scenario    # 生成骨架（开箱即过校验）
+        npm run scenario:check -- my-scenario  # 自查（和 CI 同一条路）
+        ```
+
+        📖 [社区投稿指南](https://github.com/ssinder/local-ai-assistant/blob/main/docs/scenario-contributing.md)
+        · [场景包结构说明](https://github.com/ssinder/local-ai-assistant/blob/main/app/scenarios-schema/manifest.schema.json)
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: 你想处理什么
+      description: |
+        ★ **重点是"问题"，不是"方案"** —— 说清你反复在做什么、现在怎么办、这为什么让你难受。
+
+        比如：
+        - ✅ 「我每周要把客户的体检报告整理成表格，每次手动抄」
+        - ❌ 「希望支持健康报告解析功能」
+      placeholder: |
+        我每周要帮客户把体检报告 PDF 整理成一张对比表。
+        现在只能一份一份打开手动抄，十份要抄两个钟头。
+        如果能一次处理一批，这个流程能从两小时压到五分钟。
+    validations:
+      required: true
+
+  - type: dropdown
+    id: status
+    attributes:
+      label: 你走到哪一步了
+      options:
+        - 只是提议，还没动手
+        - 已经写了场景包，想先看看方向对不对
+        - 已经写好并自查通过，准备提 PR
+        - 已经提了 PR
+      default: 0
+
+  - type: textarea
+    id: boundaries
+    attributes:
+      label: 这个场景会碰哪些引擎边界
+      description: |
+        可选但很有帮助。历史���每个新场景都撞出过真实缺陷，这几类最常见：
+
+        - **对象传参**：某一步的产出是一个对象，下一步要取它的某个字段
+        - **根数组输出**：产出物本身是一个数组（不是对象）
+        - **branch 跳转**：根据上一步的结果走不同分支
+        - **嵌套路径**：要取产出物里更深一层的字段
+        - **foreach**：对数组里的每一项做同样的事
+
+        写「我不确定会碰哪些」也行 —— 维护者 review 时会帮你一起过。
+      placeholder: |
+        这个场景需要逐项处理（会碰 foreach）。
+        产出是一个数组（会碰根数组输出）。
+        第 2 步要读第 1 步产出里的 summary 字段（会碰对象传参）。
+      render: markdown
+
+  - type: textarea
+    id: pr
+    attributes:
+      label: PR 链接（如果已经提了）
+      description: |
+        如果已经写好并自查通过，把 PR 链接贴在这里。
+      placeholder: |
+        https://github.com/ssinder/local-ai-assistant/pull/123
+      render: text
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: 提交前确认
+      options:
+        - label: |
+            我的场景是**纯声明式**的
+            （不含 `businessRules[].check`，不含场景自带 `tools/`）
+          required: true
+        - label: |
+            我跑过 `npm run scenario:check -- <场景id>` 并且全绿
+        - label: |
+            我填了 `contract.yaml`，声明了我期望产出什么
+        - label: |
+            界面文案用的是普通用户听得懂的话（不是「抽取 metric 字段」这种）

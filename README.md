@@ -27,7 +27,7 @@
 - 🖥️ **8GB 核显笔记本也跑得动** —— 2B 模型约 1.28GB，作者机器实测 113 tok/s
 - 🔒 **隐私不是口号，是三条代码不变量** —— 端点拒绝非回环、联网工具加载即失败、本地请求显式绕过系统代理
 - 🧩 **加一个场景 = 写一个 YAML** —— 声明式 manifest，不改核心代码、不用发版
-- 🧪 **89 段测试链 + 3200+ 处断言 + 235 个 Rust 单测** —— 每道护栏都有「构造它该拦的输入，看它拦不拦」的反向验证
+- 🧪 **91 段测试链 + 3200+ 处断言 + 235 个 Rust 单测** —— 每道护栏都有「构造它该拦的输入，看它拦不拦」的反向验证
 
 > **English version: [README.en.md](./README.en.md)**
 
@@ -307,13 +307,36 @@ expect:
 → 加场景的测试成本从「写 400 行复制粘贴」降到「写 30 行声明」。
 详见 [`docs/scenario-authoring.md`](./docs/scenario-authoring.md) §8。
 
+### ★ 现在你可以自己加场景了
+
+外部场景包**已开放** —— 但有一个明确边界:
+
+```bash
+cd app
+npm run scenario:new -- my-scenario     # 生成骨架(开箱即过校验)
+npm run scenario:check -- my-scenario   # 自查(和 CI 同一条路)
+```
+
+**★ 你不用写测试。** 写 `contract.yaml` 声明你期望什么,通用契约套件自动验证。
+
+**★ 边界:外部场景包必须是「纯声明式」的** —— 不能含 `businessRules[].check`
+(一段 JS 源码 → `new Function`),也不能含场景自带 `tools/`(动态 `import()`)。
+两者都能拿到宿主全局对象 → 等于任意代码执行。
+
+**★ 但这不是「什么都不许做」** —— 本项目的场景本来就是声明式的:
+读文件、算数字、抽字段、切段落用内置工具;让模型生成结构化内容用 `llm` 步骤 + Schema 约束;
+按结果分流用 `branch`;逐项处理用 `foreach`。
+需要业务规则?要么写成声明式比较,要么提成内置工具的 PR(走人工审查)。
+
+📖 [社区投稿指南](./docs/scenario-contributing.md) · [字段结构说明](./app/scenarios-schema/manifest.schema.json)
+
 ---
 
 ## 开发
 
 ```bash
 cd app
-npm test              # 全量前端测试链(89 段)
+npm test              # 全量前端测试链(91 段)
 npm run typecheck     # 真实类型检查(tsc --noEmit)
 
 cd src-tauri

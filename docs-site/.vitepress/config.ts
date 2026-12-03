@@ -83,6 +83,7 @@ export default defineConfig({
           collapsed: false,
           items: [
             { text: '新增一个场景包', link: '/guide/authoring' },
+            { text: '社区投稿指南', link: '/guide/scenario-contributing' },
             { text: 'Windows 验收', link: '/guide/windows-acceptance' },
             { text: '路线图', link: '/roadmap' },
             { text: '参与贡献', link: '/guide/contributing' },

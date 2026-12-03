@@ -158,6 +158,46 @@ jobs:
         working-directory: app/src-tauri
         run: cargo test --test invariant_test
 
+  # ── 场景包校验：外部贡献者的 PR 在这里被挡住 ──
+  #
+  # ★ 为什么单独一个 job（而不是塞进 test job）：
+  #   ① 外部贡献者的 PR 只关心「我的场景包对不对」→ 给他们一个**快**的反馈
+  #     （本仓库既有惯例：version / diagnostics 都是独立 job）
+  #   ② 场景校验失败的原因（YAML 结构、字段拼错、纯声明式违规）
+  #     在几十段测试输出里**根本找不到** → 贡献者会放弃
+  scenarios:
+    name: 场景包校验（新增/修改场景）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: 安装前端依赖
+        working-directory: app
+        run: npm ci
+
+      # ★ ① 全部场景包逐个校验（含新增的）
+      #   → 走产品真正的加载器（loadScenario），不是自己再读一遍 YAML
+      - name: 校验全部场景包
+        working-directory: app
+        run: npm run scenario:check -- --all
+
+      # ★ ② 通用契约套件 —— 自动遍历所有场景包，验证声明 ↔ 步骤 ↔ 产出物三者对得上
+      - name: 场景契约套件
+        working-directory: app
+        run: npm run test:scenario-contracts
+
+      # ★ ③ schema 与代码不得漂移
+      #   → 改了字段忘了改另一边 → 这里红（外部贡献者最容易踩的坑）
+      - name: 场景 schema 与代码一致性
+        working-directory: app
+        run: npm run test:manifest-schema
+
   portability:
     name: 可移植性自检（无作者本机路径 / 硬编码代理）
     runs-on: ubuntu-latest
