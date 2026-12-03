@@ -198,6 +198,42 @@ jobs:
         working-directory: app
         run: npm run test:manifest-schema
 
+  # ── 评测台：把「确定性」从主张变成可运行的证据 ──
+  #
+  # ★ 为什么单独一个 job：
+  #   ① 它是本项目**最核心的差异化主张**的验证器
+  #      （「数字是程序算的」「同一输入两次跑结论必须一样」）
+  #      → 这类证据必须有独立的、可被外部核验的入口
+  #   ② 万星项目的标配：Orkas / OpenMAIC / browser-use 都有 eval/ 目录
+  #      → 评测结果可以进文档站，成为对外的信任凭证
+  eval:
+    name: 评测台（确定性自证）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: 安装前端依赖
+        working-directory: app
+        run: npm ci
+
+      - name: 运行评测台
+        working-directory: app
+        run: npm run test:eval
+
+      - name: 上传评测报告
+        uses: actions/upload-artifact@v4
+        with:
+          name: eval-report
+          path: docs/eval/latest.json
+          if-no-files-found: error
+          retention-days: 30
+
   portability:
     name: 可移植性自检（无作者本机路径 / 硬编码代理）
     runs-on: ubuntu-latest

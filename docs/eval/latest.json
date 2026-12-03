@@ -1,0 +1,101 @@
+{
+  "generatedAt": "2026-12-03T14:54:53.994Z",
+  "scenarios": [
+    {
+      "id": "code-explain",
+      "steps": 7,
+      "llmSteps": 1,
+      "scriptSteps": 4,
+      "hasBranch": false,
+      "hasForeach": true,
+      "triggers": 10
+    },
+    {
+      "id": "contract-review",
+      "steps": 17,
+      "llmSteps": 3,
+      "scriptSteps": 5,
+      "hasBranch": true,
+      "hasForeach": false,
+      "triggers": 6
+    },
+    {
+      "id": "email-polish",
+      "steps": 6,
+      "llmSteps": 1,
+      "scriptSteps": 4,
+      "hasBranch": false,
+      "hasForeach": false,
+      "triggers": 6
+    },
+    {
+      "id": "invoice-booking",
+      "steps": 7,
+      "llmSteps": 1,
+      "scriptSteps": 5,
+      "hasBranch": false,
+      "hasForeach": false,
+      "triggers": 7
+    },
+    {
+      "id": "meeting-notes",
+      "steps": 9,
+      "llmSteps": 1,
+      "scriptSteps": 6,
+      "hasBranch": false,
+      "hasForeach": false,
+      "triggers": 7
+    },
+    {
+      "id": "paper-polish",
+      "steps": 10,
+      "llmSteps": 1,
+      "scriptSteps": 6,
+      "hasBranch": false,
+      "hasForeach": true,
+      "triggers": 6
+    },
+    {
+      "id": "resume-rewrite",
+      "steps": 11,
+      "llmSteps": 2,
+      "scriptSteps": 2,
+      "hasBranch": false,
+      "hasForeach": false,
+      "triggers": 5
+    },
+    {
+      "id": "summarize",
+      "steps": 17,
+      "llmSteps": 3,
+      "scriptSteps": 8,
+      "hasBranch": false,
+      "hasForeach": true,
+      "triggers": 7
+    },
+    {
+      "id": "table-analyze",
+      "steps": 5,
+      "llmSteps": 1,
+      "scriptSteps": 4,
+      "hasBranch": false,
+      "hasForeach": false,
+      "triggers": 8
+    },
+    {
+      "id": "translate",
+      "steps": 10,
+      "llmSteps": 1,
+      "scriptSteps": 6,
+      "hasBranch": false,
+      "hasForeach": true,
+      "triggers": 5
+    }
+  ],
+  "guarantees": [
+    "触发词跨场景无冲突 —— 路由唯一",
+    "数值计算不在 llm 步骤里 —— 由程序计算",
+    "步骤 id 场景内唯一 —— 引用无歧义",
+    "确定性工具幂等 —— 多次调用结果一致"
+  ]
+}

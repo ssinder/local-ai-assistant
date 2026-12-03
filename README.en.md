@@ -30,7 +30,21 @@ private document work you have. No account, no cloud, no API key, and **zero byt
 - 🖥️ **Runs on an 8GB integrated-graphics laptop** — 2B model ≈ 1.28GB, measured 113 tok/s
 - 🔒 **Privacy as code invariants, not a slogan** — non-loopback endpoints rejected, network tools fail to load, local requests explicitly bypass system proxies
 - 🧩 **A new scenario = one YAML file** — declarative manifests, no core-code changes, no release needed
-- 🧪 **91-segment test chain, 3,200+ assertions, 235 Rust unit tests** — every guardrail is proven by constructing the input it should reject
+- 🧪 **93-segment test chain, 3,200+ assertions, 235 Rust unit tests** — every guardrail is proven by constructing the input it should reject
+
+> ★★ **The one thing that makes this different from every other local AI tool**: ★★
+> **The model doesn't control the flow — the flow controls the model.**
+>
+> The flow is fully determined at **compile time** (declared in the scenario's manifest);
+> the model only fills in the content of its own step.
+> → **The same input must produce byte-identical output every run** — and that promise is
+> **machine-verifiable** ([eval harness](docs/eval/README.md)).
+>
+> Why? The data makes it obvious: multi-turn tool-call reliability is **unpredictable**
+> (at the same 8B size, multi-turn scores range from 3.9% to 70.0%)
+> → **You cannot predict it by picking a bigger model** — and our users are people who
+> don't know which model to pick.
+> 📖 [Full rationale, including counter-evidence](docs/architecture.md)
 
 ---
 
@@ -130,15 +144,32 @@ Most "local AI" projects just swapped the API for localhost. Here's what makes t
 **The key constraint**: the model only fills a structured field at a **restricted node**. It **never decides
 what happens next**.
 
-> **Why?** Small models fail at protocol adherence *systematically*, not occasionally.
-> Measured: small models routinely write tool calls into the `content` field instead of native `tool_calls`,
-> leaving the parser with `null`. The same repo's research records BFCL V4 showing Qwen3-8B at just 41.8%
-> on multi-turn tool calls.
-> → **Letting a loop that fails every three steps drive the product means shipping a program that fails 58%
->   of the time.**
-> → Fixed flows pin each step's correctness inside the deterministic range of constrained decoding.
-
-Full rationale: [`docs/development-plan.md`](./docs/development-plan.md) §1.
+> **Why?** Not because small models are "too weak" — but because **multi-turn tool-call reliability is
+> unpredictable**.
+>
+> BFCL V4 (official leaderboard, updated 2026-04-12):
+>
+> | Model | Size | Single-turn AST | **Multi-turn** |
+> |---|---|---|---|
+> | Qwen3-1.7B | 1.7B | 82.9% | **11.0%** |
+> | Qwen3-4B | 4B | 87.9% | **22.1%** |
+> | Qwen3-8B | 8B | 87.6% | **41.8%** |
+> | Qwen3-14B | 14B | 84.9% | **34.8%** ← *lower than 8B* |
+> | Llama-3.1-8B | 8B | 84.0% | **11.1%** |
+> | Llama-3.3-70B | 70B | 88.0% | **21.5%** ← *lower than many small models* |
+> | xLAM-2-8b | 8B | 84.6% | **70.0%** ← *higher than 235B* |
+>
+> Single-turn accuracy rises only **7pp** from 1.7B to 235B, while multi-turn accuracy swings from
+> 3.9% to 70.0% at the *same* 8B size — driven by **training objective, not parameter count**.
+> → **You cannot predict multi-turn reliability by picking a bigger model.**
+> → And our users are people who don't know which model to pick.
+> → A system that "usually works but occasionally fails completely" is a disaster for them.
+>
+> **→ That's the real reason for fixed flows: not that the model is weak, but that its strength is
+> unpredictable.**
+>
+> 📖 [Full rationale, including counter-evidence and costs](docs/architecture.md) ·
+> [Eval harness: N runs must be byte-identical](docs/eval/README.md)
 
 ### ★ Reliability: every guardrail has evidence it actually blocks
 
@@ -272,7 +303,7 @@ See [`docs/scenario-authoring.md`](./docs/scenario-authoring.md) §8.
 
 ```bash
 cd app
-npm test              # full frontend test chain (91 segments)
+npm test              # full frontend test chain (93 segments)
 npm run typecheck     # real type checking (tsc --noEmit)
 
 cd src-tauri

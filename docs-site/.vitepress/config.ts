@@ -76,6 +76,8 @@ export default defineConfig({
             { text: '隐私与离线', link: '/guide/privacy' },
             { text: '硬件与模型档位', link: '/guide/tiers' },
             { text: '为什么这样设计', link: '/guide/design' },
+            { text: '架构：模型不控制流程', link: '/guide/architecture' },
+            { text: '评测台（确定性自证）', link: '/guide/eval' },
           ],
         },
         {
