@@ -1,0 +1,20 @@
+{
+  "name": "local-ai-assistant-docs",
+  "version": "1.0.0",
+  "description": "本地 AI 助手文档站",
+  "main": "index.js",
+  "scripts": {
+    "dev": "vitepress dev",
+    "build": "vitepress build",
+    "preview": "vitepress preview"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "vitepress": "^1.6.4",
+    "vue": "^3.5.47"
+  },
+  "private": true,
+  "type": "module"
+}

@@ -1,0 +1,88 @@
+# ★ 依赖自动更新
+#
+# ★ 为什么这个项目需要它：
+#   依赖升级是「安全债」和「维护债」的主要来源。
+#   但本项目有一条特殊约束：**Rust 最低版本是实测出来的**
+#   （1.90 —— tauri-utils 要求，报错信息完全看不出是版本问题）。
+#   → 所以 dependabot 提的 PR **不自动合并**，由 CI 的实测来判定。
+version: 2
+
+updates:
+  # ── npm 依赖（前端 + 构建链）───────────────────────────────
+  - package-ecosystem: npm
+    directory: /app
+    schedule:
+      interval: weekly
+      day: monday
+      time: "09:00"
+      timezone: Asia/Shanghai
+    open-pull-requests-limit: 5
+    labels:
+      - dependencies
+      - npm
+    commit-message:
+      prefix: "chore(deps): "
+    groups:
+      # 补丁版本单独成组 → PR 数量少，但每组都小、好 review
+      patch:
+        update-types:
+          - minor
+          - patch
+      # 次版本单独成组
+      minor:
+        update-types:
+          - minor
+      major:
+        update-types:
+          - major
+    # ★ 构建链的大版本变化需要人工判断（Vite / TypeScript 大版本会改行为）
+    ignore:
+      - dependency-name: "vite"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "typescript"
+        update-types: ["version-update:semver-major"]
+
+  # ── Rust 依赖 ────────────────────────────────────────────────
+  - package-ecosystem: cargo
+    directory: /app/src-tauri
+    schedule:
+      interval: weekly
+      day: monday
+      time: "09:00"
+      timezone: Asia/Shanghai
+    open-pull-requests-limit: 5
+    labels:
+      - dependencies
+      - rust
+    commit-message:
+      prefix: "chore(deps): "
+    groups:
+      cargo-patch:
+        update-types:
+          - patch
+      cargo-minor:
+        update-types:
+          - minor
+    # ★★ 大版本不自动提 —— Rust 的 semver 破坏性变更经常伴随
+    #    MSRV 提升，而本项目的 MSRV 是「实测降级出来」的（见 CONTRIBUTING）
+    ignore:
+      - update-types: ["version-update:semver-major"]
+
+  # ── GitHub Actions ───────────────────────────────────────────
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "09:00"
+      timezone: Asia/Shanghai
+    open-pull-requests-limit: 3
+    labels:
+      - dependencies
+      - ci
+    commit-message:
+      prefix: "chore(ci): "
+    groups:
+      actions:
+        patterns:
+          - "*"

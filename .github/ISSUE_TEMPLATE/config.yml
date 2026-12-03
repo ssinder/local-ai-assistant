@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 🪟 Windows 验收（20 分钟，不需要会编程）
+    url: https://github.com/ssinder/local-ai-assistant/blob/main/docs/windows-acceptance.md
+    about: 本项目核心主张「8GB 核显也能跑」目前只有公式外推。你有一台 Windows 电脑就能帮我们把它变成实测。

@@ -1,0 +1,20 @@
+# ★ 开源资助渠道配置
+#
+# ★ 为什么默认不开赞助：
+#   本项目的核心主张是「0 遥测、0 账号、0 云端」。
+#   商业模式与隐私主张一旦绑定，用户会开始怀疑「它是不是在拿我的数据换钱」。
+#   → 因此**默认不接赞助**，保持「代码 MIT、无任何数据流」的干净结构。
+#
+# ★ 什么时候会开：
+#   当出现「必须花钱才能维持」的成本（CI 机器时间、Release 签名证书、
+#   域名）时，会在这里登记，且**赞助方不会获得任何数据访问权**。
+#
+# ★ 目前没有赞助渠道 —— 如果你看到了这个文件并想支持，
+#   最有价值的方式是 [[贡献路线图上的一件事]](https://github.com/ssinder/local-ai-assistant/blob/main/.github/ROADMAP.md)：
+#   Windows 验收、加一个场景包、修一个文档错字 —— 这些对这个项目的作用，
+#   比钱更直接。
+
+# github: [ssinder]
+# open_collective: local-ai-assistant
+# ko_fi: ssinder
+# custom: ["https://github.com/sponsors/ssinder"]

@@ -182,6 +182,16 @@ app/.tmp-preview-dist/
 #   → 不入版本库：既避免泄漏本机路径，也让仓库只保留产品本身。
 .workbuddy/
 
+# ★ 文档站（第五十二轮加）的构建产物与缓存
+#   —— `docs-site/` 的**源码**要入库（.md + config.ts + package.json）
+#   —— 但构建产物不入库：
+#      · `.vitepress/dist`  —— 产物，Pages 部署时现构建
+#      · `.vitepress/cache` —— 构建缓存，纯本地加速用
+#   → ★ 理由同 `app/dist/`：产物入库会让仓库体积膨胀，
+#      而且每次改一行文档就要提交一堆哈希文件（review 时全是噪声）。
+docs-site/.vitepress/dist/
+docs-site/.vitepress/cache/
+
 # ★ 手动体验用的临时素材（第五十轮加）
 #   —— 应用打开时为了让用户能真的试，临时造的样例文件。
 #   → 不是产品的一部分（产品自带 `app/scenarios/_demo-invoice/` 做演示），

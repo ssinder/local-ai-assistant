@@ -2,10 +2,13 @@
 
 # 本地 AI 助手 · Local AI Assistant
 
-**把你的简历 / 论文 / 合同放在自己电脑上处理,数据一步都不出本机。**
+**把你的简历 / 论文 / 合同放在自己电脑上处理 —— 数据一步都不出本机。**
 
-[English](./README.en.md) · [下载](#快速开始) · [场景](#它能做什么) · [为什么不一样](#为什么它不一样) · [参与贡献](#参与)
+[English](./README.en.md) · [文档站](https://ssinder.github.io/local-ai-assistant/) · [下载](#快速开始) · [它能做什么](#它能做什么) · [为什么不一样](#为什么它不一样) · [参与](#参与)
 
+[![CI](https://github.com/ssinder/local-ai-assistant/actions/workflows/ci.yml/badge.svg)](https://github.com/ssinder/local-ai-assistant/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/ssinder/local-ai-assistant?label=Release&color=blue)](https://github.com/ssinder/local-ai-assistant/releases)
+[![Docs](https://img.shields.io/badge/文档站-在线-green)](https://ssinder.github.io/local-ai-assistant/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Platform](https://img.shields.io/badge/platform-macOS%20arm64%20%7C%20Windows-lightgrey.svg)](#平台支持)
 [![Offline](https://img.shields.io/badge/network-100%25%20local-green.svg)](#隐私与离线)
@@ -18,13 +21,13 @@
 
 ## 一句话
 
-一个**完全离线**的桌面 AI 助手:用你电脑上的本地小模型,处理最私人的那几类文档。
+一个**完全离线**的桌面 AI 助手：用你电脑上的本地小模型，处理最私人的那几类文档。
 没有账号、没有云端、没有 API Key、**没有一字节数据上传**。
 
-- 🖥️ **8GB 核显笔记本也跑得动** —— 2B 模型约 1.28GB,实测 113 tok/s
-- 🔒 **隐私不是口号,是三条代码不变量** —— 端点拒绝非回环、联网工具加载即失败、本地请求显式绕过系统代理
-- 🧩 **加一个场景 = 写一个 YAML** —— 声明式 manifest,不改核心代码、不用发版
-- 🧪 **3000+ 断言 + 90 个测试文件** —— 每道护栏都有「构造它该拦的输入,看它拦不拦」的反向验证
+- 🖥️ **8GB 核显笔记本也跑得动** —— 2B 模型约 1.28GB，作者机器实测 113 tok/s
+- 🔒 **隐私不是口号，是三条代码不变量** —— 端点拒绝非回环、联网工具加载即失败、本地请求显式绕过系统代理
+- 🧩 **加一个场景 = 写一个 YAML** —— 声明式 manifest，不改核心代码、不用发版
+- 🧪 **87 段测试链 + 3257 处断言 + 213 个 Rust 单测** —— 每道护栏都有「构造它该拦的输入，看它拦不拦」的反向验证
 
 > **English version: [README.en.md](./README.en.md)**
 
@@ -34,70 +37,61 @@
 
 ![演示 GIF：检测配置 → 选场景 → 说出需求 → 拿到结果](./screenshots/demo.gif)
 
-> 这段演示走的是**产品的真实渲染路径**(同一套代码 + 真实场景声明)。
-> 界面、布局、文案都是真的;顶部横幅标注的「模拟数据」是真的 —— **我们不会用假数据冒充真实模型输出**。
-
-<details>
-<summary>完整界面(点开看)</summary>
-
-![主界面](./docs/screenshots/preview.png)
-
-</details>
+> 这段演示走的是**产品的真实渲染路径**（同一套代码 + 真实场景声明）。
+> 界面、布局、文案都是真的；顶部横幅标注的「模拟数据」是真的 —— **我们不会用假数据冒充真实模型输出**。
 
 ---
 
 ## 它能做什么
 
-10 个真实场景,覆盖「私人的、需要留底的」那类文档工作。
+10 个真实场景，覆盖「私人的、需要留底的」那类文档工作。
 
 | 场景 | 输入 | 输出 |
 |---|---|---|
 | **改简历** | `.txt` `.md` `.docx` `.pdf` + 目标岗位 | 改写后的结构化简历 + 逐步进度 |
 | **润论文** | `.txt` `.md` `.docx` `.pdf` | 润色稿 + **逐段改动报告** + **保留原格式的 Word 回写稿** |
-| **审合同** | `.txt` `.md` `.docx` `.pdf` | 风险点 / 严重程度 / 依据原文 / 谈判建议(界面内直接速览) |
+| **审合同** | `.txt` `.md` `.docx` `.pdf` | 风险点 / 严重程度 / 依据原文 / 谈判建议 |
 | **翻译** | `.txt` `.md` `.docx` `.pdf` + 目标语言 | 逐段译文 + **原文对照表** |
-| **分析表格** | `.csv` | **精确统计**(程序算的,不是模型口算的) |
-| **长文摘要** | txt/md/Word/PDF | 先分块读完,再**分级合并**成连贯概要 |
-| **会议纪要** | 转写文本 | 议题 / **行动项(谁·做什么·什么时候)** / 待确认 |
-| **邮件润色** | 直接在框里写 | 只改表达,称呼与落款原样保留 |
+| **分析表格** | `.csv` | **精确统计**（程序算的，不是模型口算的） |
+| **长文摘要** | txt/md/Word/PDF | 先分块读完，再**分级合并**成连贯概要 |
+| **会议纪要** | 转写文本 | 议题 / **行动项（谁·做什么·什么时候）** / 待确认 |
+| **邮件润色** | 直接在框里写 | 只改表达，称呼与落款原样保留 |
 | **票据录入** | **多个** CSV/txt/Word/PDF | 每张金额精确读出 + 按科目汇总成一张表 |
 | **看代码** | `.py` `.js` `.ts` `.go` `.java` … | 按函数/模块逐块解释 + 要点清单 |
 
 ### ★ 三个真正拉开差距的细节
 
-**1. 数字是程序算的,不是模型说的**
+**1. 数字是程序算的，不是模型说的**
 
 票据金额、表格求和、平均值、极值 —— 全部由**确定性代码**计算。
-识别不出的票会单独列出来让你核对,**不会偷偷按 0 记进去**(那会让汇总看起来对、实际少了一张)。
+识别不出的票会单独列出来让你核对，**不会偷偷按 0 记进去**（那会让汇总看起来对、实际少了一张）。
 合同里的付款周期、违约金比例、竞业年限同理 —— **规则命中项模型无权改写**。
 
-> 这不是「锦上添花」,这是**可信度的来源**:同样的合同两次跑,结论必须一样。
+> 这不是「锦上添花」，这是**可信度的来源**：同样的合同两次跑，结论必须一样。
 
 **2. Word 回写稿保留全部格式**
 
-论文场景输入 `.docx` 时,会额外产出一份回写稿:只替换正文段落的文字,
+论文场景输入 `.docx` 时，会额外产出一份回写稿：只替换正文段落的文字，
 样式、编号、页眉页脚、图片、参考文献域**全部保留** —— 不用再手动把润色稿贴回 Word。
 
-**3. 说不准的时候,它不会乱猜**
+**3. 说不准的时候，它不会乱猜**
 
-上方输入框可以直接说「帮我改简历」「解释一下这个函数」,系统会把你带到对应功能。
-**说不准时列出最接近的几个让你点**,而不是随便选一个。
+上方输入框可以直接说「帮我改简历」「解释一下这个函数」，系统会把你带到对应功能。
+**说不准时列出最接近的几个让你点**，而不是随便选一个。
 
-跑完还能接着说 ——「再改一下第二段」,**只重跑那一段**,其余保持原样。
+跑完还能接着说 ——「再改一下第二段」，**只重跑那一段**，其余保持原样。
 
-### ★ 通用处理:兜底,不是噱头
+### ★ 通用处理：兜底，不是噱头
 
-如果你的需求**上面 10 个场景都不覆盖**,输入框下方会多出一个「**通用处理**」选项 ——
+如果你的需求**上面 10 个场景都不覆盖**，输入框下方会多出一个「**通用处理**」选项 ——
 让模型自己在**受限的工具集**里决定读哪个文件、怎么整理。
-
-**它和上面 10 个场景的差别是刻意的**:
 
 | | 垂直场景 | 通用处理 |
 |---|---|---|
 | 流程 | 编译期就完全确定 | 模型自主决定下一步 |
-| 自由度 | 无 | **按你的设备档位给**:0.8B 不开 / 2B 单步 / 4B 三步 |
+| 自由度 | 无 | **按你的设备档位给**：0.8B 不开 / 2B 单步 / 4B 三步 |
 | 工具 | 场景专属工具 | 只有「读文件 / 写文件」两个平台工具 |
-| 权限 | Rust 授权检查 | **同一套 Rust 授权检查**(绕不过) |
+| 权限 | Rust 授权检查 | **同一套 Rust 授权检查**（绕不过） |
 
 > 垂直场景永远优先 —— 它们更可靠、产出更结构化。通用处理只在你明确选了它时才走。
 
@@ -105,7 +99,7 @@
 
 - ❌ **不上传**任何文档内容、文件路径或模型输出
 - ❌ **不承诺**在 8GB 机器上跑 70B —— 只推荐这台机器真正跑得动的档位
-- ❌ **PDF 必须是「能选中复制文字」的那种** —— 扫描件和设计软件导出的矢量图读不出文字,遇到会**明确告诉你**而不是给你一份空结果
+- ❌ **PDF 必须是「能选中复制文字」的那种** —— 扫描件和设计软件导出的矢量图读不出文字，遇到会**明确告诉你**而不是给你一份空结果
 
 ---
 
@@ -142,7 +136,7 @@
 > → **让一个每三步出错一次的多轮循环控制产品,等于让一个失败率 58% 的程序在跑。**
 > → 固定流程把每一步的正确率锁定在约束解码的确定范围内。
 
-详见 [`docs/development-plan.md`](./docs/development-plan.md) §1。
+详见 [docs/development-plan.md](./docs/development-plan.md) §1。
 
 ### ★ 可靠性:每一条护栏都有「它真的拦得住」的证据
 
@@ -168,7 +162,7 @@
 tail -3 ~/Library/Application\ Support/com.localai.assistant/usage/records.jsonl
 ```
 
-应该只看到 `scenarioId` / `tokens` / `latencyMs`。详见 [`docs/testing-guide.md`](./docs/testing-guide.md) §6。
+应该只看到 `scenarioId` / `tokens` / `latencyMs`。详见 [docs/testing-guide.md](./docs/testing-guide.md) §6。
 
 ---
 
@@ -176,7 +170,7 @@ tail -3 ~/Library/Application\ Support/com.localai.assistant/usage/records.jsonl
 
 ### 方式 A:桌面应用(推荐)
 
-1. 下载对应平台的安装包(见下表)
+1. 从 [Releases](https://github.com/ssinder/local-ai-assistant/releases) 下载对应平台的安装包
 2. 打开 → 点「**检测我的电脑并自动配置**」
 3. 选一个放模型的文件夹 → 点「**一键下载推荐模型**」(约 1.28GB,带 SHA-256 校验与断点续传)
 4. 点「开始使用」→ 选场景、填输入
@@ -196,7 +190,7 @@ python3 scripts/fetch_model.py Qwen/Qwen3.5-2B-GGUF qwen3.5-2b-q4km.gguf ./model
 cd app && npm install && npm run tauri dev
 ```
 
-完整流程与验收清单见 [`docs/testing-guide.md`](./docs/testing-guide.md)。
+> 需要 **Node.js 22.6+**。完整流程与验收清单见 [docs/testing-guide.md](./docs/testing-guide.md)。
 
 ### 最低配置
 
@@ -209,7 +203,17 @@ cd app && npm install && npm run tauri dev
 - **速度口径**:作者机器(Apple Silicon M4 Pro / 24GB / Metal GPU)实测 0.8B ≈ 180 tok/s、2B ≈ **113 tok/s**、4B ≈ 56 tok/s,首 token 延迟 ≈ 24ms。
   → 8GB **Windows** 核显笔记本跑 2B 的 17–27 tok/s 是**【外推】**,不是实测。产品界面只显示档位名 + 区间。
 - 「下载体积」≠「运行内存」:4B 模型磁盘 2.74GB,常驻内存约 3.5GB。
-- 完整口径与逐条标注见 [`docs/benchmarks-summary.md`](./docs/benchmarks-summary.md) §3。
+- 完整口径与逐条标注见 [docs/benchmarks-summary.md](./docs/benchmarks-summary.md) §3。
+
+### ★ 一分钟自证
+
+不确定这台机器跑不跑得动？跑这一条:
+
+```bash
+python3 scripts/diagnose.py --markdown
+```
+
+它**只采集数值与版本号**,不含路径、不含文件内容 —— 可以放心贴进公开 issue。
 
 ---
 
@@ -228,7 +232,7 @@ cd app && npm install && npm run tauri dev
 **你有一台 Windows 电脑就能帮忙,约 20 分钟,不需要会编程**:
 
 ```bash
-git clone <仓库地址> && cd <仓库目录>
+git clone https://github.com/ssinder/local-ai-assistant.git && cd local-ai-assistant
 python scripts/diagnose.py          # 诊断环境
 ```
 
@@ -267,17 +271,26 @@ expect:
 
 ```bash
 cd app
-npm test              # 全量前端测试链(67 段)
+npm test              # 全量前端测试链(87 段)
 npm run typecheck     # 真实类型检查(tsc --noEmit)
 
 cd src-tauri
 export PATH="$HOME/.cargo/bin:$PATH"
-cargo test --lib      # 全量 Rust 单测
+cargo test --lib      # 全量 Rust 单测(213 项)
 ```
 
 **测试纪律:测试通过 ≠ 构建通过 ≠ 产品能跑**,三个层次分别验。
 
-真机 e2e 需要引擎在跑(**必须带 `--reasoning off`**),见 [`docs/testing-guide.md`](./docs/testing-guide.md) §2.3。
+文档站:
+
+```bash
+cd docs-site
+npm install
+npm run dev           # 本地预览
+npm run build         # 构建静态站点
+```
+
+真机 e2e 需要引擎在跑(**必须带 `--reasoning off`**),见 [`docs/testing-guide.md`](docs/testing-guide.md) §2.3。
 
 ---
 
@@ -285,6 +298,8 @@ cargo test --lib      # 全量 Rust 单测
 
 | 文档 | 内容 |
 |---|---|
+| **[📖 文档站](https://ssinder.github.io/local-ai-assistant/)** | **在线浏览 + 搜索** —— 从这里开始 |
+| [`docs/README.md`](./docs/README.md) | **文档索引** —— 按「你想干什么」组织 |
 | [`docs/windows-acceptance.md`](./docs/windows-acceptance.md) | **Windows 验收清单** —— 20 分钟帮我们补最关键的一块 |
 | [`docs/development-plan.md`](./docs/development-plan.md) | 设计决策与实测(49 轮迭代的一手记录) |
 | [`docs/testing-guide.md`](./docs/testing-guide.md) | 怎么当用户用一遍 / 怎么跑测试 / **怎么可视化验证界面** / 常见问题 |
@@ -295,6 +310,7 @@ cargo test --lib      # 全量 Rust 单测
 | [`research/`](./research/) | 架构、模型选型、竞品调研(含深度调研) |
 | [`CONTRIBUTING.md`](./CONTRIBUTING.md) | 怎么贡献 |
 | [`CHANGELOG.md`](./CHANGELOG.md) | 变更记录 |
+| [`.github/ROADMAP.md`](./.github/ROADMAP.md) | **路线图** —— 现在能做什么,接下来会做什么 |
 
 ---
 
@@ -302,12 +318,15 @@ cargo test --lib      # 全量 Rust 单测
 
 这个项目的规矩是:**先证明它真的能跑,再谈它应该长什么样。**
 
+- 🪟 **Windows 验收** —— 约 20 分钟,不需要会编程,但能把最大的空白变成实测
 - 🐛 **发现问题** —— 尤其 Windows 真机行为,那是最缺的数据
 - 🎨 **改进界面** —— 「文案难懂」「布局错乱」不会让任何断言变红,需要人眼
 - 📦 **加场景包** —— 写一个 YAML + 一个 schema,契约套件自动验证
 - 📖 **翻译** —— 界面目前是中文,英文版在推进
 
-见 [`CONTRIBUTING.md`](./CONTRIBUTING.md)。
+见 [`CONTRIBUTING.md`](./CONTRIBUTING.md) ·
+[社区行为准则](./.github/CODE_OF_CONDUCT.md) ·
+[项目治理](./.github/GOVERNANCE.md)。
 
 ---
 

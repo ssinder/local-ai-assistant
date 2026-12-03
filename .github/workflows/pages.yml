@@ -1,0 +1,105 @@
+name: 文档站（GitHub Pages）
+
+# ★★★ 文档站部署 ★★★
+#
+# ═══════════════════════════════════════════════════════════════════
+# 【为什么单独一个 workflow，而不是放在 CI 里】
+# ═══════════════════════════════════════════════════════════════════
+#
+# ★ 理由与 release.yml 同源 —— **分开才能让失败信息直白**：
+#   · CI 挂了 → 「测试红了」
+#   · Pages 挂了 → 「文档站没部署上去」
+#   混在一起 → 几十段测试输出里夹一句 Pages 失败，谁都看不出来。
+#
+# ★ 触发时机：
+#   · push 到 main 且**只有 docs-site/ 变了** → 部署
+#   · 手动触发（workflow_dispatch）
+#   → ★ 刻意**不在每次 push 都部署**：文档站构建要装 vitepress（约 1 分钟）
+#     → 每次都跑会拖慢 CI、浪费 runner 时间
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'docs-site/**'
+      - '.github/workflows/pages.yml'
+  # ★ 手动重跑 —— Pages 部署失败时用它
+  workflow_dispatch:
+
+# ★★★ 权限：Pages 部署需要 write 权限 ★★★
+#
+# ★ 这是**最小权限**：只需要 pages + id-token
+#   → 不给 contents: write（不需要推代码到 gh-pages 分支）
+#   → ★ 理由见记忆里的铁律：「守卫不许越权」—— 同一个道理，
+#     CI 的权限也应该最小化，不是「反正给了也没事」
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+# ★★★ 并发控制：同一时间只跑一个部署 ★★★
+#
+# ★★★ 为什么必须加：
+#   GitHub Pages 官方示例里的 `concurrency` 不是可选的装饰 ——
+#   **并发部署会互相覆盖**，导致 Pages 内容是两次构建的混合体。
+#   → 表现：本地构建好的内容上线后不一样，且**没有任何报错**
+#   → 这正是「静默失效比报错危险」的典型
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: 构建文档站
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # ★ Node 22 —— 与前端测试链保持一致（避免版本差异）
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: docs-site/package-lock.json
+
+      - name: 安装文档站依赖
+        working-directory: docs-site
+        run: npm ci
+
+      # ★★★ 构建前先跑守卫 ★★★
+      #
+      # ★ 为什么构建前要跑，而不是只靠 CI：
+      #   文档站的守卫能抓到**构建期**才发现不了的问题
+      #   （比如 mustache 冲突、导航死链）
+      #   → 但如果只在 CI 里跑，**本地**也能构建出坏页面
+      #   → 在这里跑 = 坏页面**根本不会被部署**
+      - name: 文档站守卫（链接 + mustache 冲突）
+        working-directory: app
+        run: |
+          node --experimental-strip-types ../scripts/test_docs_site.ts
+          node --experimental-strip-types ../scripts/test_docs_mustache.ts
+
+      - name: 构建
+        working-directory: docs-site
+        run: npm run build
+
+      # ★★ 上传产物 ★★
+      #
+      # ★★★ 注意 `path` 的值：VitePress 默认输出到 `.vitepress/dist`
+      #   → **不是** `dist`！写错 → 上传的是空目录 → Pages 404
+      - name: 上传 Pages 产物
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: docs-site/.vitepress/dist
+
+  deploy:
+    name: 部署到 GitHub Pages
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: 部署
+        id: deployment
+        uses: actions/deploy-pages@v4

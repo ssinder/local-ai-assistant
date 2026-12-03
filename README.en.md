@@ -7,8 +7,11 @@
 A fully **offline** desktop AI assistant. Small models running locally, doing the document work you never want to upload.
 No account. No cloud. No API key. **No telemetry.**
 
-[中文](./README.md) · [Install](#quick-start) · [Scenarios](#what-it-does) · [Why it's different](#why-its-different) · [Contribute](#contribute)
+[中文](./README.md) · [Docs](https://ssinder.github.io/local-ai-assistant/) · [Install](#quick-start) · [Scenarios](#what-it-does) · [Why it's different](#why-its-different) · [Contribute](#contribute)
 
+[![CI](https://github.com/ssinder/local-ai-assistant/actions/workflows/ci.yml/badge.svg)](https://github.com/ssinder/local-ai-assistant/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/ssinder/local-ai-assistant?label=Release&color=blue)](https://github.com/ssinder/local-ai-assistant/releases)
+[![Docs](https://img.shields.io/badge/docs-online-green)](https://ssinder.github.io/local-ai-assistant/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Platform](https://img.shields.io/badge/platform-macOS%20arm64%20%7C%20Windows-lightgrey.svg)](#platform-support)
 [![Offline](https://img.shields.io/badge/network-100%25%20local-green.svg)](#privacy--offline)
@@ -27,7 +30,7 @@ private document work you have. No account, no cloud, no API key, and **zero byt
 - 🖥️ **Runs on an 8GB integrated-graphics laptop** — 2B model ≈ 1.28GB, measured 113 tok/s
 - 🔒 **Privacy as code invariants, not a slogan** — non-loopback endpoints rejected, network tools fail to load, local requests explicitly bypass system proxies
 - 🧩 **A new scenario = one YAML file** — declarative manifests, no core-code changes, no release needed
-- 🧪 **3,000+ assertions across 90 test files** — every guardrail is proven by constructing the input it should reject
+- 🧪 **87-segment test chain, 3,257 assertions, 213 Rust unit tests** — every guardrail is proven by constructing the input it should reject
 
 ---
 
@@ -269,7 +272,7 @@ See [`docs/scenario-authoring.md`](./docs/scenario-authoring.md) §8.
 
 ```bash
 cd app
-npm test              # full frontend test chain (67 segments)
+npm test              # full frontend test chain (87 segments)
 npm run typecheck     # real type checking (tsc --noEmit)
 
 cd src-tauri
