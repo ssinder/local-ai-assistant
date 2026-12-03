@@ -137,42 +137,56 @@ check(
   `★ README 里的段数与 app/package.json 的实际值不符 → 读者会怀疑其他数字`,
 )
 
-// ★★ 判据 2：断言数
-//
-// ★★★ 关于「允许取整」的语义（这里原来有个 bug，本轮修掉）★★★
+// ★★★ 关于「允许取整 / 下界」的语义（本轮修过 bug）★★★
 //
 //   原实现：`n === assertionCount || Math.floor(assertionCount / 10) === n || ...`
 //   → 真实值 3275 时，`Math.floor(3275/10)` = **327**
 //   → 所以它只接受「327+」这种写法，**不接受「3270」**（明明是合理的向下取整）
 //   → 判据名不副实：写的是「向下取整到十位」，实际做的是「除以十」
 //
-// ★★ 正确语义：**n 必须是 assertionCount 向下取整到 10 或 100 的结果**。
-//   → 3275 → 3270（十位）/ 3200（百位）都合法
-//   → 3275 → 3300（向上）不合法（夸大了）
-//   → 3275 → 3000 不合法（差太远）
+// ★★ 正确语义：
+//   ① **带 `+` 的写法 = 下界** → 只要真实值 ≥ 它就算对
+//      → 「3200+ 处断言」在真实值 3324 时仍然成立
+//      → 而且**永远不会过期** —— 断言数只增不减，下界不会说谎
+//   ② **不带 `+` 的写法 = 精确值或向下取整**
+//      → 「3270 处断言」在真实值 3275 时成立（向下取整到十位）
+//      → 「3300 处断言」不成立（向上取整 = 夸大）
 const isRoundedDown = (n: number, real: number): boolean => {
-  if (!Number.isFinite(n) || n <= 0 || n > real) return false
+  if (!Number.isFinite(n) || n <= 0) return false
   if (n === real) return true
   // 向下取整到十位或百位
   return Math.floor(real / 10) * 10 === n || Math.floor(real / 100) * 100 === n
 }
 
+/**
+ * 解析 README 里的断言数（中英文都支持）
+ * @returns 数字；带 `+` 时第二个返回值为 true（表示这是下界写法）
+ */
+function parseAssertionCount(src: string): { n: number; isLowerBound: boolean } | null {
+  // ★ 中英文两种写法都要认：
+  //   中文：「3200+ 处断言」「3324 处断言」
+  //   英文：「3,200+ assertions」「3,324 assertions」
+  const m = src.match(/([\d,]+)\s*(\+?)\s*(?:处断言|断言|assertions?)/)
+  if (!m) return null
+  const n = Number(m[1]!.replace(/[,+]/g, ''))
+  if (!Number.isFinite(n)) return null
+  return { n, isLowerBound: m[2] === '+' }
+}
+
 check(
   `README 写了正确的断言数（${assertionCount}）`,
   // ★★★ 支持三种写法（这三种都是诚实的）：
-  //   ① 精确：「3273 处断言」
-  //   ② 向下取整：「3270 处断言」
+  //   ① 精确：「3324 处断言」
+  //   ② 向下取整：「3320 处断言」
   //   ③ 带 + 的保守下界：「3200+ 处断言」—— **推荐写法**
   //      → 因为断言数会被「守卫自己新增断言」持续推高，
   //        精确写法必然反复过期 → 逼着人不停改 README → 最后干脆不改守卫。
   //      → 写成下界则**永远不会过期**，且不说谎。
   (() => {
-    const m = readme.match(/([\d,]+)\s*\+?\s*处断言/)
-    if (!m) return false
-    const raw = m[1]!.replace(/[,+]/g, '')
-    const n = Number(raw)
-    if (!Number.isFinite(n)) return false
-    return isRoundedDown(n, assertionCount)
+    const parsed = parseAssertionCount(readme)
+    if (!parsed) return false
+    if (parsed.isLowerBound) return parsed.n <= assertionCount
+    return isRoundedDown(parsed.n, assertionCount)
   })(),
   `真实值 ${assertionCount} → README 里的断言数与真实值不符`,
 )
@@ -241,13 +255,12 @@ const staleSegmentNumbers = (src: string): number[] => {
 
 check(
   `英文 README 写了正确的断言数（${assertionCount}）`,
-  readmeEn.includes(String(assertionCount)) ||
-    (() => {
-      const m = readmeEn.match(/([\d,]+)\s*\+?\s*assertions/)
-      if (!m) return false
-      const n = Number(m[1]!.replace(/[,+]/g, ''))
-      return isRoundedDown(n, assertionCount)
-    })(),
+  (() => {
+    const parsed = parseAssertionCount(readmeEn)
+    if (!parsed) return false
+    if (parsed.isLowerBound) return parsed.n <= assertionCount
+    return isRoundedDown(parsed.n, assertionCount)
+  })(),
   `★ 真实值 ${assertionCount}`,
 )
 
@@ -332,6 +345,9 @@ check(
 
 console.log('\n§5 取整语义自检')
 
+// ★★ 下界语义（新增）：带 `+` 的写法只要求「真实值 ≥ 写的数」
+const isLowerBoundOk = (n: number, real: number): boolean => n > 0 && n <= real
+
 check('取整：精确值合法', isRoundedDown(3275, 3275))
 check('取整：向下取整到十位合法', isRoundedDown(3270, 3275))
 check('取整：向下取整到百位合法', isRoundedDown(3200, 3275))
@@ -346,6 +362,18 @@ check('取整：0 与负数非法', !isRoundedDown(0, 3275) && !isRoundedDown(-1
 check(
   '取整：NaN 非法',
   !isRoundedDown(Number.NaN, 3275),
+)
+
+// ★★★ 下界语义自检 —— 这条判据是本轮新增的，必须自己也被验一遍 ★★★
+//   → 「3200+」在真实值涨到 3400 时仍应成立（永不过期）
+//   → 但「3400+」在真实值 3324 时不成立（夸大）
+check('下界：真实值高于下界时合法', isLowerBoundOk(3200, 3324))
+check('下界：真实值等于下界时合法', isLowerBoundOk(3200, 3200))
+check('下界：下界高于真实值时非法', !isLowerBoundOk(3400, 3324))
+check('下界：0 与负数非法', !isLowerBoundOk(0, 3324) && !isLowerBoundOk(-1, 3324))
+check(
+  '下界：NaN 非法',
+  !isLowerBoundOk(Number.NaN, 3324),
 )
 
 console.log(`\n${asserter.summary()}`)

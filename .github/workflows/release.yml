@@ -171,6 +171,50 @@ jobs:
         working-directory: app
         run: npx tauri build ${{ matrix.args }}
 
+      # ★★★ MCP stdio server（第五十三轮新增）★★★
+      #
+      #   ★ 为什么单独构建：
+      #     `npx tauri build` 只产桌面应用 —— MCP server 是**独立可执行文件**，
+      #     需要 `cargo build --bin mcp-server --release`。
+      #
+      #   ★ 为什么必须随 Release 发：
+      #     MCP 的部署模型是「客户端拉起 server 子进程」→ 用户得能拿到这个二进制。
+      #     只在源码里的话，Claude Desktop 用户还得自己编译 Rust —— 门槛劝退。
+      #
+      #   ★ 命名规则：`mcp-server-<platform>-<arch>[.exe]`
+      #     → 去掉 target triple 里的点（Windows 不允许文件名含点）
+      - name: 构建 MCP stdio server
+        working-directory: app/src-tauri
+        run: cargo build --bin mcp-server --release ${{ matrix.args }}
+
+      - name: 收集 MCP server
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p mcp-out
+          BIN=$(find target -type f -name 'mcp-server' -perm -u+x | head -1)
+          if [ -z "$BIN" ]; then
+            echo "::error::找不到 mcp-server 二进制"
+            exit 1
+          fi
+          # ★ 平台/架构标签：与 release 的 matrix 一致
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            cp "$BIN" "mcp-out/mcp-server-windows-x86_64.exe"
+          elif [ "${{ matrix.args }}" = "--target aarch64-apple-darwin" ]; then
+            cp "$BIN" "mcp-out/mcp-server-macos-aarch64"
+          else
+            cp "$BIN" "mcp-out/mcp-server-macos-x86_64"
+          fi
+          ls -la mcp-out/
+
+      - name: 上传 MCP server
+        uses: actions/upload-artifact@v4
+        with:
+          name: mcp-${{ matrix.os }}-${{ matrix.args }}
+          path: mcp-out/
+          if-no-files-found: error
+          retention-days: 14
+
       - name: 收集产物
         uses: actions/upload-artifact@v4
         with:
@@ -272,6 +316,18 @@ jobs:
           echo "找到安装包：$COUNT 个"
           if [ "$COUNT" -eq 0 ]; then
             echo "::error::artifacts 里没有安装包 —— 检查 build job 的产物路径与 upload-artifact 配置"
+            exit 1
+          fi
+          # ★★ MCP server 断言（第五十三轮新增）★★★
+          #
+          #   ★ 为什么必须单独断言：
+          #     macOS 版的 mcp-server **没有扩展名** → 上面的 find 匹配不到它
+          #     → 「装了 MCP server 但没传上去」是**静默失效**
+          #     → 用户在 Claude Desktop 里配了却跑不起来，且看不到任何提示
+          MCP_COUNT=$(find artifacts -type f -name 'mcp-server*' | wc -l)
+          echo "找到 MCP server：$MCP_COUNT 个"
+          if [ "$MCP_COUNT" -eq 0 ]; then
+            echo "::error::artifacts 里没有 MCP server —— 检查 build job 的「收集 MCP server」步骤"
             exit 1
           fi
 

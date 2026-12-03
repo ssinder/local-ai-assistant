@@ -56,11 +56,66 @@ A2A（Agent2Agent）解决的是跨厂商 / 跨组织 agent 协作。单用户�
 
 ## 3. 分期建议
 
-| 阶段 | 内容 | 前置条件 |
+| 阶段 | 内容 | 前置条件 | 状态 |
+|---|---|---|---|
+| 阶段一 | 把现有的 `read_file` / `scan_dir` 封装成 stdio MCP server，内部验证 | P0 交付门面完成 | ✅ **已完成**（见 §3.1） |
+| 阶段二 | 支持连接**用户自己配置**的只读 MCP server（路径白名单 + 超时 + 输出上限） | `permission.rs` 扩展审计 | 计划中 |
+| 阶段三 | 写操作工具 + 显式审批 + 可回滚 | 场景市场隔离（`new Function` → QuickJS/Worker）完成 | 计划中 |
+
+### 3.1 阶段一实现记录（第五十三轮）
+
+**代码位置**
+
+| 文件 | 职责 |
+|---|---|
+| `app/src-tauri/src/mcp.rs` | MCP 协议层 + 4 个只读工具 + 22 个测试（含 8 条反向验证） |
+| `app/src-tauri/src/bin/mcp-server.rs` | 独立可执行文件入口（stdio 循环） |
+| `scripts/test_mcp_boundary.ts` | 边界守卫（32 项）—— 防止安全边界被悄悄改掉 |
+
+**暴露的工具（全部只读）**
+
+| 工具 | 作用 | 授权 |
 |---|---|---|
-| 阶段一 | 把现有的 `read_file` / `scan_dir` 封装成 stdio MCP server，内部验证 | P0 交付门面完成 |
-| 阶段二 | 支持连接**用户自己配置**的只读 MCP server（路径白名单 + 超时 + 输出上限） | `permission.rs` 扩展审计 |
-| 阶段三 | 写操作工具 + 显式审批 + 可回滚 | 场景市场隔离（`new Function` → QuickJS/Worker）完成 |
+| `read_file` | 读文本文件 | `perms.check()` + `permission::read_file()` |
+| `list_directory` | 列目录 | `perms.check()` |
+| `stat_file` | 看文件元信息 | `perms.check()` |
+| `search_files` | 按文件名片段递归查找（深度上限 8） | `perms.check()` |
+
+**关键设计决策**
+
+1. **协议 dual-era** —— MCP 有两代规范并存：
+   - Legacy（≤ `2025-11-25`）：`initialize` 握手 + `notifications/initialized`
+   - Modern（`2026-07-28`+）：每条请求在 `_meta` 里带协议版本，**无握手**
+   → 本实现**同时支持**：收到带 `_meta` 版本声明的请求按 modern 处理，
+   收到 `initialize` 按 legacy 处理，收到 `server/discover` 直接回 DiscoverResult。
+   → 只实现一代 = 一半客户端连不上。
+
+2. **授权默认最小** —— `mcp-server` **必须**显式 `--allow <目录>`，否则拒绝启动。
+   → 理由：MCP 客户端（第三方）可以随便调本 server 的工具。
+   → 若默认全盘可读，等于给所有 MCP 客户端发了全盘读权限。
+   → 与桌面应用的授权是**两套独立的**（进程隔离，刻意不共享）。
+
+3. **输出上限由服务端决定** —— 调用方可以要求 `maxChars: 10000000`，
+   但服务端硬上限 `ABSOLUTE_MAX_CHARS = 200_000`。
+   → 调用方不可信 → 资源上限不能由它定。
+
+4. **审计不记路径** —— `AuditEntry` 只有 `tool` / `ok` / `bytes` 三个字段。
+   → 与 `usage_log` 口径一致：路径本身会泄露身份。
+
+5. **符号链接按真实路径判定** —— 复用 `Permissions::is_granted` 的 canonicalize 逻辑。
+   → 词法路径在授权内、真实路径在授权外的情形会被拒（已配反向测试）。
+
+**验证状态**
+
+| 项 | 状态 |
+|---|---|
+| `cargo test --lib mcp::` | ✅ 22 项全绿（14 正向 + 8 反向验证） |
+| `scripts/test_mcp_boundary.ts` | ✅ 32 项全绿（含 3 条「假守卫探针」） |
+| 端到端 stdio 握手 | ✅ 已实测（initialize → tools/list → tools/call → 越权被拒） |
+| Claude Desktop 实机联调 | ⬜ **未做** —— 需要在真实客户端里跑一次（见 §5 第 1 条） |
+
+> ★ 越权请求的错误信息**不包含文件内容**，只说明「路径不在已授权的目录内」
+> 并列出已授权目录 —— 既可操作，又不回显机密。
 
 ---
 
@@ -76,7 +131,8 @@ A2A（Agent2Agent）解决的是跨厂商 / 跨组织 agent 协作。单用户�
 
 ## 5. 验证标准（真到实施时）
 
-1. 用 Claude Desktop 或 LM Studio 作为 MCP client 连上本项目的只读 server，完成一次文件读取
-2. 构造一个越权路径请求，确认被 Rust 能力层拒绝（不是被 MCP 层拒绝）
-3. 断网状态下全流程可用（MCP stdio 不走网络）
-4. 现有 29 组前端测试 + 162 项 Rust 测试零回归
+1. ⬜ 用 Claude Desktop 或 LM Studio 作为 MCP client 连上本项目的只读 server，完成一次文件读取
+2. ✅ 构造一个越权路径请求，确认被 Rust 能力层拒绝（不是被 MCP 层拒绝）
+   —— `reverse_unauthorized_dir_is_blocked_with_actionable_message` 已覆盖
+3. ✅ 断网状态下全流程可用（MCP stdio 不走网络）
+4. ✅ 现有前端测试链 + Rust 测试零回归

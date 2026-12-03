@@ -76,7 +76,7 @@ jobs:
         run: node --experimental-strip-types scripts/test_diagnose.ts
 
   rust:
-    name: Rust 测试（213 项）
+    name: Rust 测试（235 项）
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -136,17 +136,27 @@ jobs:
 
       # ★★★ 集成测试（tests/ 目录）—— 必须单独跑 ★★★
       #
-      #   ★ 症状（实测）：`cargo test --lib` **只跑 lib target**，
-      #     `tests/*.rs` 是**独立的 integration test binary** → 不会被执行。
-      #     → 而 README 声称的「213 个 Rust 单测」= src 190 + tests 23。
-      #     → **CI 实际只验了 190 个，23 个集成测试从未在 CI 跑过。**
-      #     → 其中 `invariant_test.rs` 守的是「选型排除理由的不变量」
-      #        （它在作者机器上失败过 → 修完一直没回归进 CI）。
+      #   ★ 背景：`tests/` 下有两类文件，**编译方式不同**：
+      #     · `real_device.rs` / `weak_device.rs`
+      #       → 用 `crate::hw::` 路径，为 `include!` 进 lib 设计
+      #         （lib.rs 里有 `#[path = "../tests/..."] #[cfg(test)] mod ...`）
+      #       → 作为独立 integration test **编译不过**（E0433: could not find `hw`）
+      #     · `invariant_test.rs`
+      #       → 用 `local_ai_assistant_lib::` 路径，为独立编译设计
+      #       → 只能通过 `cargo test --test invariant_test` 跑
       #
-      #   ★ 结论：**`--lib` 不是全部**。集成测试必须显式跑 `cargo test --tests`。
-      - name: Rust 集成测试（tests/ 目录：选型不变量 / 真机 / 弱机）
+      #   ★ 所以「一把梭跑所有集成测试」会**整体编译失败**（实测踩到）：
+      #     `error[E0433]: could not find `hw` in the crate root`
+      #   → 必须**逐个指定**能独立编译的那个。
+      #
+      #   ★ 为什么这值得单独跑：README 声称「213 个 Rust 单测」，
+      #   而 `cargo test --lib` 实际输出就是 213（已含 include! 的 22 个）。
+      #   → `invariant_test.rs` 守的是「选型排除理由的不变量」，
+      #     它在作者机器上失败过（措辞随档位变），修完**一直没回归进 CI**
+      #   → 不跑它 = 这条护栏在 CI 上是失效的。
+      - name: Rust 集成测试（invariant：选型理由措辞不变量）
         working-directory: app/src-tauri
-        run: cargo test --tests
+        run: cargo test --test invariant_test
 
   portability:
     name: 可移植性自检（无作者本机路径 / 硬编码代理）

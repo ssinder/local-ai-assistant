@@ -20,6 +20,7 @@ pub mod autopilot;
 pub mod commands;
 pub mod downloader;
 pub mod hw;
+pub mod mcp;
 pub mod permission;
 pub mod platform_probe;
 pub mod sidecar;

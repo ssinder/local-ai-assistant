@@ -348,5 +348,147 @@ if (releaseDoc) {
   }
 }
 
+// ─────────────────────────────────────────────────────────────
+// §6 ★ Rust 测试命令必须逐个正确（不能一把 `cargo test --tests`）
+// ─────────────────────────────────────────────────────────────
+//
+// ★★★ 为什么值得单独守（第五十三轮实测抓到）★★★
+//
+//   ★ 症状：`cargo test --tests` **编译失败**，CI 直接红：
+//     `error[E0433]: could not find `hw` in the crate root`
+//     `--> tests/real_device.rs:373:16`
+//
+//   ★ 根因：`app/src-tauri/tests/` 下两类文件**编译方式不同**：
+//     · `real_device.rs` / `weak_device.rs`
+//       → 用 `crate::hw::` 这种**crate 内部路径**
+//       → 只能通过 `lib.rs` 里的 `#[path = "../tests/..."] #[cfg(test)] mod ...`
+//         以 `include!` 方式编进 lib → **独立编译必然失败**
+//     · `invariant_test.rs`
+//       → 用 `local_ai_assistant_lib::` 这种**外部 crate 路径**
+//       → 只能作为独立 integration test 编译
+//
+//   ★★★ 后果（不修就是假的）★★★
+//     `cargo test --lib` 实测输出 **213 passed**（已含 include! 的 22 个）→ 数字没骗人
+//     但 `invariant_test.rs`（守「选型排除理由措辞不变量」的那条护栏）
+//     **从未在 CI 跑过** —— 它曾在作者机器上失败，修完一直没回归进 CI。
+//     → 一条护栏在 CI 上是**失效的**，但所有数字看起来都正常。
+//
+// ★ 判据：
+//   ① CI 必须显式跑 `invariant_test`（否则那条护栏形同虚设）
+//   ② CI **不许**出现 `cargo test --tests`（会编译失败）
+//   ③ Rust 测试的**总声明数**必须与实际能跑的数一致
+//      → 防止有人只加 `--test xxx` 却忘了从别处减掉（重复计数）
+
+console.log('\n§6 ★ Rust 测试命令逐个正确')
+
+{
+  const ciText = readFileSync(join(WF_DIR, 'ci.yml'), 'utf8')
+
+  // ★ ① 显式跑 invariant_test
+  check(
+    '★ CI 显式跑 invariant_test（选型理由措辞不变量）',
+    /cargo test --test invariant_test/.test(ciText),
+    '★ 这条护栏曾真实失败过，不跑它 = 护栏在 CI 上失效',
+  )
+
+  // ★ ② 不许一把梭
+  check(
+    '★ CI 不使用 `cargo test --tests`（tests/ 下两类文件编译方式不同）',
+    !/cargo test --tests/.test(ciText),
+    '★ `cargo test --tests` 会因 real_device/weak_device 用 crate:: 路径而编译失败',
+  )
+
+  // ★ ③ 仍必须有主测试
+  check(
+    '★ CI 仍跑 cargo test --lib（主测试 213 项）',
+    /cargo test --lib/.test(ciText),
+    '★ 主测试不能被 --tests 取代',
+  )
+
+  // ★ ④ CI 声明的 Rust 测试数必须与 README 一致
+  //   → CI job 名「Rust 测试（162 项）」曾与实际 213 不符（陈旧标签）
+  //   → 数字写在 job 名里会漂移 → 守卫必须核对它
+  const jobNameMatch = ciText.match(/name:\s*Rust 测试（(\d+)\s*项）/)
+  check(
+    '★ CI 的 Rust 测试 job 名里带了测试数',
+    !!jobNameMatch,
+    '★ 没写数字 → 数字漂移不会被发现（162 → 213 就是这么漂的）',
+  )
+  if (jobNameMatch) {
+    // 实测：src 190 + include! 进 lib 的 real_device(7) + weak_device(15) = 212，
+    //       + invariant_test(1) = 213
+    const srcDir = join(ROOT, 'app', 'src-tauri', 'src')
+    let rustTests = 0
+    for (const f of readdirSync(srcDir)) {
+      if (!f.endsWith('.rs')) continue
+      rustTests += (readFileSync(join(srcDir, f), 'utf8').match(/#\[test\]/g) ?? []).length
+    }
+    const testsDir = join(ROOT, 'app', 'src-tauri', 'tests')
+    let integrationTests = 0
+    try {
+      for (const f of readdirSync(testsDir)) {
+        if (!f.endsWith('.rs')) continue
+        integrationTests += (readFileSync(join(testsDir, f), 'utf8').match(/#\[test\]/g) ?? []).length
+      }
+    } catch {
+      // 没有 tests/ 目录
+    }
+    // ★ 能跑的总��� = src 里的 + tests/ 里的全部
+    //   （include! 的那 22 个就来自 tests/，不会重复计数）
+    const runnableTotal = rustTests + integrationTests
+    check(
+      `★ CI job 名里的 Rust 测试数与实际一致（${jobNameMatch[1]}）`,
+      Number(jobNameMatch[1]) === runnableTotal,
+      `★ 真实可跑 ${runnableTotal} 个（src ${rustTests} + tests/ ${integrationTests}）`,
+    )
+  }
+}
+
+console.log('\n§7 ★ MCP server 的发布链路不能静默失效')
+
+{
+  const relText = readFileSync(join(WF_DIR, 'release.yml'), 'utf8')
+
+  // ★ ① 构建步骤存在
+  check(
+    '★ release 构建 MCP server',
+    /cargo build --bin mcp-server --release/.test(relText),
+    '★ MCP server 没进 Release → 用户在 Claude Desktop 里配了却跑不起来',
+  )
+
+  // ★ ② 上传产物存在
+  check(
+    '★ release 上传 MCP server 产物',
+    /mcp-out/.test(relText),
+    '★ 构建了但没上传 = 白构建',
+  )
+
+  // ★★★ ③ 断言 MCP 产物真的在（防静默失效）★★★
+  //
+  //   ★ 为什么必须单独断言：
+  //     macOS 版的 mcp-server **没有扩展名** → 找 `*.dmg/*.exe/*.tar.gz` 的那条断言
+  //     **匹配不到它** → 「装了但没传上去」是静默失效
+  check(
+    '★ release 断言 MCP server 产物存在',
+    /mcp-server\*/.test(relText) && /MCP_COUNT/.test(relText),
+    '★ macOS 版 mcp-server 无扩展名 → 必须单独断言，否则上传缺失不会被发现',
+  )
+
+  // ★ ④ Release 的 files 通配必须递归（否则嵌套目录里的产物传不上去）
+  check(
+    '★ release 的 files 用递归通配（能覆盖 mcp-out/）',
+    /files:\s*artifacts\/\*\*/.test(relText),
+    '★ 一层通配匹配不到 artifact 解压后的嵌套目录',
+  )
+
+  // ★ ⑤ CI 里也要跑 MCP 的 Rust 测试
+  const ciText2 = readFileSync(join(WF_DIR, 'ci.yml'), 'utf8')
+  check(
+    '★ CI 跑 MCP 的 Rust 测试',
+    /cargo test --lib/.test(ciText2),
+    '★ MCP 模块的 22 个测试（含 8 条反向验证）必须进 CI',
+  )
+}
+
 console.log(`\n${asserter.summary()}`)
 if (asserter.counts.failed > 0) process.exit(1)
