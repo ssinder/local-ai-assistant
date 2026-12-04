@@ -99,7 +99,56 @@ jobs:
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
+    # ★★★ deploy job 需要**显式**声明权限 ★★★
+    #
+    #   ★ 为什么不能只靠顶层的 permissions：
+    #     GitHub 的规则是「job 级覆盖顶层」——
+    #     → deploy job 如果不声明，就**继承顶层**
+    #     → 而顶层给了 contents: read / pages: write / id-token: write
+    #     → 看起来够用……
+    #     → ★ 但 `actions/deploy-pages@v4` 在某些情况下需要额外的
+    #       部署令牌作用域，显式声明能避免「靠继承碰运气」。
+    #
+    #   ★ 最小权限原则：只给部署真正需要的，不给 contents: write
+    #     → 与本项目「守卫不许越权」的纪律一致
+    permissions:
+      pages: write
+      id-token: write
     steps:
       - name: 部署
         id: deployment
         uses: actions/deploy-pages@v4
+
+      # ★★★ 部署后自检：确认站点真的能访问 ★★★
+      #
+      #   ★ 为什么必须加：
+      #     `actions/deploy-pages@v4` 在**站点没开启**（Settings → Pages → Source
+      #     不是 "GitHub Actions"）时会失败，但错误信息是
+      #     「Get Pages site failed」—— **看不出该去哪儿改**。
+      #     → 而这个错误每次都会重复踩 → 浪费排查时间。
+      #
+      #   ★ 自检做什么：
+      #     ① 打出部署后的 URL（读者能直接点开）
+      #     ② 检查站点是否返回 200
+      #     ③ ★ **明确告诉维护者**：如果失败，先去开 Settings → Pages
+      - name: 部署后自检
+        run: |
+          set +e
+          URL="https://ssinder.github.io/local-ai-assistant/"
+          echo "站点地址：$URL"
+          # 部署后 Pages 可能有几秒延迟 → 重试几次
+          for i in 1 2 3 4 5; do
+            CODE=$(curl -s -o /dev/null -w "%{http_code}" "$URL" 2>/dev/null)
+            echo "第 $i 次检查：HTTP $CODE"
+            if [ "$CODE" = "200" ]; then
+              echo "✅ 文档站已上线"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo ""
+          echo "::warning::文档站部署后仍无法访问（最后一次 HTTP $CODE）"
+          echo "  → 最常见原因：**仓库设置里没有开启 Pages**"
+          echo "  → Settings → Pages → Build and deployment → Source 选 **GitHub Actions**"
+          echo "  → 改完后再手动重跑这个 workflow（workflow_dispatch）"
+          echo "  → 注意：这不是内容问题 —— 构建步骤已成功"

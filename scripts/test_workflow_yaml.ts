@@ -569,5 +569,63 @@ console.log('\n§8 ★ CI 失败必须可诊断')
   )
 }
 
+console.log('\n§9 ★ Pages 部署失败必须可诊断')
+
+{
+  const pagesText = readFileSync(join(WF_DIR, 'pages.yml'), 'utf8')
+
+  // ★★★ 判据 ①：deploy job 显式声明权限（不靠继承碰运气）★★★
+  //
+  // ★★ 只取 deploy job 自己的段落 ★★
+  //   → 不能匹配到文件末尾（那会把**顶层**的 permissions 也算进来）
+  //   → 顶层有 `contents: read`（构建要读代码），deploy 不需要
+  const deployMatch = pagesText.match(/\n  deploy:\n([\s\S]*)$/)
+  check('能定位到 deploy job', !!deployMatch)
+  if (deployMatch) {
+    const deployBody = deployMatch[1]!
+    // ★★★ 判据必须**排除注释行** ★★★
+    //   实测踩到：守卫写的注释里含「不给 contents: write」这句
+    //   → 正则把它当成实际配置 → 守卫误报自己
+    //   → 这是本项目一贯的教训：「判据要匹配语义，不是匹配文本」
+    const deployCode = deployBody
+      .split('\n')
+      .filter((l) => !l.trim().startsWith('#'))
+      .join('\n')
+
+    check(
+      '★ deploy job 显式声明权限',
+      /permissions:/.test(deployCode),
+      '★ job 级 permissions 会覆盖顶层 → 不显式声明就是「靠继承碰运气」',
+    )
+    check(
+      '★ deploy job 有 pages: write 与 id-token: write',
+      /pages:\s*write/.test(deployCode) && /id-token:\s*write/.test(deployCode),
+      '★ 缺一个都部署不了',
+    )
+    check(
+      '★ deploy job 没有越权给 contents: write',
+      !/contents:\s*write/.test(deployCode),
+      '★ 部署不需要改仓库内容 → 与「守卫不许越权」纪律一致',
+    )
+  }
+
+  // ★★★ 判据 ②：部署后自检（★ 实测踩到）★★★
+  //
+  //   实测：Pages 部署失败，报错是「Get Pages site failed」
+  //   → **看不出该去哪儿改**（实际是仓库设置里没开 Pages）
+  //   → 而仓库设置无法用代码修 → 每次都会重复踩 → 浪费排查时间
+  //   → 所以必须在 workflow 里**明确写出排查路径**
+  check(
+    '★ Pages 有部署后自检',
+    /部署后自检/.test(pagesText),
+    '★ 部署失败时看不出该去哪儿改 → 重复踩同一个坑',
+  )
+  check(
+    '★ Pages 自检里给出了「仓库设置里开启 Pages」的指引',
+    /Settings\s*→\s*Pages|Settings → Pages/.test(pagesText),
+    '★ 这是最常见的失败原因 → 必须写在 workflow 里而不是让人自己猜',
+  )
+}
+
 console.log(`\n${asserter.summary()}`)
 if (asserter.counts.failed > 0) process.exit(1)
