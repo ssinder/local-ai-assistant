@@ -550,6 +550,23 @@ console.log('\n§8 ★ CI 失败必须可诊断')
       '★ 诊断产物会被公开上传 → 不能带用户路径或文件内容',
     )
   }
+
+  // ★★★ 摘要步骤必须存在 ★★★
+  //
+  //   ★ 为什么只上传 artifact 不够：
+  //     artifact 与 Actions 日志都要**额外权限**才能下载
+  //     → 协作者（没有 admin 权限）看不到 → 失败依然不可诊断
+  //     → 而「job 摘要」是**打开 workflow 页面就能看到**的 → 权限门槛为零
+  check(
+    '★ CI 把诊断写进 job 摘要（无需额外权限即可查看）',
+    /GITHUB_STEP_SUMMARY/.test(ciText),
+    '★ 只上传 artifact 的话，没有 admin 权限的人依然看不到失败原因',
+  )
+  check(
+    '★ 摘要步骤用 if: always()（成功那次也要留档，供对比偶发失败）',
+    /if:\s*always\(\)[\s\S]{0,2000}?GITHUB_STEP_SUMMARY/.test(ciText),
+    '★ 只在失败时写摘要 → 偶发失败无法对比',
+  )
 }
 
 console.log(`\n${asserter.summary()}`)

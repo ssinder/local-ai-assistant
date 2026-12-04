@@ -93,6 +93,39 @@ jobs:
           # ★ 无论成败都上传
           echo "diagnostics collected"
 
+      # ★★★ 失败原因直接写进 job 摘要 ★★★
+      #
+      #   ★ 为什么要这一步（不只是上传 artifact）：
+      #     artifact 与 Actions 日志都需要**额外权限**才能下载
+      #     → 协作者（没有 admin 权限）看不到 → 失败依然不可诊断
+      #     → 而「job 摘要」是**打开 workflow 页面就能看到**的
+      #     → 所以把结论直接写进摘要，权限门槛为零。
+      #
+      #   ★ 只写「环境信息 + 测试链尾部」，不写用户路径与文件内容
+      - name: 写入诊断摘要（无需额外权限即可查看）
+        if: always()
+        working-directory: app
+        run: |
+          set +e
+          {
+            echo "### 🔍 诊断摘要"
+            echo ""
+            echo "| 项 | 值 |"
+            echo "|---|---|"
+            echo "| 平台 | ${{ matrix.os }} |"
+            echo "| Node | $(node --version 2>/dev/null) |"
+            echo "| npm | $(npm --version 2>/dev/null) |"
+            echo "| runner 架构 | $(uname -m) |"
+            echo "| commit | $(git rev-parse --short HEAD 2>/dev/null) |"
+            echo ""
+            echo "### 测试链尾部输出"
+            echo ""
+            echo '```'
+            # ★ 只取尾部 60 行 —— 足够看到「哪个守卫红了」，又不会淹没摘要
+            tail -60 ci-diagnostics/test-output.txt 2>/dev/null || echo "（无输出文件）"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: 上传测试诊断信息
         if: always()
         uses: actions/upload-artifact@v4
