@@ -246,20 +246,76 @@ def from_release(tag, backend=None, plat_override=None):
     tmp_archive = os.path.join(DEST, name)
 
     # curl 自己读 HTTPS_PROXY 环境变量；没有就把代理设置交给环境，不在此写死。
-    r = subprocess.run(
-        ["curl", "-L", "--fail", "-o", tmp_archive, url],
-        capture_output=True,
-        text=True,
-    )
-    if r.returncode != 0:
-        log(f"❌ 下载失败: {r.stderr[-500:]}")
+    #
+    # ★★★ 为什么需要重试 + HTTP/1.1 回退（实测踩到）★★★
+    #
+    #   ★ 症状：下载 llama.cpp 的 release 时报
+    #       `curl: (16) Error in the HTTP2 framing layer`
+    #     → 而且是**间歇性**的（同一个 URL 重试可能就成功）
+    #     → 在 CI 上表现为「构建失败」，但看不出是网络问题
+    #
+    #   ★ 根因：GitHub release 的 CDN 在 HTTP/2 下偶发分帧错误。
+    #     常见于大文件（40MB+）经过代理/隧道时。
+    #
+    #   ★★ 为什么这值得修：
+    #     这一步是 Release 构建的**前置**——失败即整个构建失败
+    #     → 用户看到「Release 没出来」，而真正原因只是网络抖动
+    #     → 而这一步是**每次构建都会跑**的 → 命中率不低
+    #
+    #   ★ 修法（按顺序试，从最可能成功到最保守）：
+    #     ① HTTP/2 + 重试 3 次（默认行为，可能只是瞬时抖动）
+    #     ② HTTP/1.1 + 重试 3 次（绕过 HTTP/2 分帧问题）
+    #     ③ 最后再报失败
+    attempts = [
+        # (额外参数, 说明)
+        ([], "HTTP/2（默认）"),
+        (["--http1.1"], "HTTP/1.1 回退"),
+    ]
+    r = None
+    for extra_args, label in attempts:
+        for attempt in range(1, 4):
+            cmd = [
+                "curl", "-L", "--fail",
+                # ★ 重试参数：网络错误与超时都重试
+                "--retry", "2",
+                "--retry-delay", "2",
+                "--connect-timeout", "30",
+                "--max-time", "600",
+                *extra_args,
+                "-o", tmp_archive, url,
+            ]
+            r = subprocess.run(cmd, capture_output=True, text=True)
+            if r.returncode == 0:
+                if attempt > 1 or extra_args:
+                    log(f"  ✓ 下载成功（{label}，第 {attempt} 次尝试）")
+                break
+            # ★ 非网络类错误（404 等）→ 不用重试
+            if "404" in r.stderr:
+                break
+            if attempt < 3:
+                log(f"  · {label} 第 {attempt} 次失败，重试…")
+        if r is not None and r.returncode == 0:
+            break
+        if "404" in (r.stderr if r else ""):
+            break
+        if extra_args == []:
+            log(f"  · {label} 全部失败，尝试 {attempts[1][1]}")
+
+    if r is None or r.returncode != 0:
+        log(f"❌ 下载失败: {(r.stderr if r else '未知错误')[-500:]}")
         # ★★★ 404 时的诊断提示（这是本次实测最有价值的部分）★★★
-        if "404" in r.stderr:
+        if r and "404" in r.stderr:
             log("")
             log("💡 404 通常意味着「产物文件名规则变了」。")
             log("   llama.cpp 的 release 产物名会随版本调整（例如压缩格式变化）。")
             log("   → 用下面的命令查看该 tag 的真实产物名，再对齐：")
             log(f'     gh release view {tag} --repo ggml-org/llama.cpp --json assets --jq \'.assets[].name\'')
+        elif r:
+            log("")
+            log("💡 这多半是**网络问题**（不是文件名问题）：")
+            log("   → 常见于大文件经代理/隧道时的 HTTP/2 分帧错误")
+            log("   → 本脚本已自动尝试 HTTP/2 与 HTTP/1.1 各 3 次")
+            log("   → 若仍失败，检查代理设置或稍后重试")
         return False
 
     # ★ 按扩展名选解压方式

@@ -648,5 +648,46 @@ console.log('\n§9 ★ Pages 部署失败必须可诊断')
   )
 }
 
+console.log('\n§10 ★ Release 构建失败必须可诊断')
+
+{
+  const relText = readFileSync(join(WF_DIR, 'release.yml'), 'utf8')
+
+  // ★ 运行时准备是最脆弱的一步（下载外部 40MB 产物）
+  check(
+    '★ Release 有运行时准备失败的诊断',
+    /运行时准备失败/.test(relText),
+    '★ 这一步依赖外部网络 → 间歇性失败是常态 → 必须可诊断',
+  )
+  check(
+    '★ Release 的诊断用注解（机器可读 + 无需 admin 权限）',
+    /::error/.test(relText),
+    '★ artifact / 日志都要额外权限 → 协作者看不到失败原因',
+  )
+  check(
+    '★ Release 诊断步骤用 if: failure()',
+    /if:\s*failure\(\)/.test(relText),
+    '★ 成功时不需要诊断信息',
+  )
+
+  // ★★ 运行时下载必须有重试（实测 HTTP/2 分帧错误）★★
+  const sidecar = readFileSync(join(ROOT, 'scripts', 'setup_sidecar_binaries.py'), 'utf8')
+  check(
+    '★ 运行时下载有重试（实测 HTTP/2 分帧错误是间歇性的）',
+    /--retry/.test(sidecar) && /attempt/.test(sidecar),
+    '★ 单次下载失败 → 整个 Release 构建失败 → 用户看不到「只是网络抖动」',
+  )
+  check(
+    '★ 运行时下载有 HTTP/1.1 回退',
+    /--http1\.1/.test(sidecar),
+    '★ GitHub release 的 CDN 在 HTTP/2 下偶发分帧错误 → 回退能绕开',
+  )
+  check(
+    '★ 运行时下载失败时区分「404 文件名变了」与「网络问题」',
+    /404/.test(sidecar) && /网络/.test(sidecar),
+    '★ 两者的处置完全不同 → 必须分开说',
+  )
+}
+
 console.log(`\n${asserter.summary()}`)
 if (asserter.counts.failed > 0) process.exit(1)

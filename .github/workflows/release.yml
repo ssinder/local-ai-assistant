@@ -163,6 +163,41 @@ jobs:
         working-directory: app
         run: python3 ../scripts/setup_sidecar_binaries.py --from-release b12038 --plat ${{ matrix.plat }}
 
+      # ★★★ 运行时准备失败 → 写进注解（机器可读 + 无需 admin）★★★
+      #
+      #   ★ 为什么这一步最需要诊断：
+      #     这一步要下载 ~40MB 的 llama.cpp release 产物
+      #     → **依赖外部网络** → 间歇性失败是常态
+      #     → 而它是构建的**前置**：失败即整个平台构建失败
+      #     → 用户看到「Release 没出来」，真正原因只是网络抖动
+      #
+      #   ★ 实测踩到：`curl: (16) Error in the HTTP2 framing layer`
+      #     → 已在 setup_sidecar_binaries.py 里加「HTTP/2 → HTTP/1.1 各重试 3 次」
+      #     → 但仍需知道**到底哪个平台、哪个 URL、报什么错**
+      - name: 运行时准备失败的诊断信息
+        if: failure()
+        working-directory: app
+        run: |
+          set +e
+          {
+            echo "### ⚠️ 运行时准备失败"
+            echo ""
+            echo "| 项 | 值 |"
+            echo "|---|---|"
+            echo "| 平台 | ${{ matrix.plat }} |"
+            echo "| runner | ${{ matrix.os }} |"
+            echo "| 目标 tag | b12038 |"
+            echo ""
+            echo "**最常见原因**：llama.cpp release 产物下载失败（网络/CDN 抖动）。"
+            echo "脚本已自动尝试 HTTP/2 与 HTTP/1.1 各 3 次。"
+            echo ""
+            echo "排查："
+            echo "- 直接访问产物 URL 看是否可达"
+            echo "- 若是 404 → 产物命名规则变了（用 gh release view 看真实名字）"
+            echo "- 若是 502/超时 → 纯网络问题，重跑即可"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::error title=运行时准备失败（平台 ${{ matrix.plat }}）::llama.cpp b12038 产物下载或校验失败。通常是网络抖动（已自动重试 6 次）；若是 404 则产物命名规则已变，需对齐 archive_name_for()。详情见 job 摘要。"
+
       - name: 校验运行时二进制齐全
         working-directory: app
         run: python3 ../scripts/setup_sidecar_binaries.py --check-only
