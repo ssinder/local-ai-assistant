@@ -88,8 +88,13 @@ jobs:
           # ★ 单独再跑一次测试链并留档 —— 失败时能看到**具体哪一段**红了
           #   （`npm test` 失败时 stdout 已经在 Actions 日志里，
           #    但 Actions 日志有长度截断 → 落成文件更完整）
-          npm test > ci-diagnostics/test-output.txt 2>&1
-          echo "test exit code: $?" >> ci-diagnostics/env.txt
+          # ★ stdout 与 stderr **分开**存
+          #   → 因为脚本级失败（崩溃 / 未捕获异常）的信息**只在 stderr**
+          #   → 合并的话，stderr 会被 stdout 冲掉
+          npm test > ci-diagnostics/test-output.txt 2> ci-diagnostics/test-error.txt
+          TEST_EXIT=$?
+          echo "test exit code: $TEST_EXIT" >> ci-diagnostics/env.txt
+          echo "stderr 行数: $(wc -l < ci-diagnostics/test-error.txt | tr -d ' ')" >> ci-diagnostics/env.txt
           # ★ 无论成败都上传
           echo "diagnostics collected"
 
@@ -162,12 +167,35 @@ jobs:
             # ★ 注解消息用 %0A 编码换行，否则多行会被当成一条命令
             echo "::error title=测试链失败::$(echo "$FAIL_LINES" | head -20 | tr '\n' '%0A' | head -c 3000)"
           else
-            # ★ 没有失败标记但退出码非 0 → **脚本级失败**（崩了/超时/环境问题）
-            #   → 这类失败没有断言输出
-            #   → ★ 关键：**不能只给尾部** —— 失败可能在很早的步骤，
-            #     尾部是「后续步骤正常跑完」的输出，看起来全绿 → 误导
-            #   → 所以给「最后 20 行 + 退出码」并**明确说明**这是脚本级失败
-            echo "::error title=测试链异常退出（无断言失败标记，可能是脚本崩溃或超时）::退出码见摘要；尾部输出：$(tail -12 "$CLEAN" | tr '\n' '%0A' | head -c 1200)"
+            # ★★★ 没有失败标记但退出码非 0 → **脚本级失败** ★★★
+            #
+            #   ★ 实测踩到：这种情况**最难诊断** —— 尾部输出全是绿的
+            #     （因为主链是 && 串联，失败点之后的脚本根本不跑，
+            #      尾部看到的是「失败点之前最后一段」的正常输出）
+            #
+            #   ★ 所以这里给**完整的上下文**：
+            #     ① 失败点的定位（最后进入的脚本）
+            #     ② 失败点附近的输出（前后各若干行，不是只看尾部）
+            #     ③ ★ **stderr**（很多脚本级失败只在 stderr 有信息）
+            echo "::error title=测试链异常退出（无断言失败标记，可能是脚本崩溃或超时）::"
+            # 失败点附近：定位到最后进入的脚本，再取它前后各 30 行
+            LAST_LINE=$(grep -nE '^> [^ ]+ +(test|typecheck)[a-z0-9:_-]*' "$CLEAN" | tail -1 | cut -d: -f1)
+            if [ -n "$LAST_LINE" ]; then
+              START=$((LAST_LINE > 30 ? LAST_LINE - 30 : 1))
+              END=$((LAST_LINE + 30))
+              echo "失败点定位：第 $LAST_LINE 行（最后进入的脚本）"
+              echo "上下文："
+              sed -n "${START},${END}p" "$CLEAN" | tr '\n' '%0A' | head -c 2500
+            else
+              echo "最后 40 行："
+              tail -40 "$CLEAN" | tr '\n' '%0A' | head -c 2500
+            fi
+            # ★★★ stderr —— 脚本级失败的关键证据 ★★★
+            if [ -s ci-diagnostics/test-error.txt ]; then
+              echo ""
+              echo "stderr（尾部 25 行）："
+              tail -25 ci-diagnostics/test-error.txt | tr '\n' '%0A' | head -c 1500
+            fi
           fi
 
           # ★★★ 再加一条：标注**失败发生在哪个步骤**★★★
