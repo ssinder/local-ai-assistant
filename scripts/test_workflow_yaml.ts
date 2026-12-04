@@ -1139,8 +1139,12 @@ console.log('\n§17 ★ 注解消息长度必须在 GitHub 限制内')
   let overLimit: string[] = []
   for (const line of lines) {
     if (!/echo "::(error|notice)/.test(line)) continue
-    // ★ 已有 head -c 兜底 → 检查上限是否超
-    const m = line.match(/head -c (\d+)/)
+    // ★ 已有截断兜底 → 检查上限是否超
+    //   （两种写法：head -c N 或 cut -c1-N 或 trim "$X" N）
+    const m =
+      line.match(/head -c (\d+)/) ??
+      line.match(/cut -c1-(\d+)/) ??
+      line.match(/trim "[^"]*" (\d+)/)
     if (m) {
       const limit = Number(m[1])
       if (limit > 1000) {
@@ -1165,6 +1169,59 @@ console.log('\n§17 ★ 注解消息长度必须在 GitHub 限制内')
     overLimit.length > 0
       ? `★ GitHub 注解上限 1024 字符，超限**整条注解被静默丢弃**：\n    ${overLimit.join('\n    ')}`
       : undefined,
+  )
+}
+
+// ─────────────────────────────────────────────────────────────
+// §18 ★ 注解必须直接写到 stdout（不能经过管道）
+// ─────────────────────────────────────────────────────────────
+//
+// ★★★ 为什么（实测踩到，诊断改了 6 版才找到）★★★
+//
+//   ★ 现象：诊断步骤 **success**，但 API 里 **0 条注解**
+//     → 反复怀疑「是不是 grep/正则写错了」
+//     → 反复检查长度、编码、匹配模式 —— 全都没问题
+//   ★ 真正的根因：`echo "::error ..." | head -c 950`
+//     → echo 的 stdout **进了管道** → 被 head 消费掉了
+//     → ★ GitHub 只解析**直接写到工作流 stdout** 的命令
+//     → 注解根本没到 GitHub → 0 条
+//     → 而步骤仍然 success → **极具误导性**
+//
+// ★★★ 规律：诊断要满足三个条件，缺一不可 ★★★
+//   ① 能被程序取走（::error 注解，而非只写 artifact）
+//   ② 包含真正的失败现场（上下文 + stderr）
+//   ③ ★ 不能经过管道（管道会吃掉它）
+//   ④ ★ 长度不超通道限制（1024 字符）
+//
+// ★ 判据：写注解的 echo 后面**不能**跟管道
+console.log('\n§18 ★ 注解必须直接写到 stdout')
+
+{
+  const ciText3 = readFileSync(join(WF_DIR, 'ci.yml'), 'utf8')
+  const ciCode3 = stripYamlComments(ciText3)
+
+  const lines = ciCode3.split('\n')
+  const piped: string[] = []
+  for (const line of lines) {
+    if (!/echo "::(error|notice)/.test(line)) continue
+    // ★ echo 后面直接跟管道 → 注解会被管道吃掉
+    if (/echo "::(?:error|notice)[^"]*"\s*\|/.test(line)) {
+      piped.push(line.trim().slice(0, 90))
+    }
+  }
+  check(
+    '★ 注解的 echo 不接管道（否则 GitHub 收不到）',
+    piped.length === 0,
+    piped.length > 0
+      ? `★ echo 的 stdout 进了管道 → 被消费掉 → 0 条注解：\n    ${piped.join('\n    ')}`
+      : undefined,
+  )
+
+  // ★ 截断要用命令替换（结果进 echo 参数），而不是管道
+  check(
+    '★ 注解长度截断走命令替换（$(...)），不直接接管道',
+    /\$\(printf|\$\(trim/.test(ciText3) || /trim /.test(ciText3),
+    '★ 截断要在**参数里**完成，echo 的输出必须直达 stdout',
   )
 }
 
