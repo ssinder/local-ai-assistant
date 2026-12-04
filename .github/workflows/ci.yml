@@ -85,16 +85,31 @@ jobs:
             echo "=== 依赖树（顶层） ==="
             npm ls --depth=0 2>&1 | head -40
           } > ci-diagnostics/env.txt
-          # ★ 单独再跑一次测试链并留档 —— 失败时能看到**具体哪一段**红了
-          #   （`npm test` 失败时 stdout 已经在 Actions 日志里，
-          #    但 Actions 日志有长度截断 → 落成文件更完整）
-          # ★ stdout 与 stderr **分开**存
-          #   → 因为脚本级失败（崩溃 / 未捕获异常）的信息**只在 stderr**
-          #   → 合并的话，stderr 会被 stdout 冲掉
-          npm test > ci-diagnostics/test-output.txt 2> ci-diagnostics/test-error.txt
-          TEST_EXIT=$?
-          echo "test exit code: $TEST_EXIT" >> ci-diagnostics/env.txt
-          echo "stderr 行数: $(wc -l < ci-diagnostics/test-error.txt | tr -d ' ')" >> ci-diagnostics/env.txt
+          # ★★★ 连跑 3 次 —— 用来判断「偶发」还是「稳定失败」 ★★★
+          #
+          #   ★ 实测踩到：第一次跑失败、第二次跑成功（同环境同代码）
+          #     → 这是典型的 **flaky**（间歇性失败）
+          #     → 而 flaky 最难查：本地不复现、CI 偶发
+          #     → ★ 唯一的办法是「多跑几次，把失败那次完整抓住」
+          #
+          #   ★ 每次都留档 → 成功的有基线可对比，失败的直接就是答案
+          for RUN in 1 2 3; do
+            npm test > "ci-diagnostics/test-output-$RUN.txt" 2> "ci-diagnostics/test-error-$RUN.txt"
+            RC=$?
+            echo "run $RUN exit code: $RC" >> ci-diagnostics/env.txt
+            echo "run $RUN stderr 行数: $(wc -l < "ci-diagnostics/test-error-$RUN.txt" | tr -d ' ')" >> ci-diagnostics/env.txt
+            echo "run $RUN 失败标记数: $(grep -c '✗' "ci-diagnostics/test-output-$RUN.txt" 2>/dev/null || echo 0)" >> ci-diagnostics/env.txt
+            if [ "$RC" -ne 0 ]; then
+              echo "=== run $RUN FAILED（已留存完整输出）===" >> ci-diagnostics/env.txt
+              cp "ci-diagnostics/test-output-$RUN.txt" ci-diagnostics/test-output.txt
+              cp "ci-diagnostics/test-error-$RUN.txt" ci-diagnostics/test-error.txt
+              FAILED_RUN=$RUN
+              break
+            fi
+          done
+          # ★ 留一份「最后一次成功」的输出作为基线
+          [ -f ci-diagnostics/test-output.txt ] || cp "ci-diagnostics/test-output-1.txt" ci-diagnostics/test-output.txt
+          [ -f ci-diagnostics/test-error.txt ] || cp "ci-diagnostics/test-error-1.txt" ci-diagnostics/test-error.txt
           # ★ 无论成败都上传
           echo "diagnostics collected"
 
@@ -234,6 +249,15 @@ jobs:
           #
           #   ★ 截断用 shell 的 ${var:0:N} —— 纯 shell，无外部命令
           trim() { printf '%s' "$1" | cut -c1-"${2:-950}"; }
+
+          # ★★★ flaky 判据：连跑 3 次的结果 ★★★
+          #   → 「一次失败两次成功」= flaky（不是稳定失败）
+          #   → 「三次全失败」= 稳定失败（真 bug）
+          RUN_SUMMARY=$(grep -E "^run [0-9] exit code" ci-diagnostics/env.txt 2>/dev/null | tr '\n' ' ')
+          FAILED_RUNS=$(grep -c "exit code: 0" ci-diagnostics/env.txt 2>/dev/null || echo 0)
+          if [ -n "$RUN_SUMMARY" ]; then
+            echo "::notice title=连跑 3 次的退出码::$RUN_SUMMARY"
+          fi
 
           # ★★★ 失败段的精确信息（最有用）★★★
           if [ -n "$FAILED_SEG" ]; then
