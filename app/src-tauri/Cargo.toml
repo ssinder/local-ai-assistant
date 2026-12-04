@@ -5,6 +5,29 @@ edition = "2021"
 rust-version = "1.90"
 license = "MIT"
 
+# ★★★ default-run —— 指定「默认的二进制入口」（第五十四轮新增）★★★
+#
+# ★★★ 为什么必须有（实测踩到）★★★：
+#
+#   本项目现在有**两个** bin target：
+#     · `local-ai-assistant`（src/main.rs）—— 桌面应用
+#     · `mcp-server`（src/bin/mcp-server.rs）—— MCP stdio 服务器
+#
+#   ★ 加了第二个之后，`tauri build` 直接失败：
+#     `failed to find main binary, make sure you have a `package > default-run`
+#      in the Cargo.toml file`
+#   → 原因：Cargo 在有多个 bin 时**不知道 Tauri 该打包哪个**
+#   → 而 Tauri 只认 `main.rs` 对应的那个。
+#
+#   ★★★ 而这个失败**极难自查** ★★★
+#   → 报错信息在打包阶段的最后，而前面有几百行 Rust 编译输出
+#   → 「Release 构建失败」看不出是「多了一个 bin target」
+#   → 而本地 `cargo build` 正常（两个 bin 都能编）
+#   → 只有 `tauri build` 会失败
+#
+# ★ 修法：显式声明 default-run → 歧义消失
+default-run = "local-ai-assistant"
+
 [lib]
 name = "local_ai_assistant_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]

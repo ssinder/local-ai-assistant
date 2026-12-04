@@ -689,5 +689,43 @@ console.log('\n§10 ★ Release 构建失败必须可诊断')
   )
 }
 
+console.log('\n§11 ★ Cargo 必须声明 default-run（多 binary 时的歧义）')
+
+{
+  const cargoToml = readFileSync(
+    join(ROOT, 'app', 'src-tauri', 'Cargo.toml'),
+    'utf8',
+  )
+
+  // ★★★ 判据：必须有 default-run ★★★
+  //
+  //   ★★★ 为什么必须有（实测踩到）★★★：
+  //     本项目现在有**两个** bin target：
+  //       · local-ai-assistant（桌面应用）
+  //       · mcp-server（MCP stdio 服务器）
+  //     → 加了第二个之后，`tauri build` 直接失败：
+  //       `failed to find main binary, make sure you have a
+  //        `package > default-run` in the Cargo.toml file`
+  //
+  //   ★★★ 而这个失败**极难自查** ★★★
+  //     · 报错在打包阶段最后，前面几百行 Rust 编译输出
+  //     · 「Release 构建失败」看不出是「多了一个 bin target」
+  //     · ★ 而本地 `cargo build` **正常**（两个 bin 都能编）
+  //     · ★ 只有 `tauri build` 会失败
+  //     → 所以必须由守卫守住，否则下次加 binary 又会踩一遍
+  check(
+    '★ Cargo.toml 声明了 default-run',
+    /default-run\s*=\s*"local-ai-assistant"/.test(cargoToml),
+    '★ 有多个 bin target 时 tauri build 会失败，且报错看不出真实原因',
+  )
+
+  // ★ default-run 必须指向桌面应用，不是 MCP server
+  check(
+    '★ default-run 指向桌面应用（不是 mcp-server）',
+    !/default-run\s*=\s*"mcp-server"/.test(cargoToml),
+    '★ 指向错的话 tauri 会把 MCP server 当成桌面应用打包',
+  )
+}
+
 console.log(`\n${asserter.summary()}`)
 if (asserter.counts.failed > 0) process.exit(1)
