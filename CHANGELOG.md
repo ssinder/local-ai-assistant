@@ -78,6 +78,8 @@
 
 ### 【5】修掉的真 bug（不是文案问题）
 
+**测试与 CI 层面**
+
 1. **`cargo test --lib` 只跑 190 个** —— README 声称 213 个，
    其中 23 个集成测试**从未在 CI 执行过**；
    其中 `invariant_test.rs` 守的是一条曾真实失败过的护栏
@@ -90,6 +92,25 @@
 6. **评测报告含时间戳** → 每次跑测试都产生 diff 噪音
 7. **CI 失败不可诊断** —— artifact / 日志 / job 摘要三条路都要额外权限
    → 改为写进 **`::error::` 注解**（无需 admin、机器可读）
+8. **`publish` 被 Intel 排队拖住** —— GitHub 语义是「job 必须等所有 needs 完成」，
+   `if: always()` 只保证「依赖失败时也跑」→ 不保证「不等依赖」
+   → 表现为「两个平台都构建成功了，但 Release 一直不出现」（极具误导性）
+   → 改为 publish 不依赖 Intel，另设 `backfill-intel` 补传
+
+**Release 打包层面（本轮实测踩到的一串）**
+
+9. **Cargo 有两个 bin target → `tauri build` 失败**
+   → `failed to find main binary...` 而本地 `cargo build` 正常 → 极难自查
+   → 修法：`Cargo.toml` 加 `default-run`
+10. **运行时下载没有重试** —— llama.cpp release 偶发 `HTTP2 framing layer` 错误
+    → 修法：HTTP/2 → HTTP/1.1 各重试 3 次
+11. **MCP 产物收集步骤没设 `working-directory`** → 在仓库根找 `target` → 永远找不到
+12. **MCP 上传路径与收集输出不一致** —— `upload-artifact` 的 path 相对**仓库根**解析
+13. **断言用 `gh release view` 看不到 draft Release** → 改用 `gh api`
+14. **shell 里直接跑 `gh` 没有 `GH_TOKEN`** → action 自带 token，但 CLI 不共享
+15. **产物名被吞成「AI.」** —— Tauri 的「取首字母」逻辑作用在中文 productName 上
+    → ★ 查官方文档才确认：**productName 决定安装包名，mainBinaryName 只管 app 内可执行文件名**
+    → 修法：productName 用英文，中文显示名放 `bundle.macOS.bundleName`
 
 ### 【6】工程规模变化
 
