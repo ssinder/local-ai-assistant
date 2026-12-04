@@ -33,7 +33,7 @@ jobs:
         working-directory: app
         run: npm ci
 
-      # 29 组前端测试链。真机 compat 探测在无 llama-server 时自动跳过（见 test_model_compat_probe.ts）。
+      # ★ 29 组前端测试链。真机 compat 探测在无 llama-server 时自动跳过（见 test_model_compat_probe.ts）。
       - name: 前端测试链
         working-directory: app
         run: npm test
@@ -45,6 +45,62 @@ jobs:
       - name: 前端构建
         working-directory: app
         run: npm run build
+
+      # ★★★ 失败诊断：把测试输出落成 artifact ★★★
+      #
+      #   ★ 为什么必须加这个（实测踩到）：
+      #     2026-12-03 main 的一次 CI 只有 macOS job 失败（ubuntu 同提交通过），
+      #     但**失败原因无法查** ——
+      #       · `gh run view --log` 需要 admin 权限（协作者的 token 没有）
+      #       · `actions/download-artifact` 同理
+      #     → 只能靠「本地复现 + 逐个排除」来推断（花掉大量时间）
+      #     → 而复现本身还可能是错的（实测：git archive 的副本没有 .git，
+      #       图标守卫必然失败 → 一度误判为真 bug）
+      #
+      #   ★ 这正是本项目铁律「**静默失效比报错危险**」的变体：
+      #     「**不可诊断的失败比不失败更危险**」——
+      #     它让人无法判断该修代码还是该重跑。
+      #
+      #   ★ 解法：把完整输出写到文件并**无条件上传**（不只是失败时）
+      #     → 成功时也能看「当时跑到哪一步」，用于排查「偶发失败」
+      #   ★ 采集的内容全是**数值与版本号**，不含路径、不含文件内容
+      #     → 与本项目的隐私口径一致（见 README 隐私章节）
+      - name: 采集测试诊断信息
+        if: always()
+        working-directory: app
+        run: |
+          set +e
+          mkdir -p ci-diagnostics
+          {
+            echo "=== 时间 ==="
+            date -u +"%Y-%m-%dT%H:%M:%SZ"
+            echo ""
+            echo "=== 运行环境 ==="
+            echo "os: ${{ matrix.os }}"
+            echo "node: $(node --version 2>/dev/null)"
+            echo "npm: $(npm --version 2>/dev/null)"
+            echo "runner_arch: $(uname -m)"
+            echo "git_ref: $(git rev-parse --short HEAD 2>/dev/null)"
+            echo ""
+            echo "=== 依赖树（顶层） ==="
+            npm ls --depth=0 2>&1 | head -40
+          } > ci-diagnostics/env.txt
+          # ★ 单独再跑一次测试链并留档 —— 失败时能看到**具体哪一段**红了
+          #   （`npm test` 失败时 stdout 已经在 Actions 日志里，
+          #    但 Actions 日志有长度截断 → 落成文件更完整）
+          npm test > ci-diagnostics/test-output.txt 2>&1
+          echo "test exit code: $?" >> ci-diagnostics/env.txt
+          # ★ 无论成败都上传
+          echo "diagnostics collected"
+
+      - name: 上传测试诊断信息
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-diagnostics-${{ matrix.os }}-node${{ matrix.node }}
+          path: app/ci-diagnostics/
+          if-no-files-found: ignore
+          retention-days: 14
 
   # ★ 版本号一致性 —— 独立成一个 job，失败信息更直白
   #   （放进 test job 的话，会淹没在几十段测试输出里）

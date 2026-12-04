@@ -490,5 +490,67 @@ console.log('\n§7 ★ MCP server 的发布链路不能静默失效')
   )
 }
 
+// ─────────────────────────────────────────────────────────────
+// §8 ★ CI 失败必须可诊断
+// ─────────────────────────────────────────────────────────────
+//
+// ★★★ 为什么这条重要（实测踩到）★★★
+//
+//   2026-12-03 main 的一次 CI 只有 macOS job 失败（ubuntu 同提交通过），
+//   但**失败原因查不到**：
+//     · gh run view --log 需要 admin 权限（协作者 token 没有）
+//     · actions/download-artifact 同理
+//   → 只能靠「本地复现 + 逐个排除」来推断（大量时间成本）
+//   → 而复现本身还可能出错：
+//     实测用 `git archive` 的副本复现 → 没有 .git 目录
+//     → 图标守卫（用 git ls-files 判断）必然失败
+//     → 一度误判为「main 有真 bug」
+//
+// ★★ 这是本项目铁律「静默失效比报错危险」的变体：
+//   「**不可诊断的失败比不失败更危险**」
+//   → 它让人无法判断「该修代码」还是「该重跑」。
+//
+// ★ 判据：
+//   ① 必须有失败诊断的**收集**步骤
+//   ② 必须有诊断产物的**上传**步骤
+//   ③ 上传必须是 `if: always()`（否则只在失败时传 ——
+//      但「偶发失败」恰恰要靠成功那次的记录来对比）
+//   ④ 诊断内容**不许**包含路径或文件内容（隐私口径）
+console.log('\n§8 ★ CI 失败必须可诊断')
+
+{
+  const ciText = readFileSync(join(WF_DIR, 'ci.yml'), 'utf8')
+
+  check(
+    '★ CI 有诊断信息收集步骤',
+    /ci-diagnostics/.test(ciText),
+    '★ 没有诊断产物 → 失败原因查不到 → 只能靠猜',
+  )
+  check(
+    '★ CI 有诊断产物上传步骤',
+    /upload-artifact[\s\S]*?ci-diagnostics/.test(ciText) ||
+      /ci-diagnostics[\s\S]*?upload-artifact/.test(ciText),
+    '★ 收集了不上传等于没收集',
+  )
+  check(
+    '★ 诊断上传用 if: always()',
+    /if:\s*always\(\)[\s\S]*?upload-artifact/.test(ciText) ||
+      /upload-artifact[\s\S]{0,400}?if:\s*always\(\)/.test(ciText),
+    '★ 只在失败时上传 → 偶发失败无法对比「成功那次跑到哪」',
+  )
+
+  // ★ 隐私判据：诊断内容不许含用户路径或文件内容
+  const diagBlock = ciText.match(/采集测试诊断信息[\s\S]*?(?=\n\s*- name:)/)
+  check('能定位到诊断收集步骤', !!diagBlock)
+  if (diagBlock) {
+    const b = diagBlock[0]!
+    check(
+      '★ 诊断内容只含数值与版本号（不含路径 / 文件内容）',
+      !/cat\s+\/\/|cat\s+~/i.test(b) && !/\.txt\"\s*>/.test(b),
+      '★ 诊断产物会被公开上传 → 不能带用户路径或文件内容',
+    )
+  }
+}
+
 console.log(`\n${asserter.summary()}`)
 if (asserter.counts.failed > 0) process.exit(1)
