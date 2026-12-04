@@ -414,7 +414,43 @@ jobs:
 
       - name: Rust 单元测试（src）
         working-directory: app/src-tauri
-        run: cargo test --lib
+        # ★ 保留完整输出到文件 —— cargo 的失败信息在 stderr，
+        #   Actions 日志有长度截断 → 落成文件更完整（可下载）
+        run: cargo test --lib 2>&1 | tee /tmp/cargo-test.log; exit ${PIPESTATUS[0]}
+
+      # ★★★ Rust 测试失败也要能诊断 ★★★
+      #
+      #   ★ 为什么必须有（实测踩到）：
+      #     ubuntu 的 Rust job 失败（exit 101），但**看不到任何输出**
+      #     → artifact / 日志 / 摘要三条路都要额外权限
+      #     → 而 Rust 的失败信息（哪个测试 panic 了、断言是什么）
+      #       **只在 stderr 里** → 没有诊断就完全抓瞎
+      #
+      #   ★ 用注解（::error）—— 零权限门槛 + 机器可读
+      - name: Rust 失败诊断
+        if: failure()
+        working-directory: app/src-tauri
+        run: |
+          set +e
+          if [ ! -f /tmp/cargo-test.log ]; then
+            echo "::notice::没有测试输出文件"
+            exit 0
+          fi
+          # ★ 剥 ANSI
+          sed -e $'s/\033\[[0-9;]*m//g' /tmp/cargo-test.log > /tmp/cargo-test.clean.txt 2>/dev/null || cp /tmp/cargo-test.log /tmp/cargo-test.clean.txt
+          # ★ 失败测试名（cargo 的 "test xxx ... FAILED"）
+          FAILED_TESTS=$(grep -E '^test .* FAILED$' /tmp/cargo-test.clean.txt | head -12 | tr '\n' '%0A')
+          if [ -n "$FAILED_TESTS" ]; then
+            echo "::error title=Rust 测试失败::$(printf '%s' "$FAILED_TESTS" | cut -c1-900)"
+          fi
+          # ★ panic 详情（断言消息、文件行号）
+          PANIC=$(grep -A 12 "^---- .* stdout ----" /tmp/cargo-test.clean.txt | head -30 | tr '\n' '%0A')
+          if [ -n "$PANIC" ]; then
+            echo "::error title=Rust panic 详情::$(printf '%s' "$PANIC" | cut -c1-900)"
+          fi
+          # ★ 汇总行
+          SUMMARY=$(grep -E "^test result:" /tmp/cargo-test.clean.txt | tail -2 | tr '\n' '%0A')
+          echo "::notice title=Rust 测试汇总::$(printf '%s' "$SUMMARY" | cut -c1-500)"
 
       # ★★★ 集成测试（tests/ 目录）—— 必须单独跑 ★★★
       #

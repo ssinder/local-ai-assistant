@@ -1225,5 +1225,52 @@ console.log('\n§18 ★ 注解必须直接写到 stdout')
   )
 }
 
+// ─────────────────────────────────────────────────────────────
+// §19 ★ Rust 测试失败也必须可诊断
+// ─────────────────────────────────────────────────────────────
+//
+// ★★★ 为什么（实测踩到）★★★
+//
+//   ★ ubuntu 的 Rust job 失败（exit 101），但**看不到任何输出**
+//     → cargo 的失败信息（哪个测试 panic 了、断言是什么）**只在 stderr**
+//     → 而 artifact / 日志 / 摘要三条路都要额外权限
+//     → 没有诊断就完全抓瞎（本轮就是这样查了好几轮）
+//
+// ★ 判据：
+//   ① Rust 测试步骤保留完整输出到文件
+//   ② 有 Rust 失败诊断步骤，用 ::error 注解（零权限门槛）
+//   ③ 诊断里抓「失败测试名」与「panic 详情」
+console.log('\n§19 ★ Rust 测试失败也必须可诊断')
+
+{
+  const ciText4 = readFileSync(join(WF_DIR, 'ci.yml'), 'utf8')
+  const ciCode4 = stripYamlComments(ciText4)
+
+  check(
+    '★ Rust 测试保留完整输出到文件',
+    /cargo test --lib[^\n]*tee/.test(ciCode4),
+    '★ cargo 的失败信息在 stderr → 不留档就看不到',
+  )
+  check(
+    '★ 有 Rust 失败诊断步骤',
+    /Rust 失败诊断/.test(ciCode4),
+    '★ Rust job 失败时看不到任何输出 → 只能瞎猜',
+  )
+  check(
+    '★ Rust 诊断用注解（零权限门槛）',
+    /::error title=Rust/.test(ciCode4),
+  )
+  check(
+    '★ Rust 诊断抓「失败测试名」',
+    /FAILED/.test(ciCode4) && /test result/.test(ciCode4),
+    '★ 只给汇总行不够 → 要知道**哪个测试**挂了',
+  )
+  check(
+    '★ Rust 诊断步骤用 if: failure()',
+    /Rust 失败诊断[\s\S]{0,300}?if:\s*failure\(\)/.test(ciCode4),
+    '★ 诊断步骤必须只在失败时跑（成功时不该产生噪声注解）',
+  )
+}
+
 console.log(`\n${asserter.summary()}`)
 if (asserter.counts.failed > 0) process.exit(1)
