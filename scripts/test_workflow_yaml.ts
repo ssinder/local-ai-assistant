@@ -727,5 +727,70 @@ console.log('\n§11 ★ Cargo 必须声明 default-run（多 binary 时的歧义
   )
 }
 
+console.log('\n§12 ★ MCP server 的收集步骤必须能真的找到产物')
+
+{
+  const relText = readFileSync(join(WF_DIR, 'release.yml'), 'utf8')
+
+  // ★★★ 判据 ①：收集步骤必须有 working-directory ★★★
+  //
+  //   ★ 实测踩到：原来这个步骤**没设** working-directory
+  //     → 它在仓库根目录跑 find target ...
+  //     → 而 target 在 app/src-tauri/target → 找不到 → exit 1
+  //     → 表现为「Release 构建失败」，但真实原因只是路径不对
+  const collectBlock = relText.match(/- name: 收集 MCP server[\s\S]*?(?=\n      - name:)/)
+  check('能定位到「收集 MCP server」步骤', !!collectBlock)
+  if (collectBlock) {
+    const b = collectBlock[0]!
+    // ★★★ 判据必须**排除注释行** ★★★
+    //   实测踩到：注释里写「`set -euo pipefail` 下 find 无匹配返回非 0」
+    //   → 正则把它当成实际配置 → 守卫误报自己
+    //   → 这是本项目一贯的教训：「判据要匹配语义，不是匹配文本」
+    const bCode = b
+      .split('\n')
+      .filter((l) => !l.trim().startsWith('#'))
+      .join('\n')
+
+    check(
+      '★ 收集步骤设了 working-directory: app/src-tauri',
+      /working-directory:\s*app\/src-tauri/.test(b),
+      '★ 没有它就在仓库根目录找 target → 永远找不到 → 构建失败',
+    )
+    check(
+      '★ 收集步骤不因 find 无匹配而中止（不启用 set -e）',
+      // ★ 判据是「没有 -e」，而不是「没有 set -euo pipefail」
+      //   → 因为 `set -uo pipefail`（无 -e）是**正确的写法**：
+      //     保留 pipefail（管道错误要发现），但不让 find 无匹配直接终止脚本
+      !/set\s+-[a-z]*e/.test(bCode),
+      '★ `set -e` + find 无匹配返回非 0 → 脚本在 find 那行就挂了 → 连友好提示都打不出来',
+    )
+    check(
+      '★ 收集步骤兼容 Windows 的 .exe 后缀',
+      /mcp-server\.exe/.test(b),
+      '★ Windows 产物是 mcp-server.exe → 只找无后缀名会漏掉',
+    )
+    check(
+      '★ 收集步骤排除 .app 包里的副本',
+      /not -path/.test(b),
+      '★ .app/Contents/MacOS/ 里也有 mcp-server → 全局 find 会命中错误的那个',
+    )
+  }
+
+  // ★★★ 判据 ②：矩阵必须声明 args_target ★★★
+  //   → 交叉编译时产物在 target/<triple>/release/ → 需要它来定位
+  const matrixBlock = relText.match(/matrix:\s*\n\s*include:([\s\S]*?)\n\s*steps:/)
+  check('能定位到 build job 的矩阵', !!matrixBlock)
+  if (matrixBlock) {
+    const m = matrixBlock[1]!
+    const argCount = (m.match(/args_target:/g) ?? []).length
+    const entryCount = (m.match(/args:/g) ?? []).length
+    check(
+      `★ 每个矩阵项都声明了 args_target（${argCount}/${entryCount}）`,
+      argCount === entryCount && argCount > 0,
+      '★ 缺 args_target → 收集步骤找不到交叉编译的产物',
+    )
+  }
+}
+
 console.log(`\n${asserter.summary()}`)
 if (asserter.counts.failed > 0) process.exit(1)

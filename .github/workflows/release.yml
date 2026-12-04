@@ -97,6 +97,9 @@ jobs:
           - os: macos-latest
             label: macOS (Apple Silicon)
             args: '--target aarch64-apple-darwin'
+            # ★ cargo target triple —— 决定产物落在 target/<triple>/release/
+            #   → 「收集 MCP server」步骤靠它定位（实测踩到：没有它就找不到）
+            args_target: aarch64-apple-darwin
             # ★ runner 是 arm64 → 运行时取 arm64 产物
             plat: macos-arm64
           # ★★★ macOS Intel **不在这个矩阵里**（见下面的 build-intel 独立 job）★★★
@@ -106,6 +109,7 @@ jobs:
           - os: windows-latest
             label: Windows (x64)
             args: '--target x86_64-pc-windows-msvc'
+            args_target: x86_64-pc-windows-msvc
             plat: win-vulkan-x64
 
     steps:
@@ -224,12 +228,42 @@ jobs:
 
       - name: 收集 MCP server
         shell: bash
+        # ★★★ working-directory 必须与「构建」步骤一致 ★★★
+        #
+        #   ★ 实测踩到：原来这个步骤**没设** working-directory
+        #     → 它在**仓库根目录**跑 find target ...
+        #     → 而 target 在 app/src-tauri/target → 找不到 → exit 1
+        #     → 表现为「Release 构建失败」，但真实原因只是路径不对
+        #
+        #   ★ 而且 `set -euo pipefail` 下，find 无匹配时返回非 0
+        #     → 整个脚本在 find 那行就中止了
+        #     → 连「找不到」的友好提示都打不出来
+        working-directory: app/src-tauri
         run: |
-          set -euo pipefail
+          set -uo pipefail
           mkdir -p mcp-out
-          BIN=$(find target -type f -name 'mcp-server' -perm -u+x | head -1)
+          # ★ 先看构建产物目录（交叉编译时在 target/<triple>/release/）
+          #   → 优先用它，而不是全局 find（find 会命中 .app 包里的副本）
+          TARGET_DIR="target/release"
+          if [ -d "target/${{ matrix.args_target }}" ]; then
+            TARGET_DIR="target/${{ matrix.args_target }}/release"
+          fi
+          # ★★★ Windows 下产物有 .exe 后缀 ★★★
+          #   → 只找 'mcp-server' 会漏掉 'mcp-server.exe'
+          #   → 而 Windows runner 用 Git Bash，路径是 /d/a/... 形式
+          BIN=""
+          for CAND in "$TARGET_DIR/mcp-server" "$TARGET_DIR/mcp-server.exe"; do
+            if [ -f "$CAND" ]; then BIN="$CAND"; break; fi
+          done
           if [ -z "$BIN" ]; then
-            echo "::error::找不到 mcp-server 二进制"
+            # ★ 退路：全局找（但排除 .app 包里的副本）
+            #   → -name 'mcp-server*' 同时覆盖有无 .exe
+            BIN=$(find target -type f -name 'mcp-server*' -not -path '*/bundle/*' 2>/dev/null | head -1 || true)
+          fi
+          if [ -z "$BIN" ] || [ ! -f "$BIN" ]; then
+            echo "::error::找不到 mcp-server 二进制（查找目录：${TARGET_DIR}）"
+            echo "  → 检查「构建 MCP stdio server」步骤是否成功"
+            ls -la target/ 2>/dev/null || true
             exit 1
           fi
           # ★ 平台/架构标签：与 release 的 matrix 一致
