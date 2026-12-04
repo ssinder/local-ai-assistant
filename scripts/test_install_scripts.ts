@@ -271,21 +271,47 @@ console.log('\n§8 ★ 产物名必须可用')
     check(
       '★ tauri.conf 显式声明 mainBinaryName',
       typeof mainBinaryName === 'string' && mainBinaryName.length > 0,
-      '★ 不声明的话 Tauri 取 productName 首字母 → 中文被吞成「AI.」',
+      '★ 它管 app 内的可执行文件名（app/Contents/MacOS/…）',
     )
 
     if (typeof mainBinaryName === 'string') {
       check(
-        '★ mainBinaryName 是纯 ASCII（不依赖中文被正确处理）',
+        '★ mainBinaryName 是纯 ASCII',
         /^[a-zA-Z0-9._-]+$/.test(mainBinaryName),
         `★ 实测「${mainBinaryName}」→ 产物名会含中文/空格，在各处（脚本、URL、文件名）都易出问题`,
       )
-      check(
-        '★ mainBinaryName 与产品名语义一致',
-        /local-ai-assistant/i.test(mainBinaryName),
-        `★ 实测「${mainBinaryName}」→ 应能看出这是哪个产品`,
-      )
     }
+
+    // ★★★ productName 才是安装包名的来源 ★★★
+    //
+    //   ★★ 实测踩到（查 Tauri v2 官方配置文档确认）★★：
+    //     · **productName** → macOS: 决定 .app 与 .dmg 的名字
+    //                        → Windows: 决定安装包名与安装目录
+    //     · **mainBinaryName** → 只改 app **内部**的可执行文件名
+    //       → **不影响**安装包名！
+    //
+    //   ★ 而 productName 是中文「本地 AI 助手」时，Tauri 的
+    //     「取首字母」逻辑会把它变成 "AI." → 产物名残缺
+    //     → 实测产物名：`AI._0.2.0_aarch64.dmg`（中文与空格被吞）
+    //
+    //   ★ 正确解法：productName 用英文，中文显示名放 bundle.macOS.bundleName
+    const productName = conf['productName'] as string | undefined
+    check(
+      '★ productName 是纯 ASCII（它决定安装包名）',
+      typeof productName === 'string' && /^[a-zA-Z0-9 ._-]+$/.test(productName),
+      `★ 实测「${productName}」→ 中文会被 Tauri 的取首字母逻辑吞成「AI.」`,
+    )
+
+    // ★ 中文显示名仍要保留 —— 用户在 macOS 上看到的应该是中文
+    const macBundle = (conf['bundle'] as Record<string, unknown> | undefined)?.[
+      'macOS'
+    ] as Record<string, unknown> | undefined
+    check(
+      '★ macOS 的 bundleName 是中文（用户在访达里看到的中文名）',
+      typeof macBundle?.['bundleName'] === 'string' &&
+        /[\u4e00-\u9fa5]/.test(macBundle['bundleName'] as string),
+      '★ productName 改英文后，中文名要靠 bundleName 保住',
+    )
   }
 
   // ★ install.sh 必须按后缀匹配，而不是按完整文件名（中文名会变）
