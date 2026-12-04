@@ -1105,5 +1105,68 @@ console.log('\n§16 ★ Release 发布前必须清掉旧资产')
   )
 }
 
+// ─────────────────────────────────────────────────────────────
+// §17 ★ 注解消息长度必须在 GitHub 的限制内
+// ─────────────────────────────────────────────────────────────
+//
+// ★★★ 为什么（实测踩到）★★★
+//
+//   ★ 现象：「失败详情写进注解」步骤 **success**，
+//     但 API 里**一条注解都没有**
+//   ★ 根因：GitHub 的注解消息上限是 **1024 字符**
+//     → 我用了 3000 字节 → **整条注解被静默丢弃**
+//     → 现象极具误导性：「诊断跑了，但什么信息都没产出」
+//
+// ★ 判据：所有 ::error / ::notice 的消息长度必须 < 1000
+console.log('\n§17 ★ 注解消息长度必须在 GitHub 限制内')
+
+{
+  const ciText2 = readFileSync(join(WF_DIR, 'ci.yml'), 'utf8')
+  const ciCode2 = stripYamlComments(ciText2)
+
+  // ★ 找出所有写注解的地方，检查它们后面 pipe 到 head -c 的上限
+  const annotationCalls = [...ciCode2.matchAll(/echo "::(error|notice)[^"]*"/g)]
+  check(
+    '★ 找到注解输出点',
+    annotationCalls.length > 0,
+    '★ 没有注解 → 失败不可诊断',
+  )
+
+  // ★ 对每个注解，检查消息长度是否**不可控**
+  //   → 「不可控」= 消息里插入了变量或长文本（没有 head -c 兜底）
+  //   → 而固定短消息（如「::notice::没有测试输出文件」）本来就不会超限
+  const lines = ciCode2.split('\n')
+  let overLimit: string[] = []
+  for (const line of lines) {
+    if (!/echo "::(error|notice)/.test(line)) continue
+    // ★ 已有 head -c 兜底 → 检查上限是否超
+    const m = line.match(/head -c (\d+)/)
+    if (m) {
+      const limit = Number(m[1])
+      if (limit > 1000) {
+        overLimit.push(line.trim().slice(0, 80) + `  ← 限制 ${limit} > 1000`)
+      }
+      continue
+    }
+    // ★ 没有 head -c → 只有「消息里插了变量/长文本」才危险
+    //   → 纯字面量的短消息是安全的
+    const msgMatch = line.match(/::(?:error|notice)[^:]*::([^"]*)"/)
+    if (!msgMatch) continue
+    const msg = msgMatch[1]!
+    // 消息里含变量插值或超过 100 字符 → 长度不可控 → 必须有兜底
+    const hasInterpolation = msg.includes('${') || msg.includes('$(') || /\$\w/.test(msg)
+    if (hasInterpolation || msg.length > 100) {
+      overLimit.push(line.trim().slice(0, 80) + '  ← 消息长度不可控但没有 head -c 兜底')
+    }
+  }
+  check(
+    '★ 所有注解消息都控制在 1000 字符内',
+    overLimit.length === 0,
+    overLimit.length > 0
+      ? `★ GitHub 注解上限 1024 字符，超限**整条注解被静默丢弃**：\n    ${overLimit.join('\n    ')}`
+      : undefined,
+  )
+}
+
 console.log(`\n${asserter.summary()}`)
 if (asserter.counts.failed > 0) process.exit(1)

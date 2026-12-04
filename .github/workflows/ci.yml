@@ -165,7 +165,11 @@ jobs:
           if [ -n "$FAIL_LINES" ]; then
             # ★★★ 关键：写成注解 → 可被 API 读到 ★★★
             # ★ 注解消息用 %0A 编码换行，否则多行会被当成一条命令
-            echo "::error title=测试链失败::$(echo "$FAIL_LINES" | head -20 | tr '\n' '%0A' | head -c 3000)"
+            # ★★★ 注解消息上限 1024 字符 —— 超限**整条注解会被丢弃** ★★★
+            #   ★ 实测踩到：用了 3000 字节 → 步骤 success 但**一条注解都没有**
+            #   → 现象极具误导性（「诊断跑了，但没产出任何信息」）
+            #   → 所以这里必须控制在 1000 以内（留余量）
+            echo "::error title=测试链失败::$(echo "$FAIL_LINES" | head -12 | tr '\n' '%0A' | head -c 950)"
           else
             # ★★★ 没有失败标记但退出码非 0 → **脚本级失败** ★★★
             #
@@ -184,17 +188,16 @@ jobs:
               START=$((LAST_LINE > 30 ? LAST_LINE - 30 : 1))
               END=$((LAST_LINE + 30))
               echo "失败点定位：第 $LAST_LINE 行（最后进入的脚本）"
-              echo "上下文："
-              sed -n "${START},${END}p" "$CLEAN" | tr '\n' '%0A' | head -c 2500
+              sed -n "${START},${END}p" "$CLEAN" | tr '\n' '%0A' | head -c 700
             else
               echo "最后 40 行："
-              tail -40 "$CLEAN" | tr '\n' '%0A' | head -c 2500
+              tail -40 "$CLEAN" | tr '\n' '%0A' | head -c 700
             fi
             # ★★★ stderr —— 脚本级失败的关键证据 ★★★
             if [ -s ci-diagnostics/test-error.txt ]; then
               echo ""
               echo "stderr（尾部 25 行）："
-              tail -25 ci-diagnostics/test-error.txt | tr '\n' '%0A' | head -c 1500
+              tail -25 ci-diagnostics/test-error.txt | tr '\n' '%0A' | head -c 600
             fi
           fi
 
@@ -213,7 +216,8 @@ jobs:
           # ★ 更稳的判据：脚本名行**同时**含包名与 npm script 名
           # ★ 兼容非 test: 前缀的脚本（如 typecheck / typecheck:ts）
           LAST_OK=$(grep -oE '^> [^ ]+ +(test|typecheck)[a-z0-9:_-]*' "$CLEAN" 2>/dev/null | tail -1 | awk '{print $NF}')
-          echo "::notice title=失败定位::最后进入的测试脚本：${LAST_OK:-（未识别）}；下一个未运行的脚本即为失败点" 
+          # ★ 变量插值 → 长度不可控 → 必须有 head -c 兜底（GitHub 上限 1024）
+          echo "::notice title=失败定位::最后进入的测试脚本：${LAST_OK:-（未识别）}；下一个未运行的脚本即为失败点" | head -c 950 
 
       - name: 上传测试诊断信息
         if: always()
