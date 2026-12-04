@@ -1000,5 +1000,65 @@ console.log('\n§14 ★ publish 不能被 Intel 排队拖住')
   )
 }
 
+// ─────────────────────────────────────────────────────────────
+// §15 ★ 在 shell 里跑 gh 的 job 必须给 GH_TOKEN
+// ─────────────────────────────────────────────────────────────
+//
+// ★★★ 为什么（实测踩到）★★★
+//
+//   ★ 现象：「创建 Release」成功，「断言 Release 里有资产」失败
+//   ★ 根因：`softprops/action-gh-release` 用 action 自己的 token 机制
+//     （走 GITHUB_TOKEN），而**直接在 shell 里跑 `gh` 需要 GH_TOKEN**
+//   ★ 原来的断言用 `gh release view`（读公开信息 → 不需要 token）
+//     → 所以这个缺失**一直存在但没暴露**
+//   ★ 换成 `gh api`（因为它能看 draft Release）才暴露出来
+//
+// ★★ 而这类「隐式依赖」是 workflow 最容易踩的坑 ★★
+//   → 一个 job 里同时用了 action 和 CLI → 两者认证方式不同
+//   → 只有把两种都用上，才会发现其中一种没配 token
+//
+// ★ 判据：凡是 job 的 steps 里出现 `gh ` 命令，就必须有 env.GH_TOKEN
+console.log('\n§15 ★ shell 里跑 gh 的 job 必须给 GH_TOKEN')
+
+{
+  const relText3 = readFileSync(join(WF_DIR, 'release.yml'), 'utf8')
+  const relCode3 = stripYamlComments(relText3)
+
+  // ★ 逐个 job 检查
+  const jobBlocks = relText3.split(/\n  (?=[a-z-]+:\n)/)
+  for (const block of jobBlocks) {
+    const nameMatch = block.match(/^\s*([a-z-]+):\n/)
+    if (!nameMatch) continue
+    const jobName = nameMatch[1]!
+    // ★★ 先剥掉注释行 ★★
+    //   → 实测踩到：build job 的注释里写着
+    //     「用 gh release view 看真实名字」—— 只是建议，不是执行
+    //   → 不剥注释会误判「build job 跑 gh 却没给 token」
+    const blockCode = stripYamlComments(block)
+    // ★ 该 job 里有没有**真正执行**的 gh 命令
+    //
+    //   ★★ 不能只找 "gh " 这个子串 ★★
+    //   → 实测踩到：build job 里有这么一行（在 Python 脚本的多行字符串里）
+    //     `echo "- 若是 404 → ...（用 gh release view 看真实名字）"`
+    //     → 那只是**打印给人看的提示文字**，不是执行 gh
+    //     → 剥注释也剥不掉它（它不是 YAML 注释）
+    //
+    //   → 判据：gh 必须出现在**命令位置**
+    //     · 行首（可能有缩进）：`gh api ...`
+    //     · 或管道/命令连接之后：`... | gh api` / `&& gh api`
+    const usesGh = /(?:^|\n)\s*(?:[a-z_]+=\S+\s+)?gh (api|release|workflow|run|repo)\b/m.test(
+      blockCode,
+    ) || /\|&?\s*gh (api|release|workflow|run|repo)\b/.test(blockCode)
+    if (!usesGh) continue
+
+    const hasToken = /GH_TOKEN:\s*\$\{\{\s*github\.token\s*\}\}/.test(block)
+    check(
+      `★ job「${jobName}」跑 gh 命令时给了 GH_TOKEN`,
+      hasToken,
+      '★ action 自带 token，但 shell 里直接跑 gh 需要 GH_TOKEN → 认证失败',
+    )
+  }
+}
+
 console.log(`\n${asserter.summary()}`)
 if (asserter.counts.failed > 0) process.exit(1)

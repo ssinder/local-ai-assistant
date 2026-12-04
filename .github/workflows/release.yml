@@ -389,6 +389,16 @@ jobs:
     #   → 这样「构建全挂」时 publish 会跑，但下面的断言会拦住空 Release
     if: always()
     runs-on: ubuntu-latest
+    # ★★★ GH_TOKEN 必须显式给 ★★★
+    #
+    #   ★ 实测踩到：断言步骤用 `gh api` 查 Release 资产时报「认证失败」
+    #     → 而「创建 Release」那步是成功的
+    #     → ★ 根因：`softprops/action-gh-release` 用 action 自己的 token 机制
+    #       （走 GITHUB_TOKEN），而**直接在 shell 里跑 `gh` 需要 GH_TOKEN**
+    #     → 原来的 `gh release view` 不需要 token（读公开信息）→ 掩盖了这个问题
+    #     → 换成 `gh api`（因为它能看 draft）才暴露出来
+    env:
+      GH_TOKEN: ${{ github.token }}
     permissions:
       contents: write
     steps:
@@ -508,6 +518,9 @@ jobs:
     # ★ 只在 Intel 成功、且 Release 已存在时才补
     if: always() && needs.build-intel.result == 'success'
     runs-on: ubuntu-latest
+    # ★ 补传要调 gh release upload → 同样需要 token
+    env:
+      GH_TOKEN: ${{ github.token }}
     permissions:
       contents: write
     steps:
