@@ -435,6 +435,43 @@ jobs:
             exit 1
           fi
 
+      # ★★★ 清掉旧资产（同名 tag 复用 Release 时会留下陈旧产物）★★★
+      #
+      #   ★ 实测踩到：Release 是按 tag **复用**的
+      #     → 第一次构建产物名是「AI._0.2.0_aarch64.dmg」（中文被吞）
+      #     → 修好命名后重新构建 → 新产物「Local.AI.Assistant_...dmg」
+      #     → ★ **旧的两个残缺资产还在**（6 个资产里 2 个是坏的）
+      #     → 用户看到两个 dmg，会下错
+      #
+      #   ★ 为什么必须在「创建 Release」之前清：
+      #     · action-gh-release 只会**追加/覆盖同名**资产，不会删旧的
+      #     · 而旧的资产名**可能与新的不同**（改了命名规则时）
+      #     · → 每次发布前先清空，保证 Release 里只有本次的产物
+      #
+      #   ★ 安全性：Release 是 draft 状态、且只属于本仓库
+      #     → 清空的是「本 tag 的旧构建产物」，不是别的 tag
+      - name: 清理本 tag 的旧资产
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          TAG="${{ needs.verify.outputs.tag }}"
+          # ★ 先看这个 tag 当前有没有 Release（可能不存在 → 跳过清理）
+          OLD_IDS=$(gh api "repos/${{ github.repository }}/releases" --paginate 2>/dev/null             | jq -r --arg t "$TAG" '.[] | select(.tag_name == $t) | .assets[].id' 2>/dev/null || true)
+          if [ -z "$OLD_IDS" ]; then
+            echo "没有旧资产（首次发布）"
+            exit 0
+          fi
+          echo "清理 $(echo "$OLD_IDS" | wc -l | tr -d ' ') 个旧资产："
+          for ID in $OLD_IDS; do
+            NAME=$(gh api "repos/${{ github.repository }}/releases/assets/$ID" --jq '.name' 2>/dev/null || echo "?")
+            if gh api -X DELETE "repos/${{ github.repository }}/releases/assets/$ID" >/dev/null 2>&1; then
+              echo "  ✓ 已删除 $NAME"
+            else
+              echo "  ! 删除失败 $NAME（不阻塞发布）"
+            fi
+          done
+
       - name: 创建 Release
         uses: softprops/action-gh-release@v2
         with:

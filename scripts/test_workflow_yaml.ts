@@ -1060,5 +1060,50 @@ console.log('\n§15 ★ shell 里跑 gh 的 job 必须给 GH_TOKEN')
   }
 }
 
+// ─────────────────────────────────────────────────────────────
+// §16 ★ Release 发布前必须清掉旧资产
+// ─────────────────────────────────────────────────────────────
+//
+// ★★★ 为什么（实测踩到）★★★
+//
+//   ★ Release 是按 tag **复用**的 → action-gh-release 只会**追加/覆盖同名**资产
+//   ★ 实测：第一次构建产物名是「AI._0.2.0_aarch64.dmg」（中文被吞）
+//     → 修好命名后重新构建 → 新产物「Local.AI.Assistant_...dmg」
+//     → ★ **旧的两个残缺资产还在**（6 个资产里 2 个是坏的）
+//     → 用户在 Releases 页面看到两个 dmg，会下错
+//
+// ★ 判据：
+//   ① publish 里有「清理本 tag 的旧资产」步骤
+//   ② 清理在「创建 Release」**之前**
+//   ③ 清理用 gh api 且带 GH_TOKEN
+console.log('\n§16 ★ Release 发布前必须清掉旧资产')
+
+{
+  const relText4 = readFileSync(join(WF_DIR, 'release.yml'), 'utf8')
+  const relCode4 = stripYamlComments(relText4)
+
+  check(
+    '★ publish 里有「清理旧资产」步骤',
+    /清理本 tag 的旧资产/.test(relCode4),
+    '★ Release 按 tag 复用 → 旧资产不会自动消失 → 用户会下到坏的',
+  )
+
+  // ★ 清理必须在创建 Release 之前
+  const cleanIdx = relCode4.indexOf('清理本 tag 的旧资产')
+  const createIdx = relCode4.indexOf('- name: 创建 Release')
+  check(
+    '★ 清理在「创建 Release」之前',
+    cleanIdx > -1 && createIdx > -1 && cleanIdx < createIdx,
+    '★ 顺序反了 → 清理会删掉刚上传的资产',
+  )
+
+  check(
+    '★ 清理步骤给了 GH_TOKEN（gh api 需要）',
+    /GH_TOKEN:\s*\$\{\{\s*github\.token\s*\}\}/.test(
+      relCode4.slice(cleanIdx, cleanIdx + 900),
+    ),
+  )
+}
+
 console.log(`\n${asserter.summary()}`)
 if (asserter.counts.failed > 0) process.exit(1)
