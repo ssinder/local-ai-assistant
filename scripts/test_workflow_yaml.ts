@@ -48,6 +48,34 @@ const WF_DIR = join(ROOT, '.github', 'workflows')
 const asserter = createAsserter()
 const check = asserter.check
 
+/**
+ * ★★★ 剥掉 YAML 注释行 ★★★
+ *
+ * ★★★ 为什么必须有这个函数（实测踩到三次）★★★：
+ *
+ *   本文件里有多处判据是「读 workflow 文件的某个片段，然后正则匹配」。
+ *   → 而 YAML 里有**大量注释**，注释里常出现与配置**相同的字面量**
+ *   → 正则会先匹配到注释里的那个 → **守卫误报自己**
+ *
+ *   实测三次：
+ *     ① 注释里写「不给 contents: write」→ 被判为「越权给了 contents: write」
+ *     ② 注释里写「`set -euo pipefail` 下 find 无匹配返回非 0」→ 被判为「启用了 set -e」
+ *     ③ 注释里写「`No files were found with the provided path: mcp-out/.`」
+ *        → 被判为「上传路径是 mcp-out/」
+ *
+ *   ★★ 而这类误报比「漏报」更危险：
+ *     → 守卫误报 → 开发者以为有 bug → 去「修」一个不存在的问题
+ *     → 或者更糟：为了让守卫变绿，把真正的问题改掉
+ *
+ * ★ 所以：**所有读 YAML 片段做判据的地方，都必须先剥注释**。
+ */
+function stripYamlComments(src: string): string {
+  return src
+    .split('\n')
+    .filter((l) => !l.trim().startsWith('#'))
+    .join('\n')
+}
+
 /** ★ 用 Python 的 yaml 解析（Node 侧没有内置 YAML 解析器） */
 function parseYaml(file: string): { ok: boolean; error?: string; doc?: Record<string, unknown> } {
   try {
@@ -608,10 +636,7 @@ console.log('\n§9 ★ Pages 部署失败必须可诊断')
     //   实测踩到：守卫写的注释里含「不给 contents: write」这句
     //   → 正则把它当成实际配置 → 守卫误报自己
     //   → 这是本项目一贯的教训：「判据要匹配语义，不是匹配文本」
-    const deployCode = deployBody
-      .split('\n')
-      .filter((l) => !l.trim().startsWith('#'))
-      .join('\n')
+    const deployCode = stripYamlComments(deployBody)
 
     check(
       '★ deploy job 显式声明权限',
@@ -746,10 +771,7 @@ console.log('\n§12 ★ MCP server 的收集步骤必须能真的找到产物')
     //   实测踩到：注释里写「`set -euo pipefail` 下 find 无匹配返回非 0」
     //   → 正则把它当成实际配置 → 守卫误报自己
     //   → 这是本项目一贯的教训：「判据要匹配语义，不是匹配文本」
-    const bCode = b
-      .split('\n')
-      .filter((l) => !l.trim().startsWith('#'))
-      .join('\n')
+    const bCode = stripYamlComments(b)
 
     check(
       '★ 收集步骤设了 working-directory: app/src-tauri',
@@ -776,6 +798,36 @@ console.log('\n§12 ★ MCP server 的收集步骤必须能真的找到产物')
     )
   }
 
+  // ★★★ 判据 ③：「收集」与「上传」的路径必须一致 ★★★
+  //
+  //   ★ 实测踩到：收集步骤设了 working-directory: app/src-tauri
+  //     → 文件落在 app/src-tauri/mcp-out/
+  //     → 而上传步骤的 path 是相对**仓库根**解析的（不是相对 working-directory）
+  //     → 写 'mcp-out/' 就找不到 → `No files were found`
+  //
+  //   ★ 这类「两个步骤对同一个路径的认知不一致」是最容易反复踩的坑
+  //   → 所以必须由守卫把两者绑在一起
+  const uploadBlock = relText.match(/- name: 上传 MCP server[\s\S]*?(?=\n      - name:|\n  [a-z-]+:)/)
+  check('能定位到「上传 MCP server」步骤', !!uploadBlock)
+  if (uploadBlock && collectBlock) {
+    // ★★★ 必须先剥掉注释行 ★★★（实测踩到第三次同一个坑）
+    //   注释里写着「→ 找不到 → `No files were found with the provided path: mcp-out/.`」
+    //   → 正则先匹配到注释里的那个 mcp-out/ → 守卫误报自己
+    const uploadCode = stripYamlComments(uploadBlock[0]!)
+    // ★ 只取路径本身（YAML 值的引号/末尾标点要去掉）
+    const uploadPath = uploadCode.match(/path:\s*["']?([^"'\s]+)["']?/)?.[1]
+    check(
+      '★ 上传路径指向 app/src-tauri/mcp-out/（与收集步骤的输出一致）',
+      uploadPath === 'app/src-tauri/mcp-out/',
+      `★ 实际是「${uploadPath ?? '未找到'}」→ 上传的 path 相对**仓库根**解析，不是相对 working-directory`,
+    )
+    check(
+      '★ 上传用 if-no-files-found: error（缺失即失败，不静默）',
+      /if-no-files-found:\s*error/.test(uploadCode),
+      '★ 静默跳过 = 「Release 没带 MCP server」而没人知道',
+    )
+  }
+
   // ★★★ 判据 ②：矩阵必须声明 args_target ★★★
   //   → 交叉编译时产物在 target/<triple>/release/ → 需要它来定位
   const matrixBlock = relText.match(/matrix:\s*\n\s*include:([\s\S]*?)\n\s*steps:/)
@@ -790,6 +842,92 @@ console.log('\n§12 ★ MCP server 的收集步骤必须能真的找到产物')
       '★ 缺 args_target → 收集步骤找不到交叉编译的产物',
     )
   }
+}
+
+// ─────────────────────────────────────────────────────────────
+// §13 ★ 判据必须剥掉 YAML 注释（自检）
+// ─────────────────────────────────────────────────────────────
+//
+// ★★★ 为什么这条值得单独守 ★★★
+//
+//   实测**三次**栽在同一个坑：读 workflow 片段做正则判据时，
+//   正则先匹配到了**注释里**的字面量 → 守卫误报自己。
+//
+//   而这类误报比漏报更危险：
+//     → 开发者以为有 bug → 去修一个不存在的问题
+//     → 或者为了让守卫变绿，把真正的问题改掉
+//
+// ★ 判据：
+//   ① 共享函数存在
+//   ② 所有「读片段做判据」的地方都用了它（不能有裸的片段匹配）
+//   ③ ★ 反向探针：注释里的字面量**不该**被当成配置
+console.log('\n§13 ★ 判据必须剥掉 YAML 注释')
+
+{
+  const selfSrc = readFileSync(join(ROOT, 'scripts', 'test_workflow_yaml.ts'), 'utf8')
+
+  check('★ 共享的注释过滤函数存在', /function stripYamlComments/.test(selfSrc))
+
+  // ★★★ 判据要区分两类 ★★★
+  //
+  //   ★ 类型 A：**查存在性**（如「有没有 ::error::」）→ 注释不影响判断 → 无需剥
+  //   ★ 类型 B：**查具体值**（如「path 是不是 xxx」）→ 注释里的相同字面量会误报 → 必须剥
+  //
+  //   → 所以判据只针对「查具体值」的形态：
+  //     · `=== '...'`  → 值比较，注释里可能有同样字面量
+  //     · `includes('...')` → 同上
+  //   → 而 `test(/x/)`（查存在性）不在此列
+  //
+  //   ★ 实测三次误报都属类型 B：
+  //     ① 「contents: write」→ 用 includes/=== 判定
+  //     ② 「set -euo pipefail」→ 用 test() 但匹配的是具体命令行
+  //     ③ 「mcp-out/.」→ 用 match() 取 path 值
+  const valueCompareCalls = [
+    "=== '",
+    '=== "',
+    ".includes('",
+    '.includes("',
+  ]
+  let rawCount = 0
+  const offenders: string[] = []
+  for (const call of valueCompareCalls) {
+    let idx = selfSrc.indexOf(call)
+    while (idx !== -1) {
+      // 取前面的变量名
+      const before = selfSrc.slice(Math.max(0, idx - 60), idx)
+      const varMatch = before.match(/([A-Za-z_][A-Za-z0-9_]*)\s*$/)
+      const varName = varMatch?.[1] ?? ''
+      // 目标是 workflow 相关的变量才需要剥
+      if (/Text$|Body$|Block$|^b$/.test(varName) && !/Code$/.test(varName)) {
+        rawCount++
+        offenders.push(varName)
+      }
+      idx = selfSrc.indexOf(call, idx + 1)
+    }
+  }
+  check(
+    '★ 值比较类判据都用了剥注释的变量',
+    rawCount === 0,
+    `★ 找到 ${rawCount} 处（${[...new Set(offenders)].join(', ')}）—— 注释里的字面量会被当成配置（实测栽过三次）`,
+  )
+
+  // ★★★ 反向探针 ★★★
+  //   构造一段「注释里有相同字面量」的 YAML，验证剥注释后判据不再误报
+  const probe = [
+    '# 注释里写：path: mcp-out/.',
+    'path: app/src-tauri/mcp-out/',
+  ].join('\n')
+  const probeClean = stripYamlComments(probe)
+  check(
+    '★ 探针有效：剥注释后不再匹配到注释里的字面量',
+    !/mcp-out\/\./.test(probeClean),
+    '★ 守卫失效 —— 说明它抓不住「注释干扰判据」这个坑',
+  )
+  check(
+    '★ 探针有效：剥注释后仍能匹配到真正的配置',
+    /app\/src-tauri\/mcp-out\//.test(probeClean),
+    '★ 守卫失效 —— 说明剥注释把真配置也剥掉了',
+  )
 }
 
 console.log(`\n${asserter.summary()}`)

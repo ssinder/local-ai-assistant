@@ -280,7 +280,16 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: mcp-${{ matrix.os }}-${{ matrix.args }}
-          path: mcp-out/
+          # ★★★ path 必须与「收集」步骤的输出位置一致 ★★★
+          #
+          #   ★ 实测踩到：收集步骤把文件放在 app/src-tauri/mcp-out/
+          #     （因为它设了 working-directory: app/src-tauri）
+          #     → 而上传步骤**没设** working-directory → 它在仓库根找 mcp-out/
+          #     → 找不到 → `No files were found with the provided path: mcp-out/.`
+          #
+          #   ★ 上传步骤的 path 是相对**仓库根**解析的（不是相对 working-directory）
+          #     → 所以这里必须写完整路径 app/src-tauri/mcp-out/
+          path: app/src-tauri/mcp-out/
           if-no-files-found: error
           retention-days: 14
 
