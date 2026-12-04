@@ -647,6 +647,21 @@ pub fn total_memory_gb() -> u32 {
             }
         }
     }
+    // ★★★ Linux：/proc/meminfo 的 MemTotal（实测补上）★★★
+    //
+    // ★ 之前这里**没有 Linux 分支** → 落到下面的 `16` 保守默认值
+    //   → 而 available_memory_gb() 在 Linux 上读 /proc/meminfo 得到**真实值**
+    //   → ★ 结果：Linux 机器上「可用内存」可能大于「总内存」
+    //   → 断言 available <= total 失败
+    //   → ★ 更要紧的是：64GB 的 Linux 机器会被当成 16GB → 选型全错
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
+            if let Some(kb) = platform_probe::parse_linux_memtotal_kb(&text) {
+                return platform_probe::kb_to_gb(kb);
+            }
+        }
+    }
     16 // 保守默认值
 }
 

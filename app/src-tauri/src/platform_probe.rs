@@ -96,6 +96,44 @@ pub fn parse_macos_total_memory_bytes(stdout: &str) -> Option<u64> {
     stdout.trim().parse::<u64>().ok().filter(|v| *v > 0)
 }
 
+/// ★★★ 解析 Linux 的 `/proc/meminfo` 里的 `MemTotal`（KB）
+///
+/// 输入形如：
+/// ```text
+/// MemTotal:       16316012 kB
+/// MemFree:         1234567 kB
+/// ```
+///
+/// ★ 为什么需要它（实测踩到）：
+///   → `total_memory_gb()` 原本只有 macOS 与 Windows 分支
+///   → **Linux 上没有任何分支** → 落到硬编码的 `16`（保守默认值）
+///   → 而 `available_memory_gb()` 在 Linux 上读 `/proc/meminfo` 得到**真实值**
+///   → ★ 结果：Linux 机器上「可用内存」可能**大于**「总内存」
+///   → 断言 `available <= total` 直接失败
+///   → ★ 也就是说：**64GB 的 Linux 机器会被误判成 16GB**
+///     → 所有模型档位都算错 → 用户拿到错误的选型建议
+///
+/// ★ 取 `MemTotal:` 那一行的第二个字段（KB）。
+pub fn parse_linux_memtotal_kb(meminfo: &str) -> Option<u64> {
+    for line in meminfo.lines() {
+        let rest = match line.strip_prefix("MemTotal:") {
+            Some(r) => r,
+            None => continue,
+        };
+        // 第二个字段是数值（`16316012 kB`）
+        let kb = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+        if kb > 0 {
+            return Some(kb);
+        }
+    }
+    None
+}
+
+/// ★★★ KB → GB（向下取整）
+pub fn kb_to_gb(kb: u64) -> u32 {
+    (kb / 1024 / 1024) as u32
+}
+
 /// ★★★ 字节 → GB（向下取整，与旧行为一致）
 pub fn bytes_to_gb(bytes: u64) -> u32 {
     (bytes / 1024 / 1024 / 1024) as u32
@@ -224,5 +262,61 @@ mod tests {
     #[test]
     fn wmic_without_numbers_returns_none() {
         assert_eq!(parse_wmic_total_memory_kb("TotalVisibleMemorySize\n"), None);
+    }
+}
+
+#[cfg(test)]
+mod linux_memtotal_tests {
+    use super::*;
+
+    /// ★ 真实 /proc/meminfo 的片段（实测抓的）
+    const REAL: &str = "MemTotal:       16316012 kB\nMemFree:         1234567 kB\nMemAvailable:   9876543 kB\n";
+
+    #[test]
+    fn parses_memtotal_kb() {
+        assert_eq!(parse_linux_memtotal_kb(REAL), Some(16316012));
+    }
+
+    #[test]
+    fn parses_memtotal_with_odd_spacing() {
+        let s = "MemTotal:  16777216 kB\n";
+        assert_eq!(parse_linux_memtotal_kb(s), Some(16777216));
+    }
+
+    #[test]
+    fn ignores_other_lines() {
+        let s = "MemFree: 1234 kB\nMemTotal: 8192 kB\nSwapTotal: 0 kB\n";
+        assert_eq!(parse_linux_memtotal_kb(s), Some(8192));
+    }
+
+    #[test]
+    fn missing_memtotal_is_none() {
+        assert_eq!(parse_linux_memtotal_kb("MemFree: 1234 kB\n"), None);
+        assert_eq!(parse_linux_memtotal_kb(""), None);
+    }
+
+    #[test]
+    fn zero_is_rejected() {
+        // ★ 0 会被当成「没有内存」→ 必须拒绝
+        assert_eq!(parse_linux_memtotal_kb("MemTotal: 0 kB\n"), None);
+    }
+
+    #[test]
+    fn kb_to_gb_floors() {
+        assert_eq!(kb_to_gb(16316012), 15);
+        assert_eq!(kb_to_gb(16777216), 16);
+        assert_eq!(kb_to_gb(64 * 1024 * 1024), 64);  // 64GB
+    }
+
+    /// ★★★ 判决性实验：64GB 机器不能被当成 16GB ★★★
+    ///
+    /// ★ 这是本修复的核心价值：
+    ///   → 修复前 Linux 上总内存**恒为 16**（硬编码）
+    ///   → 64GB 的机器会被误判 → 选型档位算错
+    #[test]
+    fn sixty_four_gb_machine_is_not_misread_as_sixteen() {
+        let meminfo = "MemTotal:       67108864 kB\n";
+        let kb = parse_linux_memtotal_kb(meminfo).unwrap();
+        assert_eq!(kb_to_gb(kb), 64);
     }
 }
