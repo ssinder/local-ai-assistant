@@ -149,6 +149,56 @@ jobs:
           OUT="ci-diagnostics/test-output.txt"
           [ -f "$OUT" ] || { echo "::notice::没有测试输出文件"; exit 0; }
 
+          # ★★★ 逐段重跑，精确找出失败的那一段 ★★★
+          #
+          #   ★ 为什么需要（实测踩到）：
+          #     主链是 && 串联 → 失败就停
+          #     → 「最后进入的脚本」只能推断失败点（可能不准）
+          #     → ★ 而逐段重跑能**精确知道**哪一段返回非 0
+          #   → 代价：再跑一遍（约 1 分钟）—— 只在失败时才需要，CI 时间可接受
+          #
+          #   ★ 用 `npm run <段>` 逐个跑（而不是 `npm test`）
+          #     → 因为要拿到「每一段各自的退出码」
+          FAILED_SEG=""
+          # ★ 只输出**脚本名**（如 test:gamma），与 LAST_OK 的格式一致
+          node -e '
+            const pkg = require("./package.json");
+            const chain = pkg.scripts.test.split("&&").map(s => s.trim());
+            for (const seg of chain) {
+              const m = seg.match(/^npm run ([\w:.-]+)/);
+              if (m) console.log(m[1]);
+            }
+          ' > /tmp/chain-segs.txt 2>/dev/null || true
+          if [ -s /tmp/chain-segs.txt ]; then
+            # ★★ 只重跑「最后进入的脚本」**及其之后**的段 ★★
+            #   → 失败点一定在这个范围内（&& 串联，失败点之后的段根本没跑）
+            #   → 而前面的段已经成功过了 → 不必重跑（省 90% 时间）
+            # ★★ 格式必须与主链段名一致 ★★
+            #   → npm 输出的是「test:gamma」，主链段是「npm run test:gamma」
+            #   → 所以两边都只取**脚本名部分**（去掉 "npm run " 前缀）
+            LAST_OK=$(grep -oE '^> [^ ]+ +(test|typecheck)[a-z0-9:_-]*' "$CLEAN" 2>/dev/null | tail -1 | awk '{print $NF}')
+            STARTED=0
+            if [ -n "$LAST_OK" ]; then STARTED=1; fi
+            while read -r SEG; do
+              [ -n "$SEG" ] || continue
+              # ★ 已经进入过「最后进入的脚本」之后 → 从这里开始逐段试
+              if [ "$STARTED" = "1" ] && [ "$SEG" = "$LAST_OK" ]; then
+                STARTED=2
+              fi
+              [ "$STARTED" = "2" ] || continue
+              npm run "$SEG" > /tmp/seg-one.out 2>&1
+              RC=$?
+              if [ "$RC" -ne 0 ]; then
+                FAILED_SEG="$SEG"
+                echo "===== ✗ 失败段：$SEG（退出码 $RC）=====" >> /tmp/chain-fail.log
+                # ★ 该段的完整输出（去掉 ANSI）
+                sed -e $'s/\033\[[0-9;]*m//g' /tmp/seg-one.out | tail -50 >> /tmp/chain-fail.log
+                echo "===== 该段结束 =====" >> /tmp/chain-fail.log
+                break
+              fi
+            done < /tmp/chain-segs.txt
+          fi
+
           # ★★★ 抓失败标记 —— 必须兼容 ANSI 转义码 ★★★
           #
           #   ★ 实测踩到：输出里含 ANSI 转义码（^[[1m 等），
@@ -174,6 +224,12 @@ jobs:
           #
           #   ★ 截断用 shell 的 ${var:0:N} —— 纯 shell，无外部命令
           trim() { printf '%s' "$1" | cut -c1-"${2:-950}"; }
+
+          # ★★★ 失败段的精确信息（最有用）★★★
+          if [ -n "$FAILED_SEG" ]; then
+            SEG_OUT="$(sed -e $'s/\033\[[0-9;]*m//g' /tmp/chain-fail.log 2>/dev/null | tr '\n' '%0A')"
+            echo "::error title=失败的测试段::$FAILED_SEG — $(trim "$SEG_OUT" 950)"
+          fi
 
           if [ -n "$FAIL_LINES" ]; then
             # ★ 注解消息用 %0A 编码换行，否则多行会被当成一条命令
