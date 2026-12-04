@@ -256,7 +256,8 @@ jobs:
           RUN_SUMMARY=$(grep -E "^run [0-9] exit code" ci-diagnostics/env.txt 2>/dev/null | tr '\n' ' ')
           FAILED_RUNS=$(grep -c "exit code: 0" ci-diagnostics/env.txt 2>/dev/null || echo 0)
           if [ -n "$RUN_SUMMARY" ]; then
-            echo "::notice title=连跑 3 次的退出码::$RUN_SUMMARY"
+            # ★ 变量插值 → 长度不可控 → 先截断再直接 echo（不接管道）
+            echo "::notice title=连跑 3 次的退出码::$(printf '%s' "$RUN_SUMMARY" | cut -c1-950)"
           fi
 
           # ★★★ 失败段的精确信息（最有用）★★★
