@@ -127,3 +127,35 @@ export function checkThrows(
     return false
   }
 }
+
+/**
+ * ★★★ 剥掉源码里的注释行 ★★★
+ *
+ * ★★★ 为什么必须有这个函数（实测栽过四次）★★★：
+ *
+ *   本项目大量守卫是「读某个源文件 → 用正则判据匹配」的形态。
+ *   → 而源文件里有**大量注释**，注释里常出现与被判定对象**相同的字面量**
+ *   → 正则会先匹配到注释里的那个 → **守卫误报自己**
+ *
+ *   实测四次：
+ *     ① 注释「不给 contents: write」→ 被判为「越权给了 contents: write」
+ *     ② 注释「`set -euo pipefail` 下 find 无匹配返回非 0」→ 被判为「启用了 set -e」
+ *     ③ 注释「`No files were found with the provided path: mcp-out/.`」
+ *        → 被判为「上传路径是 mcp-out/」
+ *     ④ 注释「原来的做法：await sleep(3500)」→ 被判为「有长死等」
+ *
+ * ★★ 而这类误报比「漏报」更危险：
+ *   → 守卫误报 → 开发者以为有 bug → 去修一个**不存在**的问题
+ *   → 或者更糟：为了让守卫变绿，把真正的问题改掉
+ *
+ * ★ 正确用法：**所有「读源码做字面量判据」的地方都要先剥注释**。
+ *
+ * @param src 源码文本
+ * @param prefix 注释前缀（默认 `//`；YAML 用 `#`）
+ */
+export function stripComments(src: string, prefix = '//'): string {
+  return src
+    .split('\n')
+    .filter((l) => !l.trim().startsWith(prefix))
+    .join('\n')
+}

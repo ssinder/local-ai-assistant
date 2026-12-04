@@ -28,7 +28,7 @@
 import { execFileSync } from 'node:child_process'
 import { readFileSync, readdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { createAsserter } from './test_assert.ts'
+import { createAsserter, stripComments } from './test_assert.ts'
 // ★★★ 用 Node 的 yaml 包解析，**不依赖 Python** ★★★
 //
 // ★★★★ 实测踩到（CI 的 macOS runner 上失败）：
@@ -69,12 +69,8 @@ const check = asserter.check
  *
  * ★ 所以：**所有读 YAML 片段做判据的地方，都必须先剥注释**。
  */
-function stripYamlComments(src: string): string {
-  return src
-    .split('\n')
-    .filter((l) => !l.trim().startsWith('#'))
-    .join('\n')
-}
+// ★ YAML 的注释前缀是 `#`
+const stripYamlComments = (src: string): string => stripComments(src, '#')
 
 /** ★ 用 Python 的 yaml 解析（Node 侧没有内置 YAML 解析器） */
 function parseYaml(file: string): { ok: boolean; error?: string; doc?: Record<string, unknown> } {

@@ -34,9 +34,45 @@ import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 
 const ROOT = process.cwd()
-const CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
-const CDP_PORT = 9401
-const HTTP_PORT = 9402
+// ★★★ Chrome 路径必须**自动探测**，不能硬编码 ★★★
+//
+// ★ 实测踩到：原来硬编码 '/Applications/Google Chrome.app/...'
+//   → ★ CI 的 macOS runner 上 Chrome 装在别处
+//     （GitHub runner 用的是 /Applications/Google Chrome.app，
+//      但路径可能随 runner 镜像变化）
+//   → 找不到就抛「ENOENT」→ flaky 或直接失败
+//
+// ★ 同时支持环境变量覆盖（CI 或本地可用 CHROME_PATH 指定）
+const CHROME_CANDIDATES = [
+  process.env.CHROME_PATH,
+  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  '/Applications/Chromium.app/Contents/MacOS/Chromium',
+  '/usr/bin/google-chrome',
+  '/usr/bin/google-chrome-stable',
+  '/usr/bin/chromium',
+  '/usr/bin/chromium-browser',
+].filter(Boolean)
+
+function findChrome() {
+  for (const p of CHROME_CANDIDATES) {
+    if (existsSync(p)) return p
+  }
+  return null
+}
+// ★★★ 端口必须动态分配 ★★★
+//
+// ★ 实测踩到（CI 上 macOS 偶发失败，exit 1）：
+//   失败信息是 `TypeError: fetch failed`（连 CDP 的 /json 都取不到）
+//   → ★ 根因是**固定端口**（9401/9402）：
+//     · 端口被占用 → 浏览器起不来 → fetch 连不上
+//     · 上一次运行的浏览器还没退干净 → 端口还在 TIME_WAIT
+//   → 固定端口在 CI 上必然是 flaky 源
+//   → 修法：让 OS 分配空闲端口（listen(0)），把实际端口读回来
+//
+// ★ 对 CDP 端口：Chrome 用 --remote-debugging-port=0 时会自己选端口，
+//   实际端口写在 DevToolsActivePort 文件里 → 从那里读
+let CDP_PORT = 0
+let HTTP_PORT = 0
 
 let passed = 0
 let failed = 0
@@ -216,12 +252,34 @@ async function main() {
     res.setHeader('Content-Type', mime)
     res.end(readFileSync(fp))
   })
-  await new Promise((r) => server.listen(HTTP_PORT, '127.0.0.1', r))
+  // ★ 动态端口：让 OS 选空闲端口，然后把实际端口读回来
+  await new Promise((r) => server.listen(0, '127.0.0.1', r))
+  HTTP_PORT = server.address().port
 
   console.log('\n\x1b[1m§2 在真实浏览器里解析 PDF\x1b[0m')
   const profile = join(tmpdir(), 'chrome-pdf-verify')
+  // ★★★ 先自己占一个空闲端口，再交给 Chrome ★★★
+  //   → 为什么不用 --remote-debugging-port=0：
+  //     Chrome 会自己选端口，但**不告诉你选了哪个**
+  //     → 得从 profile/DevToolsActivePort 文件里读（多一层不确定性）
+  //   → 自己选一个空闲端口交给 Chrome → 确定性强
+  const probe = createServer()
+  await new Promise((r) => probe.listen(0, '127.0.0.1', r))
+  CDP_PORT = probe.address().port
+  await new Promise((r) => probe.close(r))
+  const chromePath = findChrome()
+  if (!chromePath) {
+    console.log('  ✗ 找不到 Chrome/Chromium')
+    console.log(`      试过：${CHROME_CANDIDATES.join('、')}`)
+    console.log('      → macOS: brew install --cask google-chrome')
+    console.log('      → Linux: sudo apt-get install -y google-chrome-stable')
+    console.log('      → 或用环境变量指定：CHROME_PATH=/path/to/chrome')
+    failed++
+    throw new Error('找不到 Chrome')
+  }
+  console.log(`  · 用 Chrome：${chromePath}`)
   const chrome = spawn(
-    CHROME,
+    chromePath,
     [
       '--headless=new',
       '--disable-gpu',
@@ -238,9 +296,31 @@ async function main() {
   )
 
   try {
-    await sleep(3500)
-    const list = await (await fetch(`http://127.0.0.1:${CDP_PORT}/json`)).json()
-    const page = list.find((t) => t.type === 'page')
+    // ★★★ 不要「睡死 3.5 秒」→ 改成「轮询直到就绪」 ★★★
+    //
+    //   ★ 原来的做法：await sleep(3500) 然后 fetch 一次
+    //   ★ 问题：
+    //     · 慢机器上 3.5 秒不够 → fetch failed → flaky
+    //     · 快机器上 3.5 秒纯属浪费
+    //   ★ 改成轮询：最多等 20 秒，每 250ms 试一次 → 就绪即继续
+    //     → 既不 flaky 也不浪费时间
+    let list = null
+    let lastErr = null
+    for (let attempt = 0; attempt < 80; attempt++) {
+      try {
+        const resp = await fetch(`http://127.0.0.1:${CDP_PORT}/json`)
+        if (resp.ok) {
+          list = await resp.json()
+          if (Array.isArray(list) && list.length > 0) break
+        }
+      } catch (e) {
+        lastErr = e
+      }
+      await sleep(250)
+    }
+    check('CDP 就绪（轮询而非死等）', Array.isArray(list) && list.length > 0,
+      lastErr ? `最后一次错误：${lastErr.message}` : '超时未就绪')
+    const page = (list ?? []).find((t) => t.type === 'page')
     check('找到浏览器页面', !!page)
 
     const ws = new WebSocket(page.webSocketDebuggerUrl)
