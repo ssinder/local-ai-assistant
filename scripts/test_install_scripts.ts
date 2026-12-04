@@ -323,5 +323,49 @@ console.log('\n§8 ★ 产物名必须可用')
   )
 }
 
+// ─────────────────────────────────────────────────────────────
+// §9 ★ 安装脚本的实测踩坑必须守住
+// ─────────────────────────────────────────────────────────────
+//
+// ★★★ 判据 ①：hdiutil attach 不能用 -quiet ★★★
+//
+//   ★ 实测踩到：`-quiet` 抑制了 hdiutil 的输出，
+//     而挂载点路径正是在输出里 → grep 拿不到 → 「挂载 dmg 失败」
+//     → ★ 但 dmg 明明挂载成功了（手动跑能挂上）
+//     → 表现为「安装失败」，但真实原因只是取不到路径
+//
+// ★★★ 判据 ②：下载要有重试 + HTTP/1.1 回退 ★★★
+//
+//   ★ 实测踩到：GitHub release 的 CDN 在 HTTP/2 下偶发分帧错误 / 502
+//     → 而这是**分发漏斗最上游** → 失败 = 用户第一步就放弃
+//   → 与 setup_sidecar_binaries.py 用同一套策略
+console.log('\n§9 ★ 安装脚本的实测踩坑')
+
+{
+  check(
+    '★ install.sh 不用 hdiutil -quiet（它会抑制挂载点输出）',
+    !/hdiutil attach[^\n]*-quiet/.test(sh),
+    '★ 挂载点路径在 hdiutil 的输出里 → -quiet 会让脚本以为挂载失败',
+  )
+  check(
+    '★ install.sh 从 hdiutil 输出里取挂载点',
+    /hdiutil attach[\s\S]{0,200}?grep -o '\/Volumes\//.test(sh),
+  )
+  check(
+    '★ install.sh 的下载有重试',
+    /--retry/.test(sh),
+    '★ 这是分发漏斗最上游 → 一次网络抖动 = 一个流失用户',
+  )
+  check(
+    '★ install.sh 的下载有 HTTP/1.1 回退',
+    /--http1\.1/.test(sh),
+    '★ GitHub release 的 CDN 在 HTTP/2 下偶发分帧错误',
+  )
+  check(
+    '★ install.sh 优先装到 /Applications（并记住实际路径）',
+    /\/Applications\//.test(sh) && /APP_PATH=/.test(sh),
+    '★ 提示必须说**实际装到哪**，不能想当然',
+  )}
+
 console.log(`\n${asserter.summary()}`)
 if (asserter.counts.failed > 0) process.exit(1)

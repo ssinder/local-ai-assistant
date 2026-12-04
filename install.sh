@@ -192,32 +192,71 @@ install_binary() {
   fi
 
   say "  下载：${url##*/}"
-  if ! curl -fL --progress-bar "$url" -o "$PREFIX/app.dmg" 2>/dev/null; then
+  # ★★★ 下载要有重试 + HTTP/1.1 回退 ★★★
+  #
+  #   ★ 实测踩到：GitHub release 的 CDN 在 HTTP/2 下偶发分帧错误 / 502
+  #     → 而这是**分发漏斗最上游** —— 失败 = 用户第一步就放弃
+  #   → 与 setup_sidecar_binaries.py 用同一套策略（保持一致）
+  #
+  #   ★ 策略：HTTP/2 → HTTP/1.1，各重试 2 次
+  DOWNLOADED=0
+  for EXTRA in "" "--http1.1"; do
+    for ATTEMPT in 1 2; do
+      # shellcheck disable=SC2086
+      if curl -fL $EXTRA --retry 2 --retry-delay 2 \
+           --connect-timeout 30 --max-time 900 \
+           --progress-bar "$url" -o "$PREFIX/app.dmg" 2>/dev/null; then
+        DOWNLOADED=1
+        break 2
+      fi
+      [ "$ATTEMPT" -lt 2 ] && say "  · 下载失败，重试…"
+    done
+  done
+  if [ "$DOWNLOADED" -ne 1 ]; then
     warn "下载失败：${url}"
+    warn "  → 可能是网络问题（已尝试 HTTP/2 与 HTTP/1.1 各 2 次）"
+    warn "  → 或手动下载：${url}"
     return 1
   fi
 
   if [ "$PLATFORM" = "apple-darwin" ]; then
     say "  挂载并安装…"
     local mount app
-    mount="$(hdiutil attach "$PREFIX/app.dmg" -nobrowse -quiet | grep -o '/Volumes/.*' | head -1)"
-    [ -n "$mount" ] || die "挂载 dmg 失败"
-    # ★ app 名是中文「本地 AI 助手.app」→ 必须用通配而非硬编码名 ★
+    # ★★★ 不能用 -quiet ★★★
+    #
+    #   ★ 实测踩到：`-quiet` 会**抑制 hdiutil 的输出**
+    #     → 而挂载点路径正是在输出里 → grep 拿不到 → 「挂载 dmg 失败」
+    #     → ★ 但 dmg 明明挂载成功了（手动跑能挂上）
+    #     → 表现为「安装失败」，但真实原因只是取不到路径
+    #
+    #   → 改法：不用 -quiet，从输出里取挂载点
+    MOUNT_OUT=$(hdiutil attach "$PREFIX/app.dmg" -nobrowse 2>&1)
+    mount="$(echo "$MOUNT_OUT" | grep -o '/Volumes/.*' | head -1)"
+    if [ -z "$mount" ]; then
+      # ★ 兜底：挂载其实成功了，只是输出格式变了 → 用 hdiutil info 找最新的
+      mount="$(hdiutil info 2>/dev/null | grep -o '/Volumes/[^ ]*' | tail -1)"
+    fi
+    [ -n "$mount" ] || die "挂载 dmg 失败：$(echo "$MOUNT_OUT" | tail -3)"
+    # ★ app 名用通配找，不硬编码
+    #   （productName 现在是英文「Local AI Assistant.app」，
+    #     但不同版本/平台可能不同 → 通配最稳）
     app="$(find "$mount" -maxdepth 1 -name '*.app' -print -quit 2>/dev/null)"
     if [ -z "$app" ]; then
       hdiutil detach "$mount" -quiet || true
       die "dmg 里没找到 .app（可能不是桌面端安装包）"
     fi
     # 优先装到 /Applications（用户能直接从启动台打开）
+    # ★ 记录**实际装到哪** —— 收尾提示要用它，不能想当然
+    #   （实测踩到：装到了 /Applications，但提示写的是 $PREFIX → 用户找不到）
     if cp -R "$app" /Applications/ 2>/dev/null; then
-      hdiutil detach "$mount" -quiet || true
-      ok "已安装到 /Applications/$(basename "$app")"
+      APP_PATH="/Applications/$(basename "$app")"
     else
       # /Applications 没权限 → 退回用户目录
       cp -R "$app" "$PREFIX/" 2>/dev/null || warn "拷贝失败"
-      hdiutil detach "$mount" -quiet || true
-      ok "已安装到 ${PREFIX}/$(basename "$app")"
+      APP_PATH="${PREFIX}/$(basename "$app")"
     fi
+    hdiutil detach "$mount" -quiet || true
+    ok "已安装到 ${APP_PATH}"
   else
     # Linux：产物可能是 AppImage，也可能是 tar.gz
     if file "$PREFIX/app.dmg" | grep -qi 'appimage'; then
@@ -319,8 +358,8 @@ ${G}安装完成。${N}
   模型目录：${MODEL_DIR}
 
 ${B}下一步${N}
-  1. 打开应用（macOS）：${PREFIX}/local-ai-assistant.app
-     或从「应用程序」里找到「本地 AI 助手」
+  1. 打开应用：${APP_PATH:-${PREFIX}}
+     （在「应用程序」里叫「本地 AI 助手」）
   2. 点「检测我的电脑并自动配置」→ 它会告诉你这台机器能跑哪一档模型
   3. 选模型文件夹 → 点「一键下载推荐模型」（如果第 2 步跳过了下载）
 
