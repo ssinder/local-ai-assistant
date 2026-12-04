@@ -179,9 +179,18 @@ jobs:
             LAST_OK=$(grep -oE '^> [^ ]+ +(test|typecheck)[a-z0-9:_-]*' "$CLEAN" 2>/dev/null | tail -1 | awk '{print $NF}')
             STARTED=0
             if [ -n "$LAST_OK" ]; then STARTED=1; fi
+            # ★★★ 逐段跑，**记录所有非 0 的段** ★★★
+            #
+            #   ★ 为什么记录全部而不是第一个就 break：
+            #     实测踩到：`test:ceiling` 会**故意**打印错误信息（测错误路径）
+            #     但它**自己返回 0** → 如果只看「第一个非 0」会误判
+            #     → 所以记录全部非 0 段，让失败点自己浮出来
+            #
+            #   ★ 为什么从中途开始：&& 串联 → 失败点之后的段根本没跑
+            #     → 但「记录全部」需要知道**哪些段真的跑了**
+            #     → 所以从中途开始跑，把所有非 0 都记下来
             while read -r SEG; do
               [ -n "$SEG" ] || continue
-              # ★ 已经进入过「最后进入的脚本」之后 → 从这里开始逐段试
               if [ "$STARTED" = "1" ] && [ "$SEG" = "$LAST_OK" ]; then
                 STARTED=2
               fi
@@ -189,14 +198,15 @@ jobs:
               npm run "$SEG" > /tmp/seg-one.out 2>&1
               RC=$?
               if [ "$RC" -ne 0 ]; then
-                FAILED_SEG="$SEG"
                 echo "===== ✗ 失败段：$SEG（退出码 $RC）=====" >> /tmp/chain-fail.log
                 # ★ 该段的完整输出（去掉 ANSI）
                 sed -e $'s/\033\[[0-9;]*m//g' /tmp/seg-one.out | tail -50 >> /tmp/chain-fail.log
                 echo "===== 该段结束 =====" >> /tmp/chain-fail.log
-                break
+                # ★ 不 break —— 继续跑，把所有失败段都记下来
               fi
             done < /tmp/chain-segs.txt
+            # ★ 第一个失败段（用于标题）
+            FAILED_SEG=$(grep -m1 -oE '✗ 失败段：[^（]+' /tmp/chain-fail.log 2>/dev/null | sed 's/✗ 失败段：//' || true)
           fi
 
           # ★★★ 抓失败标记 —— 必须兼容 ANSI 转义码 ★★★
