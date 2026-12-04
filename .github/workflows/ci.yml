@@ -126,6 +126,36 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
+      # ★★★ 把失败详情变成**注解**（机器可读 + 零权限门槛）★★★
+      #
+      #   ★★★ 为什么这是关键的一步 ★★★
+      #     实测踩到：前两版诊断都「加了但仍查不到原因」：
+      #       · gh run view --log        → 403 Must have admin rights
+      #       · gh run download artifact → 401 Requires authentication
+      #       · job 摘要                → 页面能看到，但**API 读不到**
+      #     → 而 `::error::` 注解走的是 check-runs/annotations 端点
+      #     → ★ 那个端点**不需要 admin**，公开仓库甚至不需要 token
+      #     → 也**机器可读** → 失败原因能被程序自动取走
+      - name: 失败详情写进注解（机器可读）
+        if: always()
+        working-directory: app
+        run: |
+          set +e
+          OUT="ci-diagnostics/test-output.txt"
+          [ -f "$OUT" ] || { echo "::notice::没有测试输出文件"; exit 0; }
+
+          # ★ 抓出所有失败标记（✗）及其说明行 —— 这是「哪道护栏拦住了什么」
+          FAIL_LINES=$(grep -n -A2 '✗' "$OUT" 2>/dev/null | head -40)
+          if [ -n "$FAIL_LINES" ]; then
+            # ★★★ 关键：写成注解 → 可被 API 读到 ★★★
+            # ★ 注解消息用 %0A 编码换行，否则多行会被当成一条命令
+            echo "::error title=测试链失败::$(echo "$FAIL_LINES" | head -12 | tr '\n' '%0A')"
+          else
+            # ★ 没有 ✗ 但退出码非 0 → 说明是**脚本级**失败（崩了/超时/环境问题）
+            #   → 这类失败没有断言输出，只能靠尾部日志判断
+            echo "::error title=测试链异常退出（无断言失败标记）::$(tail -20 "$OUT" | tr '\n' '%0A' | head -c 1800)"
+          fi
+
       - name: 上传测试诊断信息
         if: always()
         uses: actions/upload-artifact@v4

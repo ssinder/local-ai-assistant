@@ -567,6 +567,27 @@ console.log('\n§8 ★ CI 失败必须可诊断')
     /if:\s*always\(\)[\s\S]{0,2000}?GITHUB_STEP_SUMMARY/.test(ciText),
     '★ 只在失败时写摘要 → 偶发失败无法对比',
   )
+
+  // ★★★ 注解（::error::）—— 这是**唯一机器可读**的失败原因出口 ★★★
+  //
+  //   ★★★ 为什么它不可替代（实测踩到三轮）★★★：
+  //     · artifact 下载  → 401 Requires authentication
+  //     · Actions 日志   → 403 Must have admin rights
+  //     · job 摘要       → 页面能看到，但 **API 读不到**（output.summary 为 null）
+  //     → 三条路都堵死 → 失败原因确实「查不到」
+  //   → 而 `::error::` 注解走 check-runs/annotations 端点
+  //     → **不需要 admin**、公开仓库**不需要 token**、**机器可读**
+  //   → 所以这是让失败原因「能被程序自动取走」的唯一通路。
+  check(
+    '★ CI 把失败详情写进注解（::error::，机器可读且无需 admin 权限）',
+    /::error/.test(ciText),
+    '★ artifact / 日志 / 摘要三条路都查不到失败原因 → 注解是唯一机器可读的出口',
+  )
+  check(
+    '★ 注解步骤用 if: always()',
+    /if:\s*always\(\)[\s\S]{0,2000}?::error/.test(ciText),
+    '★ 不写注解 → 失败时又变成「只知道红了，不知道为什么」',
+  )
 }
 
 console.log('\n§9 ★ Pages 部署失败必须可诊断')
