@@ -307,12 +307,24 @@ if (releaseDoc) {
   }
 
   const publishJob = jobs['publish']
+  // ★★★ 这里曾经断言「publish 依赖 build-intel」—— 那是**错的** ★★★
+  //
+  //   ★ 曾经的意图：让 Intel 缺失时也能发布（靠 if: always()）
+  //   ★ 但 GitHub 的语义是：job 必须等**所有 needs 完成**才启动
+  //     → `if: always()` 只保证「依赖失败时也跑」，**不保证「不等依赖」**
+  //   → 结果：Intel 排队（实测 25+ 分钟）→ publish 干等
+  //   → 表现极具误导性：「两个平台都构建成功了，但 Release 一直不出现」
+  //
+  //   → 正确设计：publish **不依赖** build-intel，
+  //     另设 backfill-intel 在 Intel 迟到时补传。
+  //   （详细判据见 §14）
   check(
-    '★ publish 依赖 build-intel',
-    Array.isArray(publishJob?.needs) && publishJob.needs.includes('build-intel'),
+    '★ publish **不**依赖 build-intel（否则 Intel 排队会拖住发布）',
+    Array.isArray(publishJob?.needs) && !publishJob.needs.includes('build-intel'),
+    `实际 needs: ${JSON.stringify(publishJob?.needs)}`,
   )
   check(
-    '★ publish 用 if: always()（Intel 缺失也要发布）',
+    '★ publish 用 if: always()（构建失败也要跑，让断言拦住空 Release）',
     String(publishJob?.if ?? '').includes('always()'),
     `实际 if: ${publishJob?.if}`,
   )
@@ -927,6 +939,64 @@ console.log('\n§13 ★ 判据必须剥掉 YAML 注释')
     '★ 探针有效：剥注释后仍能匹配到真正的配置',
     /app\/src-tauri\/mcp-out\//.test(probeClean),
     '★ 守卫失效 —— 说明剥注释把真配置也剥掉了',
+  )
+}
+
+// ─────────────────────────────────────────────────────────────
+// §14 ★ publish 不能被 Intel 排队拖住
+// ─────────────────────────────────────────────────────────────
+//
+// ★★★ 为什么（实测踩到，本轮定位）★★★
+//
+//   ★ GitHub 的语义：job 必须等**所有 needs 完成**才启动
+//     （无论成功失败）→ `if: always()` 只保证「依赖失败时也跑」，
+//     **不保证「不等依赖」**。
+//   ★ 所以 `needs: [verify, build, build-intel]` = publish 必须等 Intel
+//   ★ 而 macos-13 的 runner 池常年排不上（实测排队 25+ 分钟）
+//   → ★ 结果：**两个平台都构建成功了，但 Release 一直不出现**
+//   → 表现极具误导性（看起来像「构建成功了但发布失败」）
+//
+// ★ 判据：
+//   ① publish 的 needs 里**不能**有 build-intel
+//   ② 必须有补传机制（backfill-intel），否则 Intel 版永远进不了 Release
+//   ③ 补传 job 的 artifact 名必须与 build-intel 的上传名一致
+console.log('\n§14 ★ publish 不能被 Intel 排队拖住')
+
+{
+  const relText2 = readFileSync(join(WF_DIR, 'release.yml'), 'utf8')
+  const relCode = stripYamlComments(relText2)
+
+  // ① publish 的 needs
+  const publishNeeds = relCode.match(/publish:[\s\S]*?needs:\s*\[([^\]]*)\]/)?.[1] ?? ''
+  check(
+    '★ publish 的 needs 里没有 build-intel',
+    !/build-intel/.test(publishNeeds),
+    `★ needs = [${publishNeeds.trim()}] → Intel 排队会拖住整个发布（实测踩到）`,
+  )
+  check(
+    '★ publish 仍依赖 verify 与 build',
+    /verify/.test(publishNeeds) && /\bbuild\b/.test(publishNeeds),
+    '★ 真正必需的依赖不能少',
+  )
+
+  // ② 补传机制存在
+  check(
+    '★ 有补传 Intel 产物的机制（backfill-intel）',
+    /backfill-intel:/.test(relCode),
+    '★ publish 不等 Intel → 代价是 Release 缺 Intel 版 → 必须有补传',
+  )
+  check(
+    '★ 补传 job 等 build-intel 与 publish',
+    /backfill-intel:[\s\S]{0,400}?needs:[\s\S]{0,120}?build-intel/.test(relCode),
+    '★ 补传必须等 Intel 构建完成',
+  )
+
+  // ③ artifact 名一致
+  const uploadNames = [...relCode.matchAll(/name:\s*app-macos-intel[^\n]*/g)].map((m) => m[0].trim())
+  check(
+    '★ Intel artifact 名在上传与下载两处一致',
+    uploadNames.length >= 2 && uploadNames.every((n) => n === uploadNames[0]),
+    `★ 实测：${uploadNames.join(' | ')}`,
   )
 }
 

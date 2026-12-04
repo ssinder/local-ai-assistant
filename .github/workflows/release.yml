@@ -368,9 +368,25 @@ jobs:
   # ── 发布：把产物挂到 GitHub Release ──
   publish:
     name: 发布到 GitHub Release
-    needs: [verify, build, build-intel]
-    # ★★ `always()` —— 即使 build-intel 失败/被跳过也要发布 ★★
-    #   → Intel 版缺失不该让整个 Release 发不出来
+    # ★★★ needs 里**不能**有 build-intel ★★★
+    #
+    #   ★★★ 为什么（实测踩到，本轮终于定位）★★★：
+    #     GitHub 的语义是：job 必须等**所有 needs 完成**才启动
+    #     （无论成功还是失败）→ `if: always()` 只保证「依赖失败时也跑」，
+    #     **不保证「不等依赖」**。
+    #     → 所以 build-intel 在 needs 里 = publish 必须等它
+    #     → 而 macos-13 的 runner 池常年排不上（实测排队 25+ 分钟）
+    #     → ★ 结果：**Intel 排队把整个 Release 拖住了**
+    #     → 表现是「两个平台都构建成功了，但 Release 一直不出现」
+    #
+    #   ★ 而 build-intel 的定位本来就是「不阻塞发布」
+    #     → 它不该是 publish 的依赖
+    #     → 移出 needs 后：publish 只等 verify + build（真正必需的两个）
+    #     → Intel 迟到的话，publish 照常发；Intel 产物会被后续的
+    #       「补传」流程补上（或者接受该版本没有 Intel 版 —— README 已如实标注）
+    needs: [verify, build]
+    # ★★ `always()` —— 即使 verify/build 失败也要跑 publish ★★
+    #   → 这样「构建全挂」时 publish 会跑，但下面的断言会拦住空 Release
     if: always()
     runs-on: ubuntu-latest
     permissions:
@@ -460,3 +476,57 @@ jobs:
           echo "→ 请到 GitHub 仓库的 Releases 页面确认产物无误后点 Publish。"
           echo "→ 之所以默认 draft：自动发布出去的安装包如果坏掉，"
           echo "   撤回需要用户重新下载（他们已经拿到链接了）。"
+
+  # ── 补传：Intel 版迟到时补进已存在的 Release ──
+  #
+  # ★★★ 为什么需要这一步 ★★★
+  #   publish 不再等 build-intel（否则 Intel 排队会拖住整个发布）
+  #   → 代价是：publish 跑的时候 Intel 往往还没好
+  #   → → Release 里**没有 Intel 版**
+  #   → → 而 macOS Intel 用户（老 Mac）就下载不到
+  #
+  #   ★ 补传 job 的存在让两件事不再冲突：
+  #     · 主发布**不等** Intel（快）
+  #     · Intel 好了之后**自己补上去**（全）
+  #
+  #   ★ 它是「尽力而为」的：Intel 没成功就跳过，不影响其他平台
+  backfill-intel:
+    name: 补传 macOS (Intel) 产物
+    needs: [verify, build-intel, publish]
+    # ★ 只在 Intel 成功、且 Release 已存在时才补
+    if: always() && needs.build-intel.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 下载 Intel 产物
+        uses: actions/download-artifact@v4
+        with:
+          # ★ 名字必须与 build-intel 的 upload-artifact 完全一致
+          name: app-macos-intel---target x86_64-apple-darwin
+          path: intel-artifacts
+          continue-on-error: true
+
+      - name: 补传 Intel 安装包
+        run: |
+          set -uo pipefail
+          TAG="${{ needs.verify.outputs.tag }}"
+          FILES=$(find intel-artifacts -type f \( -name '*.dmg' -o -name '*.tar.gz' \) 2>/dev/null | head -10)
+          if [ -z "$FILES" ]; then
+            echo "::notice::没有找到 Intel 产物 → 跳过补传（该版本将没有 Intel 版）"
+            exit 0
+          fi
+          echo "要补传的产物："
+          echo "$FILES"
+          # ★ Release 已是 draft → gh 会追加资产到现有 Release
+          echo "$FILES" | while read -r F; do
+            [ -n "$F" ] && gh release upload "$TAG" "$F" --clobber 2>&1 || \
+              echo "::warning::上传失败：$F"
+          done
+          echo "::notice::Intel 产物已补传到 Release $TAG"
+
+      - name: 提醒人工检查
+        run: |
+          echo "::notice::Intel 版已补传 —— 请在 Release 页面确认产物齐全后再 Publish。"
