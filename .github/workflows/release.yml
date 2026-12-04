@@ -461,14 +461,26 @@ jobs:
       # → 所以必须**独立断言**：资产数必须 > 0，否则让 job 明确失败。
       - name: 断言 Release 里有资产（防止静默失效）
         run: |
-          set -e
-          COUNT=$(gh release view "${{ needs.verify.outputs.tag }}" --json assets --jq '.assets | length')
-          echo "Release 资产数：$COUNT"
+          set -uo pipefail
+          # ★★★ 必须用 gh api 而不是 `gh release view <tag>` ★★★
+          #
+          #   ★ 实测踩到：`gh release view <tag>` 对 **draft** Release
+          #     返回「找不到」（exit code 4）→ 断言误报失败
+          #   → 而 Release 明明建好了、资产也都在
+          #   → ★ `gh api repos/{owner}/{repo}/releases` **能列出 draft**
+          #
+          #   ★ 判据：按 tag 过滤出那个 Release，再数它的资产
+          TAG="${{ needs.verify.outputs.tag }}"
+          RELEASE_JSON=$(gh api "repos/${{ github.repository }}/releases" --paginate)
+          COUNT=$(echo "$RELEASE_JSON" | jq -r --arg t "$TAG" '[.[] | select(.tag_name == $t) | .assets | length] | add // 0')
+          echo "Release $TAG 的资产数：$COUNT"
           if [ "$COUNT" -eq 0 ]; then
             echo "::error::Release 里没有任何资产 —— 产物上传静默失效（检查 files 通配符与 artifact 路径）"
+            echo "$RELEASE_JSON" | jq -r --arg t "$TAG" '.[] | select(.tag_name == $t) | {tag_name, draft, assets: (.assets | length)}'
             exit 1
           fi
-          gh release view "${{ needs.verify.outputs.tag }}" --json assets --jq '.assets[] | {name, size}'
+          # ★ 把资产清单也打出来 —— 便于核对「产物名对不对」
+          echo "$RELEASE_JSON" | jq -r --arg t "$TAG" '.[] | select(.tag_name == $t) | .assets[] | "  \(.name)  (\(.size) bytes)"'
 
       - name: 提醒：Release 处于 draft 状态，需人工确认后发布
         run: |

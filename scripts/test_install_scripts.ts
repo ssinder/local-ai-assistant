@@ -237,5 +237,65 @@ check(
 
 console.log('\n§7 收尾')
 
+// ─────────────────────────────────────────────────────────────
+// §8 ★ 产物名必须可用（不能是吞掉中文的残缺名）
+// ─────────────────────────────────────────────────────────────
+//
+// ★★★ 为什么这条重要（实测踩到）★★★
+//
+//   实际产出的 asset 名是：
+//     `AI._0.2.0_aarch64.dmg`        ← ★ 应该是「本地 AI 助手_0.2.0_aarch64.dmg」
+//     `AI._0.2.0_x64-setup.exe`
+//
+//   ★ 根因：Tauri 的 `mainBinaryName` 默认取 productName 的**首字母**
+//     而 productName 是中文「本地 AI 助手」→ 切分后只剩 "AI."
+//     → 中文和空格被吞 → 文件名变成残缺的 "AI._0.2.0_aarch64.dmg"
+//
+//   ★★★ 后果 ★★★
+//     · 用户在 Releases 页面看到的是看不懂的文件名
+//     · install.sh 虽然按后缀（aarch64/x64）还能匹配上，但** fragile**
+//     · 更糟：不同平台/版本可能产生不同的残缺名 → 匹配规则会飘
+//
+// ★ 修法：显式设 mainBinaryName 为英文
+//   → 产物名变成 local-ai-assistant_0.2.0_aarch64.dmg（稳定、可读、可匹配）
+console.log('\n§8 ★ 产物名必须可用')
+
+{
+  const confPath = join(ROOT, 'app', 'src-tauri', 'tauri.conf.json')
+  check('tauri.conf.json 存在', existsSync(confPath))
+
+  if (existsSync(confPath)) {
+    const conf = JSON.parse(readFileSync(confPath, 'utf8')) as Record<string, unknown>
+    const mainBinaryName = conf['mainBinaryName'] as string | undefined
+
+    check(
+      '★ tauri.conf 显式声明 mainBinaryName',
+      typeof mainBinaryName === 'string' && mainBinaryName.length > 0,
+      '★ 不声明的话 Tauri 取 productName 首字母 → 中文被吞成「AI.」',
+    )
+
+    if (typeof mainBinaryName === 'string') {
+      check(
+        '★ mainBinaryName 是纯 ASCII（不依赖中文被正确处理）',
+        /^[a-zA-Z0-9._-]+$/.test(mainBinaryName),
+        `★ 实测「${mainBinaryName}」→ 产物名会含中文/空格，在各处（脚本、URL、文件名）都易出问题`,
+      )
+      check(
+        '★ mainBinaryName 与产品名语义一致',
+        /local-ai-assistant/i.test(mainBinaryName),
+        `★ 实测「${mainBinaryName}」→ 应能看出这是哪个产品`,
+      )
+    }
+  }
+
+  // ★ install.sh 必须按后缀匹配，而不是按完整文件名（中文名会变）
+  const shSrc = readFileSync(shPath, 'utf8')
+  check(
+    '★ install.sh 按架构后缀匹配资产（不硬编码完整文件名）',
+    /aarch64|arm64/.test(shSrc) && /x64|intel/.test(shSrc),
+    '★ 完整文件名会随版本号变 → 只能按后缀匹配',
+  )
+}
+
 console.log(`\n${asserter.summary()}`)
 if (asserter.counts.failed > 0) process.exit(1)
