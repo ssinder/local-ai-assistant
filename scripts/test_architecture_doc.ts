@@ -183,6 +183,44 @@ check(
 )
 
 // ─────────────────────────────────────────────────────────────
+// §5b 评测报告必须是确定性产物
+// ─────────────────────────────────────────────────────────────
+//
+// ★★★ 为什么这条重要 ★★★
+//
+//   评测报告 `docs/eval/latest.json` 是**每次跑都会重写**的文件。
+//   → 如果它含时间戳 → 每次跑测试都产生一份 diff
+//   → **噪音会淹没真正的改动** → 贡献者开始无视这个文件的变更
+//   → 而「这个文件变了」本该是一个强信号（评测结果变了）
+//
+//   → 判据：报告里不许有时间戳字段。
+//     时间戳该去的地方是 CI 的 artifact（它记录「什么时候跑的」）。
+
+console.log('\n§5b 评测报告是确定性产物')
+
+{
+  const reportPath = join(ROOT, 'docs', 'eval', 'latest.json')
+  check('docs/eval/latest.json 存在', existsSync(reportPath), '★ 评测报告不见了')
+
+  if (existsSync(reportPath)) {
+    const report = readFileSync(reportPath, 'utf8')
+    check(
+      '★ 评测报告不含时间戳（避免每次跑都产生 diff 噪音）',
+      !/generatedAt|timestamp|generated_at/i.test(report),
+      '★ 带时间戳 = 每次跑测试都改文件 → 真正的改动会被噪音淹没',
+    )
+    check(
+      '★ 评测报告含场景清单',
+      /"scenarios"/.test(report) && /"id"/.test(report),
+    )
+    check(
+      '★ 评测报告含保证条款',
+      /"guarantees"/.test(report),
+    )
+  }
+}
+
+// ─────────────────────────────────────────────────────────────
 // §6 反向验证：守卫不是恒成立
 // ─────────────────────────────────────────────────────────────
 

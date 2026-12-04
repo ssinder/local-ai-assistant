@@ -527,7 +527,12 @@ console.log('\n§6 产出评测报告')
 
 {
   const report = {
-    generatedAt: new Date().toISOString(),
+    // ★★★ 刻意**不写时间戳** ★★★
+    //
+    //   → 报告里除了时间戳全是确定性内容
+    //   → 带时间戳 = 每次跑都产生 diff → 噪音淹没真正的改动
+    //   → 而且它会让「这个文件变了」失去意义（内容其实没变）
+    //   → CI 里已经有 artifact 记录「什么时候跑的」→ 时间戳不需要落进仓库
     scenarios: scenarioInfos.map((s) => ({
       id: s.id,
       steps: s.allStepIds.length,
