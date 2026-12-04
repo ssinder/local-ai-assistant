@@ -176,10 +176,15 @@ jobs:
           #     失败在第 N 段 → **第 N+1 段之后全部不会跑**
           #     → 所以「最后成功的那段」= 失败的那段的**前一段**
           #   → 定位到它就等于知道「哪个 npm script 挂了」
-          # ★ npm 的输出格式是 `> <包名>@<版本> <脚本名>`
-          #   → 所以要取**最后一个空格之后**的部分，而不是整行
-          #   → 实测踩到：`^> [a-z0-9:@_-]+` 会匹配到包名「local-ai-assistant@0」
-          LAST_OK=$(grep -oE '^> [^ ]+ +[a-z0-9:_-]+' "$CLEAN" 2>/dev/null | tail -1 | awk '{print $NF}')
+          # ★★★ npm 的输出是**两行** ★★★
+          #     > local-ai-assistant@0.2.0 test:xxx
+          #     > node --experimental-strip-types ../scripts/test_xxx.ts
+          #   → 只看第一行（包名行），否则会匹配到第二行的 node 参数
+          #   → 实测踩到：抓成了「--experimental-strip-types」
+          #
+          # ★ 更稳的判据：脚本名行**同时**含包名与 npm script 名
+          # ★ 兼容非 test: 前缀的脚本（如 typecheck / typecheck:ts）
+          LAST_OK=$(grep -oE '^> [^ ]+ +(test|typecheck)[a-z0-9:_-]*' "$CLEAN" 2>/dev/null | tail -1 | awk '{print $NF}')
           echo "::notice title=失败定位::最后进入的测试脚本：${LAST_OK:-（未识别）}；下一个未运行的脚本即为失败点" 
 
       - name: 上传测试诊断信息
