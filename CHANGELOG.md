@@ -8,6 +8,9 @@
 > 📄 **完整工作整理见 [`docs/distribution-work-summary.md`](docs/distribution-work-summary.md)**
 > —— 含四条主线的设计决策、15 个真 bug 的根因、CI 诊断机制的三条关键知识点。
 
+> 📄 **完整工作整理见 [`docs/distribution-work-summary.md`](docs/distribution-work-summary.md)**
+> —— 含四条主线的设计决策、15 个真 bug 的根因、CI 诊断机制的三条关键知识点。
+
 > **一句话**：从「技术底子很好但外部完全看不见」，到「能被外部使用、能被外部贡献、核心主张可被机器验证」。
 >
 > 背景：仓库创建于 1 天前，实测 **0 star / 0 fork / 1 个贡献者 / 0 个 Release**。
