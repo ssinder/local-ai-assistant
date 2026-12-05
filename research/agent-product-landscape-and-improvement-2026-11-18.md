@@ -2,7 +2,7 @@
 
 > 调研日期：2026-11-18
 > 调研范围：自主任务智能体（10+）· 编排框架与协议（10+）· 本地/边缘产品（14）· 顶级开源项目治理要素（12）
-> 内部基线：对 `/Users/jung/Desktop/work/agent` 全仓只读盘点（163 跟踪文件、docs、scripts 62 个、app 源码、git 历史）
+> 内部基线：对仓库根目录全仓只读盘点（163 跟踪文件、docs、scripts 62 个、app 源码、git 历史）
 > 配套文档：[`competitive-ux-benchmark-and-improvements.md`](./competitive-ux-benchmark-and-improvements.md)（UX 五维度，偏-onboarding）· [`offline-local-ai-desktop-architecture-report.md`](./offline-local-ai-desktop-architecture-report.md)（工程与分发）
 >
 > **口径声明**：一手来源（官方文档/官方博客/仓库原始文件/本地源码）作为结论依据；二手聚合站的市场数字只作参考、逐处标注「二手·未验证」，**不作为核心论据**。凡未在原文找到的，写「未查到」而非推测。

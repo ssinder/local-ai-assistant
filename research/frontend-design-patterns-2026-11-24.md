@@ -1043,7 +1043,7 @@ attempts=2</div>
 
 ```bash
 # ① 从 blob 页提取干净源码（gh2.sh）
-BSK=/Users/jung/.local/bin/bsk
+BSK=~/.local/bin/bsk
 scope=g1; repo=open-webui/open-webui; ref=main
 path=src/lib/components/chat/Messages/ResponseMessage/StatusHistory.svelte
 $BSK open --scope "$scope" --width 1400 --height 1000 \
