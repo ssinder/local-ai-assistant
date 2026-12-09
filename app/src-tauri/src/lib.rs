@@ -61,6 +61,12 @@ mod real_device;
 #[path = "../tests/weak_device.rs"]
 mod weak_device;
 
+/// ★★★ 真实 IPC + ACL 验证（2026-12-09）★★★
+/// 回答两个只有走真实 IPC 才能回答的问题：加权限清单会不会拦掉本项目命令、
+/// 原生拖放（事件监听）现在能不能用。
+#[cfg(test)]
+mod ipc_acl_test;
+
 pub use commands::AppState;
 pub use hw::{Backend, HardwareTier};
 pub use permission::Permissions;

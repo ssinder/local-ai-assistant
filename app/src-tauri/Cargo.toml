@@ -59,3 +59,6 @@ base64 = "0.22"
 
 [dev-dependencies]
 tempfile = "3"
+# ★ 真实 IPC + ACL 验证（2026-12-09）需要 tauri 的 test feature。
+#   ★ 放在 dev-dependencies：只在 `cargo test` 时启用，不进 release 构建。
+tauri = { version = "2", features = ["test"] }

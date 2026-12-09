@@ -146,7 +146,18 @@ Qwen3.5-4B-Q4_K_M.gguf    00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1
 | **P1 第一刀：丢文件入口** | ✅ 完成 | `test_drop_entry.ts` **37/37**；`tsc` 0 错误；`npm test` **EXIT=0**；`cargo test --lib` **251/251**；权限清单已被 Tauri 接受（`gen/schemas/capabilities.json`）。★ **原生拖放需真机验证**（本机无法启动 Tauri 窗口） |
 | **P1 第二刀：i18n 框架（中英双语）** | ✅ 完成 | `test_i18n.ts` **27/27**；`tsc` 0 错误；`npm test` **EXIT=0**；英文模式渲染截图人工核对 |
 | **P1 第三刀：tab 收纳 + 一键开始** | ✅ 完成 | `test_focus.ts` **21/21**；`tsc` 0 错误；`npm test` **EXIT=0**；收纳态渲染截图人工核对 |
+| **权限清单与原生拖放：自验证闭环** | ✅ 完成 | 真实 IPC + 真实权限上下文的 Rust 测试 **3/3**：本项目命令不受 ACL 影响、main 窗口可监听事件、未授权窗口被明确拒绝（报错含 `allowed on: [windows: "main"]`）。Rust 全量 **254/254**，前端全链 **EXIT=0** |
 | P0-3 / P0-4 / P2–P3 | ⏳ 未开始 | — |
+
+### 权限清单这一轮是怎么验掉的
+
+之前「无法验证」是因为我以为只能开真机窗口。实际上 Tauri 提供 `get_ipc_response`，走的是**和真实 WebView 同一条 `on_message` 路径**，且 `generate_context!()` 会带上本项目真实的 `tauri.conf.json` 与 capabilities。于是写了三条测试：
+
+1. **本项目命令不被 ACL 拦**（加权限清单不会破坏原有功能）
+2. **main 窗口能 `plugin:event|listen`**（原生拖放订阅被放行）
+3. **★ 未授权窗口必须被拒，且必须是被 ACL 拒而不是参数错** —— 这条是判决性实验：它也通过就说明 ACL 根本没生效，前两条毫无意义
+
+补充证据：`gen/schemas/acl-manifests.json` 里**没有 `__app__` 条目**（本项目命令不受 ACL 管）；窗口未指定 label 时默认就是 `main`。
 
 ### P1 第三刀实际改了什么
 
