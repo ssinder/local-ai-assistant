@@ -31,6 +31,13 @@
 
 import { esc } from '../orchestrator/html.ts'
 import { buildVerdict } from '../ui/plain-language.ts'
+// ★★★ 与产品共用同一套首启向导（2026-12-09）—— 预览页不许骗人
+import {
+  renderWizardBar,
+  isCardVisible,
+  WIZARD_CARDS,
+  type WizardState,
+} from '../ui/wizard.ts'
 import {
   buildOfflineBoundary,
   buildPrivacyPromise,
@@ -363,17 +370,30 @@ function renderUsage(): void {
  *
  * ★★ 这也让 GIF 录制有意义：原来 mock 一次全渲染 → 首帧就到底 → GIF 没内容。
  */
-function showCard(id: string): void {
-  const el = document.getElementById(id)
-  if (el) el.style.display = 'block'
+/**
+ * ★★★ mock 与产品共用同一套向导（2026-12-09）★★★
+ *
+ * 预览页是外部人唯一能看到产品的窗口 —— 它必须走**同一份** `wizard.ts`，
+ * 否则「预览页在骗人」的老毛病会立刻回来。
+ */
+let mockWizard: WizardState = { detected: false, configured: false, engineReady: false }
+let mockWizardExpanded = false
+
+function applyMockWizard(): void {
+  const bar = document.getElementById('wizard-bar')
+  if (bar) bar.innerHTML = renderWizardBar(mockWizard, mockWizardExpanded)
+  for (const id of WIZARD_CARDS) {
+    const el = document.getElementById(id)
+    if (el) el.style.display = isCardVisible(id, mockWizard, mockWizardExpanded) ? 'block' : 'none'
+  }
 }
 
 /** ★ 推进到「配置完成」阶段：硬件 + 模型 + 可开始 */
 function stageConfigured(): void {
   renderHw()
   renderModelList()
-  showCard('card-hw')
-  showCard('card-model')
+  mockWizard = { detected: true, configured: true, engineReady: false }
+  applyMockWizard()
   // ★ 「开始使用」按钮启用 —— 产品里它要等模型选好，
   //   而 mock 到这一步已经渲染了「已选模型」卡片 → 语义上就是「可以开始」。
   const startBtn = document.getElementById('btn-start') as HTMLButtonElement | null
@@ -382,14 +402,14 @@ function stageConfigured(): void {
 
 /** ★ 推进到「可用」阶段：场景区出来 */
 function stageReady(): void {
-  showCard('card-start')
-  showCard('card-scenario')
+  mockWizard = { ...mockWizard, engineReady: true }
+  applyMockWizard()
 }
 
 /** ★ 推进到「跑完」阶段：用量统计 */
 function stageDone(): void {
   renderUsage()
-  showCard('card-usage')
+  applyMockWizard()
 }
 
 function renderAll(): void {
@@ -407,6 +427,18 @@ function renderAll(): void {
   //     **两者会慢慢分叉** → 预览页看到的就不再是产品的样子。
   //   → mock 与产品共用 `scenario-view.ts` / `scenario-render.ts`。
   void renderMockScenarios()
+
+  // ★ 首屏就按向导摆好卡片 + 绑定「查看上一步的详情」
+  applyMockWizard()
+  const wizBar = document.getElementById('wizard-bar')
+  if (wizBar) {
+    wizBar.addEventListener('click', (e) => {
+      const target = e.target as HTMLElement
+      if (!target.closest('#wiz-toggle')) return
+      mockWizardExpanded = !mockWizardExpanded
+      applyMockWizard()
+    })
+  }
 
   // ── 绑定「检测我的电脑并自动配置」→ 阶段 1 ──
   const btnAuto = document.getElementById('btn-auto')

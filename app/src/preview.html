@@ -140,6 +140,26 @@
     .badge.danger { background: var(--err-soft); color: var(--err); }
     .empty { text-align: center; padding: 28px 12px; color: var(--text-2); }
     .empty-sub { font-size: 13px; color: #9a9a94; }
+    /* ★★★ 首启三步向导（2026-12-09）—— 每屏一件事 */
+    .wiz-bar { margin: 4px 0 14px; padding: 12px 14px; border-radius: 10px; background: var(--card); border: 1px solid var(--line); }
+    .wiz-progress { font-size: 12px; color: var(--text-2); margin-bottom: 8px; }
+    .wiz-list { list-style: none; margin: 0; padding: 0; display: flex; gap: 10px; }
+    .wiz-item { flex: 1; display: flex; flex-direction: column; gap: 2px; padding: 8px 10px; border-radius: 8px; background: #f4f3ef; }
+    .wiz-item.wiz-current { background: var(--accent-soft); }
+    .wiz-item.wiz-done { background: var(--ok-soft); }
+    .wiz-mark {
+      display: inline-flex; align-items: center; justify-content: center;
+      width: 20px; height: 20px; border-radius: 50%; font-size: 12px; font-weight: 600;
+      background: #fff; color: var(--text-2);
+    }
+    .wiz-current .wiz-mark { background: var(--accent); color: #fff; }
+    .wiz-done .wiz-mark { background: var(--ok); color: #fff; }
+    .wiz-title { font-size: 14px; font-weight: 600; color: var(--text); }
+    .wiz-hint { font-size: 12px; color: var(--text-2); line-height: 1.5; }
+    .wiz-toggle {
+      margin-top: 10px; padding: 6px 12px; border-radius: 7px; border: 1px solid var(--line);
+      background: #fff; color: var(--text-2); font-size: 12px; cursor: pointer;
+    }
     /* ★★★ 多档模型选择（2026-12-09）—— 让小白先装一个能跑的 */
     .model-choices { display: flex; flex-direction: column; gap: 10px; margin: 12px 0 6px; }
     .model-choice-row { padding: 12px 14px; border-radius: 9px; background: var(--ok-soft); }
@@ -798,6 +818,9 @@
     </div>
 
     <div id="message" class="message"></div>
+
+    <!-- ★★★ 首启三步向导（2026-12-09）：准备 → 启动 → 开工 ★★★ -->
+    <div id="wizard-bar"></div>
 
     <!-- ★★★ 隐私边界 —— 如实说明哪些步骤需要联网（第 14 轮改进 E）★★★ -->
     <!--

@@ -29,6 +29,13 @@ import {
   downloadProgressText,
   type DownloadProgressShape,
 } from './orchestrator/model-download.ts'
+// ★★★ 首启三步向导（2026-12-09）—— 「该显示哪几张卡片」是产品判断，放在纯函数里
+import {
+  renderWizardBar,
+  isCardVisible,
+  WIZARD_CARDS,
+  type WizardState,
+} from './ui/wizard.ts'
 // ★★★ 引擎启动进度（第三十七轮）—— 纯文案函数，可测
 import {
   engineStartText, shouldUpdateMessage,
@@ -1078,9 +1085,8 @@ async function runAutoConfigure(): Promise<void> {
     // 6. 渲染
     renderAutoReport()
     render()
-    $('#card-hw').style.display = 'block'
-    $('#card-model').style.display = 'block'
-    $('#card-start').style.display = 'block'
+    // ★ 向导决定该显示哪几张卡片（准备 → 启动 → 开工）
+    applyWizard()
     $('#step-auto').className = 'step done'
 
     // 7. 提示
@@ -1245,8 +1251,7 @@ async function runAutoConfigureWithDir(dir: string): Promise<void> {
     //   → ★ 判据：**「让用户看见」比「把报告画漂亮」更重要**
     //     → 先把卡片亮出来（用户至少能看到「找到了模型」）
     //     → 再渲染报告（失败也不影响卡片可见）
-    $('#card-hw').style.display = 'block'
-    $('#card-model').style.display = 'block'
+    applyWizard()
     render()
     // ★★★ 报告渲染**单独兜住** ★★★
     //   → 它读 `selection` 的很多字段；数据不全时可能抛错
@@ -1288,9 +1293,9 @@ async function startEngine(): Promise<void> {
       progress,
     })
     state.engineRunning = st.running
-    // ★★★ 引擎起来了才显示场景执行卡片 ——
-    //   在引擎没起来之前显示它，用户点了只会得到「引擎未运行」。
-    $('#card-scenario').style.display = 'block'
+    // ★★★ 引擎起来了才进入「开工」这一步 ——
+    //   在引擎没起来之前显示场景卡片，用户点了只会得到「引擎未运行」。
+    applyWizard()
     updateScenarioButton()
     // ★ 第三十五轮：不再写死「改写简历」—— 三个场景共用这条提示
     showMessage(`引擎已就绪（端口 ${st.port}），可以开始了。`, 'ok')
@@ -1307,6 +1312,8 @@ async function refreshStatus(): Promise<void> {
   try {
     const st = await invoke<SidecarStatus>('sidecar_status')
     state.engineRunning = st.running
+    // ★ 引擎状态变了 → 向导要跟着走（可能从「启动」进到「开工」）
+    applyWizard()
     if (st.lastError && st.lastErrorCode) {
       showMessage(st.lastError, 'error')
     }
@@ -1535,7 +1542,8 @@ function renderUsageSummary(s: UsageSummary): void {
 async function refreshUsageSummary(): Promise<void> {
   const s = await fetchUsageSummary(invoke)
   if (!s) return
-  $('#card-usage').style.display = 'block'
+  // ★ 使用统计属于「开工」这一步 —— 可见性由向导统一管，避免两处逻辑打架
+  applyWizard()
   renderUsageSummary(s)
 }
 
@@ -2564,6 +2572,41 @@ function tierToModelTier(
   return toModelTier(tier)
 }
 
+// ── 首启三步向导（2026-12-09）──────────────────────────────
+
+/** 「查看上一步的详情」是否展开 */
+let wizardExpanded = false
+
+/** 从现有状态推导出向导状态 */
+function wizardState(): WizardState {
+  return {
+    // ★ 自动配置跑过才有「你的电脑 / 已选模型」的内容 —— 没跑过就显示空卡片更糟
+    detected: Boolean(state.auto),
+    // ★ 只有「选出了**能跑**的模型」才算配置完成 ——
+    //   跑不动时必须停在第 1 步，让用户看到原因与下一步，而不是把他推去点「启动」
+    configured: Boolean(state.auto?.selection?.canRun && state.selectedModel),
+    engineReady: Boolean(state.engineRunning),
+  }
+}
+
+/**
+ * ★★★ 把向导的计算结果应用到 DOM —— 卡片可见性**只有这一个地方**能改 ★★★
+ *
+ * 为什么必须收敛到一处：改造前 `style.display = 'block'` 散落在
+ * runAutoConfigure / runAutoConfigureWithDir / startEngine / refreshUsageSummary 四处，
+ * 互相覆盖（第三十九轮就踩过「状态对了但用户看不见」的坑）。
+ */
+function applyWizard(): void {
+  const s = wizardState()
+  const bar = document.querySelector<HTMLElement>('#wizard-bar')
+  if (bar) bar.innerHTML = renderWizardBar(s, wizardExpanded)
+  for (const id of WIZARD_CARDS) {
+    const el = document.getElementById(id)
+    if (!el) continue
+    el.style.display = isCardVisible(id, s, wizardExpanded) ? 'block' : 'none'
+  }
+}
+
 // ── 启动 ──────────────────────────────────────────────────
 
 async function main(): Promise<void> {
@@ -2584,11 +2627,22 @@ async function main(): Promise<void> {
   //     → 用户一进来就看到「已选模型 + 硬件 + 场景」，而不是空壳
   void restoreModelDir()
 
+  // ★ 首屏就按向导摆好卡片（否则用户会先看到一列不该现在看的卡片）
+  applyWizard()
+
   // ★★★ 首次加载就渲染使用统计（第三十四轮）
   //   此前 card-usage 初始 display:none，只有跑完一次场景才"凭空出现"——
   //   用户不知道有这个面板，也无法主动查看。空态「还没有使用记录」已有渲染分支。
   //   ★ 不 await：统计是辅助信息，不该挡住首屏交互。
   void refreshUsageSummary()
+
+  // ★ 向导的「查看上一步的详情」开关
+  $('#wizard-bar').addEventListener('click', (e) => {
+    const target = e.target as HTMLElement
+    if (!target.closest('#wiz-toggle')) return
+    wizardExpanded = !wizardExpanded
+    applyWizard()
+  })
 
   $('#btn-auto').addEventListener('click', () => void runAutoConfigure())
   $('#btn-scan').addEventListener('click', () => void scanModels())
