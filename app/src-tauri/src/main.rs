@@ -19,6 +19,8 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             local_ai_assistant_lib::commands::detect_hardware,
+            // ★★★ 场景包读取（2026-12-09）—— 生态开放的第一块地基
+            local_ai_assistant_lib::scenario_package::read_scenario_package,
             // ★★ 一键自动配置 —— 设备检测 + 模型自动选型的单一入口
             local_ai_assistant_lib::commands::autoconfigure,
             // ★★ 应用内模型下载（第三十六轮）—— 唯一允许出网的命令，带白名单与强校验

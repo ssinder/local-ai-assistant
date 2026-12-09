@@ -47,6 +47,8 @@ import { join, resolve, basename } from 'node:path'
 import { parse as parseYaml } from '../app/node_modules/yaml/dist/index.js'
 
 import { loadScenario } from '../app/src/orchestrator/manifest-loader.ts'
+// ★★★ 纯声明式判据用**共用**的那一份（2026-12-09）—— 产品侧运行时安装也用它
+import { findExecutableDeclarations } from '../app/src/orchestrator/package-guard.ts'
 import { nodeScenarioSource } from './test_host.ts'
 
 const ROOT = resolve(import.meta.dirname, '..')
@@ -367,56 +369,9 @@ function isBuiltinScenario(id: string): boolean {
  *   → 场景专属工具改成**内置工具**（提 PR 到核心仓，走人工审查）
  */
 function checkPureDeclarative(id: string, manifest: Record<string, unknown>): void {
-  const steps = Array.isArray(manifest.steps) ? manifest.steps : []
-
-  steps.forEach((raw, idx) => {
-    if (!raw || typeof raw !== 'object') return
-    const step = raw as Record<string, unknown>
-    const stepId = String(step.id ?? `#${idx + 1}`)
-
-    // ★ businessRules[].check
-    const rules = step.businessRules ?? step.business_rules
-    if (Array.isArray(rules)) {
-      rules.forEach((rule, ridx) => {
-        if (!rule || typeof rule !== 'object') return
-        const r = rule as Record<string, unknown>
-        if (typeof r.check === 'string' && r.check.trim().length > 0) {
-          err(
-            `${id}/manifest.yaml`,
-            `步骤「${stepId}」的 businessRules[${ridx}].check 是一段 JS 源码`,
-            '★ 外部场景包暂不接受可执行代码（它能访问宿主全局对象）。\n' +
-              '    → 改成声明式规则，或把这个场景作为「内置场景」提 PR（走人工审查）',
-          )
-        }
-      })
-    }
-
-    // ★ tools（场景自带模块）
-    if (step.tools !== undefined) {
-      const toolList = Array.isArray(step.tools) ? step.tools : [step.tools]
-      for (const t of toolList) {
-        if (!t || typeof t !== 'object') continue
-        const tl = t as Record<string, unknown>
-        if (tl.module) {
-          err(
-            `${id}/manifest.yaml`,
-            `步骤「${stepId}」声明了自带工具「${String(tl.name ?? '?')}」`,
-            '★ 外部场景包暂不接受自带代码模块。\n' +
-              '    → 如果这个能力该被所有场景共用，提 PR 到核心仓（走人工审查）',
-          )
-        }
-      }
-    }
-  })
-
-  // ★ 顶层 tools 段
-  if (Array.isArray(manifest.tools) && manifest.tools.length > 0) {
-    err(
-      `${id}/manifest.yaml`,
-      '声明了场景自带工具（tools 段）',
-      '★ 外部场景包暂不接受自带代码模块。\n' +
-        '    → 如果这个能力该被所有场景共用，提 PR 到核心仓（走人工审查）',
-    )
+  // ★ 判据本身在 `app/src/orchestrator/package-guard.ts`（产品与脚本共用）
+  for (const v of findExecutableDeclarations(manifest)) {
+    err(`${id}/manifest.yaml`, `${v.where}：${v.what}`, v.why)
   }
 }
 

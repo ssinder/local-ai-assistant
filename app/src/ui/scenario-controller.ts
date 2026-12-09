@@ -619,6 +619,24 @@ export class ScenarioController {
   }
 
   /**
+   * ★★★ 运行时加一个场景（2026-12-09）—— 生态开放必需 ★★★
+   *
+   * ★ 为什么不能「重建控制器」：控制器的 hooks 是构造时注入的，
+   *   重建会丢事件绑定与当前输入状态。
+   * ★ 值与文件状态是**扁平**的（按字段名），所以只需补新场景的字段默认值。
+   */
+  addScenario(manifest: ScenarioManifest): void {
+    const v = buildScenarioView(manifest)
+    if (this.state.views.has(v.id)) return
+    this.state.views.set(v.id, v)
+    for (const f of v.fields) {
+      this.state.values[f.name] = f.kind === 'enum' ? (f.defaultValue ?? f.choices?.[0]?.value ?? '') : ''
+      if (f.kind === 'file') this.state.fileStates[f.name] = { state: 'empty' }
+    }
+    this.render()
+  }
+
+  /**
    * ★ 切换场景
    *
    * ★ 必须清掉上一次的进度与结果 ——

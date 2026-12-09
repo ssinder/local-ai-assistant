@@ -23,6 +23,7 @@ pub mod hw;
 pub mod mcp;
 pub mod permission;
 pub mod platform_probe;
+pub mod scenario_package;
 pub mod sidecar;
 pub mod smoke;
 pub mod usage_log;

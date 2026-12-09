@@ -462,6 +462,18 @@ function renderAll(): void {
   document.getElementById('scenario-tabs')?.addEventListener('click', collapsePicker)
   document.getElementById('intent-candidates')?.addEventListener('click', collapsePicker)
 
+  // ★ 「加一个功能」：预览页没有授权与读盘能力 —— 如实说明，不假装能用
+  document.getElementById('btn-install-package')?.addEventListener('click', () => {
+    const msg = document.getElementById('message')
+    if (msg) {
+      msg.textContent =
+        '这是界面预览：真实应用里点这里会让你选一个场景包文件夹，' +
+        '先过「纯声明式」安全闸门（带代码的包会被拒绝），再装进功能列表。'
+      msg.className = 'message info'
+      msg.style.display = ''
+    }
+  })
+
   // ── 绑定「检测我的电脑并自动配置」→ 阶段 1 ──
   const btnAuto = document.getElementById('btn-auto')
   if (btnAuto) {

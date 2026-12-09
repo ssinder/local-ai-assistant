@@ -147,6 +147,7 @@
       padding: 6px 10px; border-radius: 7px; background: #f4f3ef; list-style: revert;
     }
     .picker-details[open] > summary { margin-bottom: 8px; }
+    .picker-install { margin: 10px 0 0; font-size: 12px; color: var(--text-2); }
     /* ★★★ 丢文件入口（2026-12-09） */
     .drop-zone {
       margin-bottom: 14px; padding: 18px 16px; border-radius: 10px; text-align: center;
@@ -971,6 +972,10 @@
         <div class="scenario-picker">
           <label for="in-scenario">或者直接选：</label>
           <div class="scenario-tabs" id="scenario-tabs" role="tablist"></div>
+          <p class="picker-install">
+            <button id="btn-install-package" class="link-btn" type="button">加一个功能</button>
+            —— 选一个场景包文件夹（只接受不含代码的声明式包）
+          </p>
         </div>
       </details>
 

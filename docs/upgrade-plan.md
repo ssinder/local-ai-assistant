@@ -147,7 +147,21 @@ Qwen3.5-4B-Q4_K_M.gguf    00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1
 | **P1 第二刀：i18n 框架（中英双语）** | ✅ 完成 | `test_i18n.ts` **27/27**；`tsc` 0 错误；`npm test` **EXIT=0**；英文模式渲染截图人工核对 |
 | **P1 第三刀：tab 收纳 + 一键开始** | ✅ 完成 | `test_focus.ts` **21/21**；`tsc` 0 错误；`npm test` **EXIT=0**；收纳态渲染截图人工核对 |
 | **权限清单与原生拖放：自验证闭环** | ✅ 完成 | 真实 IPC + 真实权限上下文的 Rust 测试 **3/3**：本项目命令不受 ACL 影响、main 窗口可监听事件、未授权窗口被明确拒绝（报错含 `allowed on: [windows: "main"]`）。Rust 全量 **254/254**，前端全链 **EXIT=0** |
-| P0-3 / P0-4 / P2–P3 | ⏳ 未开始 | — |
+| **P2 第一刀：场景包运行时安装** | ✅ 完成 | `test_package_guard.ts` **19/19**、`test_package_install.ts` **34/34**；Rust `scenario_package` **7/7**（全量 **261/261**）；`tsc` 0 错误；`npm test` **EXIT=0**；全部 10 个内置场景 `scenario:check --all` 仍通过 |
+| P2 剩余（场景包索引 / 卸载） / P3 / P0-3 / P0-4 | ⏳ 未开始 | — |
+
+### P2 第一刀实际改了什么
+
+1. **抽出共用的安全闸门** `app/src/orchestrator/package-guard.ts`：产品与脚本用**同一份**「纯声明式」判据。
+   ★★★ **修掉一个真实漏洞**：原实现只遍历顶层 `steps`，**不递归 `foreach` 的 `body`** ——
+   外部包把 `businessRules[].check` 或 `tools[]` 藏进 body 就能绕过整道闸门。已递归并有专门回归测试。
+2. **Rust `read_scenario_package`**：只收 `.yaml/.yml/.json/.tmpl/.md`（**代码文件整包拒绝**）、拒符号链接、单文件 1 MiB / 整包 4 MiB / 200 个文件上限、必须已授权、必须有 `manifest.yaml`。
+3. **产品侧安装流程**（顺序即安全）：授权 → 读 → **闸门** → `loadScenario` → 加进功能列表。
+   ★ 闸门必须在加载前（加载器会 `new Function` 编译业务规则）；★ 外部包的 source **不提供 `loadModule`**（就算闸门被绕过也不会静默加载代码）；★ 不允许顶替同名内置场景。
+4. **复合 source**：内置优先；★ `readContract`/`loadModule` 只问**拥有该场景**的源 ——
+   这个 bug 是守卫测试抓出来的（原本会把别的场景的契约文件返回回来，导致产品按错误期望校验）。
+5. **控制器 `addScenario()`**：运行时把新场景加进 tab，不重建控制器（不丢事件绑定与已填输入）。
+6. 界面加「加一个功能」入口；预览页如实说明（不假装能用）。
 
 ### 权限清单这一轮是怎么验掉的
 

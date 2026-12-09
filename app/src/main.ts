@@ -38,6 +38,14 @@ import {
 } from './ui/wizard.ts'
 // ★★★ 丢文件入口（2026-12-09）—— 「哪个文件去哪个字段」是产品判断，纯函数
 import { planDrop } from './ui/drop-entry.ts'
+// ★★★ 运行时安装场景包（2026-12-09）：先过安全闸门，再用产品加载器加载
+import {
+  verifyPackage,
+  createPackageScenarioSource,
+  createCompositeScenarioSource,
+  type InstalledPackage,
+} from './orchestrator/package-source.ts'
+import type { ScenarioSource } from './orchestrator/host.ts'
 // ★★★ i18n（2026-12-09）：文案与代码分离，中英双语
 import { t, initLocale, setLocale, getLocale, availableLocales } from './ui/i18n.ts'
 // ★★★ 场景选择器收纳（2026-12-09）：「确定了没有」是产品判断，纯函数
@@ -1991,6 +1999,60 @@ function recordSessionRun(
 /** ★★★ 场景 manifest 清单（路由要用触发词）—— 唯一一份 */
 let SCENARIO_MANIFESTS: ScenarioManifest[] = []
 
+/** ★ 已安装场景包的 source（运行时安装，2026-12-09） */
+const installedSources: ScenarioSource[] = []
+
+/** ★ 运行场景时用的 source：内置在前（内置优先），已安装的包在后 */
+function scenarioSourceForRun(): ScenarioSource {
+  const bundled = createTauriScenarioSource(bundledScenarios, bundledScenarioCode)
+  return installedSources.length > 0
+    ? createCompositeScenarioSource([bundled, ...installedSources])
+    : bundled
+}
+
+/**
+ * ★★★ 安装一个场景包（2026-12-09）★★★
+ *
+ * 顺序是安全关键：**授权 → 读（Rust 只收声明文件）→ 闸门 → 加载**。
+ * ★ 闸门必须在 `loadScenario` 之前 —— 它会 `new Function` 编译业务规则。
+ */
+async function installScenarioPackage(): Promise<void> {
+  try {
+    const dir = await invoke<string | null>('pick_directory')
+    if (!dir) return
+    await invoke('grant_directory', { dir })
+
+    const pkg = await invoke<InstalledPackage>('read_scenario_package', { dir })
+    const verdict = verifyPackage(pkg)
+    if (!verdict.ok) {
+      const detail = verdict.violations
+        .map((v) => `· ${v.where}：${v.what}\n  ${v.why}`)
+        .join('\n')
+      showMessage(`这个场景包不能安装（它带了可执行代码）：\n${detail}`, 'error')
+      return
+    }
+
+    const source = createPackageScenarioSource(pkg)
+    const loaded = await loadScenario(pkg.id, { source, scenariosRoot: '' })
+    const manifest = loaded.manifest
+
+    // ★ 不允许顶替内置场景
+    if (SCENARIO_MANIFESTS.some((m) => m.id === manifest.id)) {
+      showMessage(`已经有一个叫「${manifest.ui?.tab ?? manifest.name}」的功能了，不能覆盖。`, 'error')
+      return
+    }
+
+    SCENARIO_MANIFESTS.push(manifest)
+    installedSources.push(source)
+    scenarioController?.addScenario(manifest)
+    renderIntentEntry()
+    syncPickerCollapse()
+    showMessage(`已装好「${manifest.ui?.tab ?? manifest.name}」，在「换一个功能」里可以选它。`, 'ok')
+  } catch (e) {
+    showMessage(`安装失败：${String(e)}`, 'error')
+  }
+}
+
 /**
  * ★★★★★ 会话管理器（第五十轮新增）—— **只在内存**
  *
@@ -2422,7 +2484,7 @@ async function runCurrentScenario(
     const res = await runScenario({
       scenarioId: cfg.id,
       // ★ 场景包来源 —— 构建时打进 bundle（不走磁盘，路径跨平台才稳）
-      source: createTauriScenarioSource(bundledScenarios, bundledScenarioCode),
+      source: scenarioSourceForRun(),
       // ★ invoke 传入 —— 桥接层保持零平台依赖
       invoke,
       input: inputs.input,
@@ -2804,6 +2866,11 @@ async function main(): Promise<void> {
     void handleIntentRoute()
   })
   syncPickerCollapse()
+
+  // ★ 「加一个功能」：运行时安装场景包（先过纯声明式闸门）
+  document.querySelector<HTMLButtonElement>('#btn-install-package')?.addEventListener('click', () => {
+    void installScenarioPackage()
+  })
 
   // ★ 丢文件入口：原生拖放 + HTML5 拖放 + 「选择文件」按钮（三条路都走同一个分配函数）
   void bindNativeFileDrop()
