@@ -38,6 +38,8 @@ import {
 } from './ui/wizard.ts'
 // ★★★ 丢文件入口（2026-12-09）—— 「哪个文件去哪个字段」是产品判断，纯函数
 import { planDrop } from './ui/drop-entry.ts'
+// ★★★ i18n（2026-12-09）：文案与代码分离，中英双语
+import { t, initLocale, setLocale, getLocale, availableLocales } from './ui/i18n.ts'
 // ★★★ 引擎启动进度（第三十七轮）—— 纯文案函数，可测
 import {
   engineStartText, shouldUpdateMessage,
@@ -2202,7 +2204,7 @@ async function handleIncomingFiles(paths: string[]): Promise<void> {
   }
 
   // ★ 一个文件都没分配出去 → 这是需要用户处理的事，用 warn 而不是 ok
-  showMessage(plan.message || '没有可处理的文件。', plan.assignments.length === 0 ? 'warn' : 'ok')
+  showMessage(plan.message || t('drop.empty'), plan.assignments.length === 0 ? 'warn' : 'ok')
   updateScenarioButton()
 }
 
@@ -2660,9 +2662,52 @@ function applyWizard(): void {
   }
 }
 
+// ── 语言开关（2026-12-09）────────────────────────────────
+
+/** 渲染语言按钮（当前语言高亮） */
+function renderLangSwitch(): void {
+  const box = document.querySelector<HTMLElement>('#lang-switch')
+  if (!box) return
+  const cur = getLocale()
+  box.innerHTML = availableLocales()
+    .map(
+      (l) =>
+        `<button type="button" class="lang-btn${l === cur ? ' on' : ''}" data-lang="${l}" aria-pressed="${l === cur}">${esc(
+          t(`lang.${l}`),
+        )}</button>`,
+    )
+    .join('')
+  const note = document.querySelector<HTMLElement>('#lang-note')
+  if (note) {
+    // ★ 英文界面还没覆盖全部面板 —— 如实告诉用户，而不是让他以为界面坏了
+    note.textContent = cur === 'en' ? t('lang.partial') : ''
+    note.style.display = cur === 'en' ? '' : 'none'
+  }
+}
+
 // ── 启动 ──────────────────────────────────────────────────
 
 async function main(): Promise<void> {
+  // ★ 语言：先用保存过的选择，否则按浏览器语言
+  const locale = initLocale()
+  document.documentElement.lang = locale === 'en' ? 'en' : 'zh-CN'
+  renderLangSwitch()
+
+  // ★ 切换语言只**重绘动态部分**，不 reload ——
+  //   reload 会丢掉已启动的引擎、已拖进来的文件、已输入的那句话
+  document.querySelector<HTMLElement>('#lang-switch')?.addEventListener('click', (e) => {
+    const target = (e.target as HTMLElement).closest<HTMLElement>('[data-lang]')
+    if (!target) return
+    const next = target.dataset.lang === 'en' ? 'en' : 'zh'
+    if (next === getLocale()) return
+    setLocale(next)
+    document.documentElement.lang = next === 'en' ? 'en' : 'zh-CN'
+    renderLangSwitch()
+    applyWizard()
+    renderIntentEntry()
+    render()
+  })
+
   // ★ 隐私边界先渲染 —— 它不依赖任何异步数据，
   //   用户一进来就能看到「数据不会出去」这句话
   renderPrivacyBoundary()

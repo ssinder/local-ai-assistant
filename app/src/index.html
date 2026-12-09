@@ -208,6 +208,13 @@
     /* ★★★ 应用内模型下载（第三十六轮） */
     .download-cta { margin: 14px 0 10px; padding: 14px; border-radius: 9px; background: var(--ok-soft); }
     .download-cta-note { margin-top: 9px; font-size: 12px; color: var(--text-2); line-height: 1.6; }
+    /* ★★★ 语言开关（2026-12-09） */
+    .lang-row { display: flex; align-items: center; gap: 8px; margin: 6px 0 2px; }
+    .lang-label { font-size: 12px; color: var(--text-2); }
+    .lang-switch { display: inline-flex; border: 1px solid var(--line, #e3e1da); border-radius: 7px; overflow: hidden; }
+    .lang-btn { border: none; background: #fff; padding: 4px 10px; font-size: 12px; cursor: pointer; color: var(--text-2); }
+    .lang-btn.on { background: var(--accent); color: #fff; }
+    .lang-note { font-size: 12px; color: var(--warn); margin-top: 4px; }
     /* ★★★ 丢文件入口（2026-12-09） */
     .drop-zone {
       margin-bottom: 14px; padding: 18px 16px; border-radius: 10px; text-align: center;
@@ -925,6 +932,13 @@
   <div class="wrap">
     <h1>本地 AI 助手</h1>
     <p class="sub">你的简历和文档只在这台电脑上处理，不会上传到任何服务器。</p>
+
+    <!-- ★★★ 语言开关（2026-12-09）：中文 / English ★★★ -->
+    <div class="lang-row">
+      <span class="lang-label">界面语言</span>
+      <span id="lang-switch" class="lang-switch"></span>
+    </div>
+    <div id="lang-note" class="lang-note" style="display:none"></div>
 
     <div id="message" class="message"></div>
 

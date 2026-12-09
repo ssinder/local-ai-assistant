@@ -14,7 +14,7 @@ import { join, resolve } from 'node:path'
 import { createAsserter } from './test_assert.ts'
 import {
   currentStep, cardsForStep, wizardVisibility, isCardVisible, renderWizardBar,
-  WIZARD_CARDS, WIZARD_STEPS, type WizardState,
+  WIZARD_CARDS, wizardSteps, type WizardState,
 } from '../app/src/ui/wizard.ts'
 
 const ROOT = resolve(import.meta.dirname, '..')
@@ -33,7 +33,7 @@ check('★ 跑不动时不能推进（否则用户被推去点「启动」）', 
 check('选好模型 → 第 2 步', currentStep(S(true, true, false)) === 2)
 check('引擎起来 → 第 3 步', currentStep(S(true, true, true)) === 3)
 check('三步定义齐全且顺序正确',
-  WIZARD_STEPS.length === 3 && eq(WIZARD_STEPS.map((s) => s.id), [1, 2, 3]))
+  wizardSteps().length === 3 && eq(wizardSteps().map((s) => s.id), [1, 2, 3]))
 
 console.log('\n§2 每步显示哪些卡片')
 check('第 1 步（未检测）只有自动配置', eq(cardsForStep(1, false), ['card-auto']))
@@ -68,7 +68,7 @@ console.log('\n§4 步骤条 HTML')
   const html3 = renderWizardBar(S(true, true, true))
   check('写明当前是第几步', html1.includes('第 1 步 / 共 3 步'))
   check('当前步有 current 标记', html1.includes('wiz-current'))
-  check('三步标题都在', WIZARD_STEPS.every((s) => html1.includes(s.title)))
+  check('三步标题都在', wizardSteps().every((s) => html1.includes(s.title)))
   check('有可访问的导航语义', html1.includes('aria-label="上手步骤"'))
   check('第 3 步写明进度', html3.includes('第 3 步 / 共 3 步'))
   check('★ 已完成的步骤打勾', html3.includes('✓'))

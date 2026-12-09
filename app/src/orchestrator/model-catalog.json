@@ -17,7 +17,8 @@
       "sha256": "bd258782e35f7f458f8aced1adc053e6e92e89bc735ba3be89d38a06121dc517",
       "sizeBytes": 532517120,
       "sizeGB": 0.53,
-      "label": "0.8B 模型（最小巧，4GB 内存也能跑）"
+      "label": "0.8B 模型（最小巧，4GB 内存也能跑）",
+      "labelEn": "0.8B model (smallest, runs on 4 GB RAM)"
     },
     {
       "id": "qwen3.5-2b-q4km",
@@ -27,7 +28,8 @@
       "sha256": "aaf42c8b7c3cab2bf3d69c355048d4a0ee9973d48f16c731c0520ee914699223",
       "sizeBytes": 1280835840,
       "sizeGB": 1.28,
-      "label": "2B 模型（推荐，适合 8GB 内存）"
+      "label": "2B 模型（推荐，适合 8GB 内存）",
+      "labelEn": "2B model (recommended, fits 8 GB RAM)"
     },
     {
       "id": "qwen3.5-4b-q4km",
@@ -37,7 +39,8 @@
       "sha256": "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4",
       "sizeBytes": 2740937888,
       "sizeGB": 2.74,
-      "label": "4B 模型（更准，需要 16GB 内存）"
+      "label": "4B 模型（更准，需要 16GB 内存）",
+      "labelEn": "4B model (more accurate, needs 16 GB RAM)"
     }
   ]
 }

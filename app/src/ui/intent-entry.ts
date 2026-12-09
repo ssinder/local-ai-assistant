@@ -32,6 +32,7 @@
  */
 
 import type { RouteResult } from '../orchestrator/intent-router.ts'
+import { t } from './i18n.ts'
 
 /**
  * ★ 意图入口的视图模型 —— 界面要显示什么
@@ -86,7 +87,9 @@ export const GENERAL_ENTRY_ID = '__general__'
  * ★ 判据三问（第四十九轮的纪律）：
  *   ① 用户能据此做决定吗 ② 用户能理解吗 ③ 服务于他当前要做的事吗
  */
-export const INTENT_PLACEHOLDER = '告诉我想做什么，比如「帮我改简历」'
+export function intentPlaceholder(): string {
+  return t('intent.placeholder')
+}
 
 /**
  * ★★★★★ 输入框下方的提示（第五十轮修正）★★★★★
@@ -102,7 +105,9 @@ export const INTENT_PLACEHOLDER = '告诉我想做什么，比如「帮我改简
  *     只说明「我会帮你找」——
  *     → 无论命中与否，这句话都不冒犯用户。
  */
-export const INTENT_HINT = '告诉我你想做什么，我帮你找到对应的功能。'
+export function intentHint(): string {
+  return t('intent.hint')
+}
 
 /**
  * ★★★★★ 构建意图入口的视图模型 —— **纯函数** ★★★★★
@@ -115,8 +120,8 @@ export function buildIntentEntryView(
   scenarios: Array<{ id: string; label: string; description: string }>,
 ): IntentEntryView {
   const base: IntentEntryView = {
-    placeholder: INTENT_PLACEHOLDER,
-    hint: INTENT_HINT,
+    placeholder: intentPlaceholder(),
+    hint: intentHint(),
     status: 'idle',
     candidates: [],
   }
@@ -131,7 +136,7 @@ export function buildIntentEntryView(
     return {
       ...base,
       status: 'matched',
-      message: hit ? `已切到「${hit.label}」` : undefined,
+      message: hit ? t('intent.matched', { label: hit.label }) : undefined,
       candidates: [],
     }
   }
@@ -141,7 +146,7 @@ export function buildIntentEntryView(
     return {
       ...base,
       status: 'ambiguous',
-      message: '你说的事像是好几件 —— 选一个开始：',
+      message: t('intent.ambiguous'),
       candidates: route.candidates
         .filter((c) => c.matched.length > 0)
         .slice(0, 4)
@@ -187,15 +192,15 @@ export function buildIntentEntryView(
   }))
   allScenarios.push({
     scenarioId: GENERAL_ENTRY_ID,
-    label: '通用处理',
-    description: '让模型自己决定怎么处理（能做的事少一些，但更灵活）',
+    label: t('intent.general.label'),
+    description: t('intent.general.desc'),
     matched: [],
     isGeneral: true,
   })
   return {
     ...base,
     status: 'no-match',
-    message: '这几个功能现在能做 —— 挑一个开始：',
+    message: t('intent.noMatch'),
     candidates: allScenarios,
   }
 }

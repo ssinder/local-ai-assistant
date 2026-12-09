@@ -13,6 +13,7 @@
 // ★ 第三十六轮：推荐模型改为读共享目录（与 Rust 下载命令同一份字节），
 //   不再本地硬编码 —— 否则前端显示 A、Rust 下 B，用户下载完选不中。
 import { esc } from './html.ts'
+import { t } from '../ui/i18n.ts'
 import {
   recommendedModel, catalogModels, downloadPageUrl, renderDownloadButton,
 } from './model-download.ts'
@@ -41,9 +42,7 @@ export function modelDownloadUrl(): string {
  */
 export function renderModelEmptyHint(modelDir: string | undefined): string {
   const dir = typeof modelDir === 'string' ? modelDir.trim() : ''
-  const dirLine = dir
-    ? `把下载好的 <code>.gguf</code> 文件放进这个文件夹：<br /><code class="model-dir">${esc(dir)}</code>`
-    : '先选一个放模型的文件夹，再把下载好的 <code>.gguf</code> 文件放进去。'
+  const dirLine = dir ? t('guide.dirWith', { dir: esc(dir) }) : t('guide.dirWithout')
 
   // ★ 多档可选（2026-12-09 新增）：小白的第一件事不该是「等 1.28GB 下完」，
   //   而是「先装一个能跑的，几十秒看到第一个结果」—— 之后随时可以换更大的。
@@ -55,9 +54,9 @@ export function renderModelEmptyHint(modelDir: string | undefined): string {
     .map((m) => {
       const badge =
         m.id === rec.id
-          ? '<span class="model-badge">推荐</span>'
+          ? `<span class="model-badge">${esc(t('guide.badge.recommended'))}</span>`
           : m.id === smallest.id
-            ? '<span class="model-badge">最快上手</span>'
+            ? `<span class="model-badge">${esc(t('guide.badge.fastest'))}</span>`
             : ''
       return `
       <div class="model-choice-row">
@@ -69,17 +68,17 @@ export function renderModelEmptyHint(modelDir: string | undefined): string {
 
   return `
     <div class="empty model-empty">
-      <div class="model-empty-title">还没有找到模型文件</div>
+      <div class="model-empty-title">${esc(t('guide.title'))}</div>
       <p class="empty-sub">${dirLine}</p>
-      <p class="empty-sub">先装一个能跑的就行 —— 之后随时可以换：</p>
+      <p class="empty-sub">${esc(t('guide.intro'))}</p>
       <div class="model-choices">${choices}</div>
       <div id="download-progress"></div>
       <p class="empty-sub">
         <a class="model-download-link" href="${esc(modelDownloadUrl())}" target="_blank" rel="noopener noreferrer">
-          打开模型下载页 ↗
+          ${esc(t('guide.link'))}
         </a>
-        <span class="model-hint-note">（下载后点下面的「选择模型文件夹」重新扫描）</span>
+        <span class="model-hint-note">${esc(t('guide.linkNote'))}</span>
       </p>
-      <p class="empty-sub model-url">如果链接打不开，手动复制这个网址到浏览器：<br /><code>${esc(modelDownloadUrl())}</code></p>
+      <p class="empty-sub model-url">${esc(t('guide.urlFallback'))}<br /><code>${esc(modelDownloadUrl())}</code></p>
     </div>`
 }

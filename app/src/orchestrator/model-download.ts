@@ -12,6 +12,7 @@
  *   前端显示的文件名，就是 Rust 真正下载的文件名，不会漂移。
  */
 import { esc } from './html.ts'
+import { t, getLocale } from '../ui/i18n.ts'
 import catalog from './model-catalog.json' with { type: 'json' }
 
 /**
@@ -40,6 +41,13 @@ export interface CatalogModel {
   sizeBytes: number
   sizeGB: number
   label: string
+  /** ★ 英文标签（缺省时回落到中文） */
+  labelEn?: string
+}
+
+/** ★ 模型标签按当前语言取 */
+export function modelLabel(m: CatalogModel): string {
+  return getLocale() === 'en' && m.labelEn ? m.labelEn : m.label
 }
 
 /** 目录里的全部模型 */
@@ -87,14 +95,14 @@ export function renderDownloadButton(
 ): string {
   const isRec = opts.isRecommended ?? m.id === recommendedModel().id
   const idAttr = isRec ? ' id="btn-download-model"' : ''
+  const label = t('dl.button')
   return `
     <div class="model-choice">
       <button class="btn-download-model primary"${idAttr}
               data-model-id="${esc(m.id)}"
-              data-label="下载这个模型">下载这个模型</button>
+              data-label="${esc(label)}">${esc(label)}</button>
       <div class="download-cta-note">
-        ${esc(m.label)} —— 将下载 <code>${esc(m.file)}</code>（约 ${esc(String(m.sizeGB))} GB）。
-        下载时会联网，下载完成后可永久离线使用。
+        ${t('dl.note', { label: esc(modelLabel(m)), file: esc(m.file), size: m.sizeGB })}
       </div>
     </div>`
 }
@@ -107,13 +115,17 @@ export function downloadPercent(downloaded: number, total: number): number {
 
 /** 人类可读的下载进度文案 */
 export function downloadProgressText(downloaded: number, total: number, phase: string): string {
-  if (phase === 'preparing') return '正在连接模型服务器…'
-  if (phase === 'verifying') return '下载完成，正在校验文件完整性…'
-  if (phase === 'done') return '下载完成并通过完整性校验'
-  if (phase === 'failed') return '下载失败'
-  if (total <= 0) return '正在准备下载…'
+  if (phase === 'preparing') return t('dl.progress.preparing')
+  if (phase === 'verifying') return t('dl.progress.verifying')
+  if (phase === 'done') return t('dl.progress.done')
+  if (phase === 'failed') return t('dl.progress.failed')
+  if (total <= 0) return t('dl.progress.starting')
   const mb = (n: number) => (n / 1_000_000).toFixed(0)
-  return `已下载 ${mb(downloaded)} / ${mb(total)} MB（${downloadPercent(downloaded, total)}%）`
+  return t('dl.progress.running', {
+    done: mb(downloaded),
+    total: mb(total),
+    pct: downloadPercent(downloaded, total),
+  })
 }
 
 /** 进度条 HTML（含 aria，进度可见 + 可访问） */

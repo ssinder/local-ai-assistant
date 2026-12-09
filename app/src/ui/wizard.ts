@@ -22,6 +22,7 @@
  * → 这里只做计算，main.ts 只负责把结果应用到 DOM。
  */
 import { esc } from '../orchestrator/html.ts'
+import { t } from './i18n.ts'
 
 export type WizardStep = 1 | 2 | 3
 
@@ -40,12 +41,19 @@ export interface WizardStepDef {
   hint: string
 }
 
-/** 三步定义（顺序即流程顺序） */
-export const WIZARD_STEPS: readonly WizardStepDef[] = [
-  { id: 1, title: '准备', hint: '检测电脑，挑一个跑得动的模型' },
-  { id: 2, title: '启动', hint: '把模型加载进内存（第一次要十几秒）' },
-  { id: 3, title: '开工', hint: '把文件拖进来，或直接说你要做什么' },
-]
+/**
+ * ★ 三步定义（顺序即流程顺序）。
+ *
+ * ★★ 为什么是**函数**而不是常量：文案要跟着语言走 ——
+ *   模块级常量在 import 时就冻结了，切语言不会生效。
+ */
+export function wizardSteps(): WizardStepDef[] {
+  return [
+    { id: 1, title: t('wiz.step1.title'), hint: t('wiz.step1.hint') },
+    { id: 2, title: t('wiz.step2.title'), hint: t('wiz.step2.hint') },
+    { id: 3, title: t('wiz.step3.title'), hint: t('wiz.step3.hint') },
+  ]
+}
 
 /**
  * 受向导管理的卡片 id（顺序 = 页面顺序）。
@@ -99,7 +107,7 @@ export function wizardVisibility(s: WizardState): WizardVisibility {
   const show = cardsForStep(step, s.detected)
   const past: string[] = []
   const future: string[] = []
-  for (const def of WIZARD_STEPS) {
+  for (const def of wizardSteps()) {
     if (def.id === step) continue
     const cards = cardsForStep(def.id, s.detected)
     if (def.id < step) past.push(...cards)
@@ -122,27 +130,29 @@ export function isCardVisible(id: string, s: WizardState, expanded = false): boo
 /** 步骤条 HTML */
 export function renderWizardBar(s: WizardState, expanded = false): string {
   const { step, past } = wizardVisibility(s)
-  const items = WIZARD_STEPS.map((def) => {
-    const state = def.id < step ? 'done' : def.id === step ? 'current' : 'todo'
-    const mark = state === 'done' ? '✓' : String(def.id)
-    return `
+  const items = wizardSteps()
+    .map((def) => {
+      const state = def.id < step ? 'done' : def.id === step ? 'current' : 'todo'
+      const mark = state === 'done' ? '✓' : String(def.id)
+      return `
       <li class="wiz-item wiz-${state}">
         <span class="wiz-mark">${mark}</span>
         <span class="wiz-title">${esc(def.title)}</span>
         <span class="wiz-hint">${esc(def.hint)}</span>
       </li>`
-  }).join('')
+    })
+    .join('')
 
   const toggle =
     past.length > 0
-      ? `<button id="wiz-toggle" class="wiz-toggle" data-expanded="${expanded ? '1' : '0'}">${
-          expanded ? '收起上一步的详情' : '查看上一步的详情'
-        }</button>`
+      ? `<button id="wiz-toggle" class="wiz-toggle" data-expanded="${expanded ? '1' : '0'}">${esc(
+          expanded ? t('wiz.toggle.collapse') : t('wiz.toggle.expand'),
+        )}</button>`
       : ''
 
   return `
-    <nav class="wiz-bar" aria-label="上手步骤">
-      <div class="wiz-progress">第 ${step} 步 / 共 3 步</div>
+    <nav class="wiz-bar" aria-label="${esc(t('wiz.aria'))}">
+      <div class="wiz-progress">${esc(t('wiz.progress', { n: step }))}</div>
       <ol class="wiz-list">${items}</ol>
       ${toggle}
     </nav>`

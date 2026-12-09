@@ -17,6 +17,7 @@
  * ★ 纯函数、不碰 DOM、不碰 node: —— 前端与测试跑同一份。
  */
 import { extname } from '../orchestrator/paths.ts'
+import { t } from './i18n.ts'
 import type { FieldView, ScenarioView } from './scenario-view.ts'
 
 export interface DropPlanInput {
@@ -98,7 +99,7 @@ export function planDrop(input: DropPlanInput): DropPlan {
       rejected: files.map((path) => ({ path, reason: 'no-scenario' as const })),
       stillMissing: [],
       canRun: false,
-      message: '先说说想做什么（或先选一个功能），我才知道这些文件该怎么处理。',
+      message: t('drop.noScenario'),
     }
   }
 
@@ -136,25 +137,25 @@ export function planDrop(input: DropPlanInput): DropPlan {
   const accepted = assignments.reduce((n, a) => n + a.paths.length, 0)
   const parts: string[] = []
   if (accepted > 0) {
-    parts.push(`已把 ${accepted} 个文件交给「${view.tab}」`)
+    parts.push(t('drop.assigned', { n: accepted, tab: view.tab }))
   }
   if (rejected.length > 0) {
-    const exts = [...new Set(rejected.map((r) => normExt(extname(r.path)) || '无扩展名'))]
+    const exts = [...new Set(rejected.map((r) => normExt(extname(r.path)) || '无扩展名'))].join('、')
     if (fileFields.length === 0) {
-      parts.push(`「${view.tab}」不需要文件`)
+      parts.push(t('drop.noField', { tab: view.tab }))
     } else {
       const supported = [...new Set(fileFields.flatMap((f) => f.accept ?? []).map(normExt))]
       parts.push(
         supported.length > 0
-          ? `它不处理 ${exts.join('、')}（支持 ${supported.join('、')}）`
-          : `它不处理 ${exts.join('、')}`,
+          ? t('drop.unsupportedWith', { exts, supported: supported.join('、') })
+          : t('drop.unsupported', { exts }),
       )
     }
   }
   if (stillMissing.length > 0) {
-    parts.push(`还差：${stillMissing.join('、')}`)
+    parts.push(t('drop.missing', { fields: stillMissing.join('、') }))
   } else if (accepted > 0) {
-    parts.push('可以开始了。')
+    parts.push(t('drop.ready'))
   }
 
   return {
