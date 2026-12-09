@@ -10,7 +10,7 @@
 
 | 我想 | 看这个 |
 |---|---|
-| **装起来用起来** | [快速开始](https://ssinder.github.io/local-ai-assistant/guide/getting-started) · [本地版本](windows-acceptance.md) |
+| **装起来用起来** | [快速开始](https://ssinder.github.io/local-ai-assistant/guide/getting-started) · [macOS 验收](macos-acceptance.md) · [Windows 验收](windows-acceptance.md) |
 | **知道它能做什么** | [场景一览](https://ssinder.github.io/local-ai-assistant/guide/scenarios) |
 | **确认它不会泄露我的数据** | [隐私与离线](https://ssinder.github.io/local-ai-assistant/guide/privacy) |
 | **确认这台机器跑得动** | [硬件与模型档位](https://ssinder.github.io/local-ai-assistant/guide/tiers) |

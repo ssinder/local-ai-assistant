@@ -1,7 +1,7 @@
 {
   "name": "local-ai-assistant",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.3.0",
   "type": "module",
   "license": "MIT",
   "description": "本地 AI 助手 —— 编排层",
