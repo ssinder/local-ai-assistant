@@ -113,18 +113,22 @@ console.log('\n=== 4. 按钮与进度条 HTML ===')
 {
   const m = recommendedModel()
   const html = renderDownloadButton()
-  check('有下载按钮锚点', () => assert.ok(html.includes('id="btn-download-model"')))
-  check('有进度容器锚点', () => assert.ok(html.includes('id="download-progress"')))
+  check('推荐档带 id 锚点', () => assert.ok(html.includes('id="btn-download-model"')))
+  check('按钮带 class（事件委托按 class 绑定）', () => assert.ok(html.includes('class="btn-download-model primary"')))
   check('按钮带模型 id（交给 Rust 校验）', () => assert.ok(html.includes(`data-model-id="${m.id}"`)))
   check('写明下载源里的真实文件名', () => assert.ok(html.includes(m.file)))
   check('如实说明下载时联网', () => assert.ok(html.includes('下载时会联网')))
   check('说明之后可离线', () => assert.ok(html.includes('永久离线使用')))
   check('按钮文案可恢复（data-label）', () => assert.ok(html.includes('data-label=')))
+  check('★ 进度容器不在按钮里（多档共用一个）', () => assert.ok(!html.includes('id="download-progress"')))
 
-  const other = catalogModels()[0]
+  const other = catalogModels().find((x) => x.id !== m.id)!
   const html2 = renderDownloadButton(other)
   check('指定模型时按钮带它的 id 与文件名', () =>
     assert.ok(html2.includes(`data-model-id="${other.id}"`) && html2.includes(other.file)))
+  check('★ 非推荐档不带 id 锚点（避免重复 id）', () => assert.ok(!html2.includes('id="btn-download-model"')))
+  check('非推荐档仍带 class 与 data-model-id', () =>
+    assert.ok(html2.includes('btn-download-model') && html2.includes(`data-model-id="${other.id}"`)))
 
   const bar = renderDownloadProgress(500, 1000, 'downloading')
   check('进度条宽度正确', () => assert.ok(bar.includes('width:50%')))
@@ -138,8 +142,14 @@ console.log('\n=== 5. 隐私承诺翻转静态检查 ===')
   check('隐私边界开关已翻转为 true', () => assert.ok(main.includes('buildOfflineBoundary(true)')))
   check('不再有 false 的旧调用', () => assert.ok(!main.includes('buildOfflineBoundary(false)')))
   check('前端只传模型 id（不传 repo/file/URL）', () => {
-    assert.ok(main.includes('modelId: btn?.dataset.modelId'))
+    assert.ok(main.includes('modelId: btn.dataset.modelId'))
     assert.ok(!/invoke<ModelFile>\('download_model'[\s\S]{0,200}repo:/.test(main), 'download_model 不应接受前端传入的 repo')
+  })
+  check('下载按钮按 class 委托（多档模型）', () => {
+    assert.ok(main.includes("closest<HTMLButtonElement>('.btn-download-model')"))
+  })
+  check('下载失败/成功后按钮文案可恢复', () => {
+    assert.ok(main.includes('btn.dataset.label'))
   })
 }
 

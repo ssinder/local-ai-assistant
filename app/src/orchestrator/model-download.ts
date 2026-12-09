@@ -73,21 +73,29 @@ export function downloadPageUrl(m: CatalogModel = recommendedModel()): string {
 }
 
 /**
- * 空态里的「一键下载」按钮 HTML。
- * ★ 按钮 id 固定为 btn-download-model，main.ts 据此绑定事件。
+ * 一个模型档位的下载按钮 HTML。
+ *
+ * ★ class 固定为 btn-download-model —— main.ts 用事件委托按 class 绑定，
+ *   这样页面上可以同时有多个档位的按钮。
+ * ★ 推荐档额外带 id="btn-download-model"（兼容既有锚点与守卫）。
  * ★ data-model-id 让前端把「下哪个」交给 Rust 侧校验（Rust 只认目录里的 id）。
+ * ★ 进度容器**不在这里** —— 多个档位共用一个 #download-progress（由 model-guide 渲染）。
  */
-export function renderDownloadButton(m: CatalogModel = recommendedModel()): string {
+export function renderDownloadButton(
+  m: CatalogModel = recommendedModel(),
+  opts: { isRecommended?: boolean } = {},
+): string {
+  const isRec = opts.isRecommended ?? m.id === recommendedModel().id
+  const idAttr = isRec ? ' id="btn-download-model"' : ''
   return `
-    <div class="download-cta">
-      <button id="btn-download-model" class="primary big"
+    <div class="model-choice">
+      <button class="btn-download-model primary"${idAttr}
               data-model-id="${esc(m.id)}"
-              data-label="一键下载推荐模型">一键下载推荐模型</button>
+              data-label="下载这个模型">下载这个模型</button>
       <div class="download-cta-note">
-        将下载 <code>${esc(m.file)}</code>（约 ${esc(String(m.sizeGB))} GB）到上面这个文件夹。
+        ${esc(m.label)} —— 将下载 <code>${esc(m.file)}</code>（约 ${esc(String(m.sizeGB))} GB）。
         下载时会联网，下载完成后可永久离线使用。
       </div>
-      <div id="download-progress"></div>
     </div>`
 }
 

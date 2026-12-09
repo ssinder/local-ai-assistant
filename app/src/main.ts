@@ -1105,7 +1105,7 @@ async function runAutoConfigure(): Promise<void> {
  *   不传任何用户文档内容；下载命令在 Rust 侧白名单 + SHA-256 强校验。
  * ★ 进度走 Tauri Channel（不进 WebView 的 connect-src，不改 CSP）。
  */
-async function downloadRecommendedModel(): Promise<void> {
+async function downloadModel(btn: HTMLButtonElement): Promise<void> {
   // ★ 必须先有已授权的目录 —— Rust 命令会再校验一次授权，这里先挡一道给友好提示
   if (!state.modelDir) {
     showMessage('请先点「选择模型文件夹」选一个放模型的位置，再下载。', 'warn')
@@ -1113,11 +1113,9 @@ async function downloadRecommendedModel(): Promise<void> {
   }
 
   const box = document.querySelector<HTMLElement>('#download-progress')
-  const btn = document.querySelector<HTMLButtonElement>('#btn-download-model')
-  if (btn) {
-    btn.disabled = true
-    btn.textContent = '正在下载…'
-  }
+  const label = btn.dataset.label ?? '下载这个模型'
+  btn.disabled = true
+  btn.textContent = '正在下载…'
   const paint = (p: DownloadProgressShape) => {
     if (box) box.innerHTML = renderDownloadProgress(p.downloaded, p.total, p.phase)
   }
@@ -1136,7 +1134,7 @@ async function downloadRecommendedModel(): Promise<void> {
     // ★ 前端只传「模型 id」—— repo/file/URL 全部在 Rust 侧从共享表取（能力最小化）
     const downloaded = await invoke<ModelFile>('download_model', {
       dir: state.modelDir,
-      modelId: btn?.dataset.modelId,
+      modelId: btn.dataset.modelId,
       channel,
     })
 
@@ -1149,9 +1147,10 @@ async function downloadRecommendedModel(): Promise<void> {
     showMessage(`模型下载失败：${String(e)}`, 'error')
     if (box) box.innerHTML = renderDownloadProgress(0, 0, 'failed')
   } finally {
-    if (btn) {
+    // ★ 按钮可能已被重渲染替换（下载成功会刷新列表）—— 只在仍挂载时恢复
+    if (btn.isConnected) {
       btn.disabled = false
-      btn.textContent = btn.dataset.label ?? '一键下载推荐模型'
+      btn.textContent = label
     }
   }
 }
@@ -2597,7 +2596,9 @@ async function main(): Promise<void> {
   // ★ 下载按钮在空态 HTML 里动态生成（innerHTML 重建会丢监听）→ 用事件委托
   $('#model-list').addEventListener('click', (e) => {
     const target = e.target as HTMLElement
-    if (target.closest('#btn-download-model')) void downloadRecommendedModel()
+    // ★ 多档模型按钮（2026-12-09）：按 class 委托，每个按钮自带 data-model-id
+    const btn = target.closest<HTMLButtonElement>('.btn-download-model')
+    if (btn) void downloadModel(btn)
   })
   $('#btn-start').addEventListener('click', () => void startEngine())
 

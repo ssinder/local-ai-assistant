@@ -859,6 +859,7 @@ check(
 // ★ 下载按钮/进度容器是动态生成的（在 model-download.ts 里），
 //   所以断言的是生成函数 + main.ts 的事件委托，而不是 index.html 静态标签。
 const modelDownloadSrc = readFileSync(join(ROOT, 'app/src/orchestrator/model-download.ts'), 'utf8')
+const modelGuideSrc = readFileSync(join(ROOT, 'app/src/orchestrator/model-guide.ts'), 'utf8')
 // ★★★ 第三十九轮：.docx 回写闭环
 const toolsSrcForWrite = readFileSync(join(APP_SRC, 'orchestrator/tools.ts'), 'utf8')
 const hostSrcForWrite = readFileSync(join(APP_SRC, 'orchestrator/host.ts'), 'utf8')
@@ -977,11 +978,19 @@ check(
 
 check(
   '★★ 前端接线：下载按钮 + 进度 + 隐私开关翻转',
-  mainSrc.includes('downloadRecommendedModel()') &&
-    mainSrc.includes("closest('#btn-download-model')") &&
+  // ★ 2026-12-09：改为多档模型 —— 按 class 委托，每个按钮自带 data-model-id；
+  //   进度容器移到 model-guide（多档共用一个），不再在按钮里。
+  mainSrc.includes('downloadModel(btn)') &&
+    mainSrc.includes("closest<HTMLButtonElement>('.btn-download-model')") &&
     mainSrc.includes('buildOfflineBoundary(true)') &&
-    modelDownloadSrc.includes('id="download-progress"'),
+    modelGuideSrc.includes('id="download-progress"'),
   '下载功能没接到界面，或隐私承诺没跟着更新',
+)
+check(
+  '★★ 下载只把「模型 id」交给 Rust（能力最小化）',
+  mainSrc.includes('modelId: btn.dataset.modelId') &&
+    !/invoke<ModelFile>\('download_model'[\s\S]{0,200}repo:/.test(mainSrc),
+  '前端若能传 repo/file/URL，下载器就变成了通用 fetch 代理',
 )
 
 // ─────────────────────────────────────────────────────────────

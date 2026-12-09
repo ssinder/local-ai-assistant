@@ -13,6 +13,7 @@ import {
   modelDownloadUrl,
   RECOMMENDED_MODEL,
 } from '../app/src/orchestrator/model-guide.ts'
+import { catalogModels } from '../app/src/orchestrator/model-download.ts'
 
 let pass = 0
 let fail = 0
@@ -36,6 +37,25 @@ console.log('\n=== 1. 引导 answering 三 questions ===')
   check('说明放进哪个文件夹（当前目录）', () => assert.ok(html.includes('/Users/me/models')))
   check('有重新扫描提示', () => assert.ok(html.includes('重新扫描')))
   check('有可复制的网址兜底', () => assert.ok(html.includes('手动复制这个网址')))
+
+  // ★★★ 多档模型（2026-12-09）：小白第一件事不该是「等 1.28GB 下完」 ★★★
+  const models = catalogModels()
+  check('列出目录里的每一档模型', () => {
+    for (const m of models) assert.ok(html.includes(`data-model-id="${m.id}"`), `缺少 ${m.id}`)
+  })
+  check('按钮数量等于模型档位数', () => {
+    const n = html.split('class="btn-download-model primary"').length - 1
+    assert.equal(n, models.length, `按钮 ${n} 个 / 模型 ${models.length} 档`)
+  })
+  check('★ 只有一个进度容器（多档共用）', () => {
+    assert.equal(html.split('id="download-progress"').length - 1, 1)
+  })
+  check('★ 推荐档有「推荐」标记且带 id 锚点', () => {
+    assert.ok(html.includes('推荐'))
+    assert.ok(html.includes('id="btn-download-model"'))
+  })
+  check('★ 最小档有「最快上手」标记', () => assert.ok(html.includes('最快上手')))
+  check('★ 引导语先说「先装一个能跑的」', () => assert.ok(html.includes('先装一个能跑的')))
 }
 
 console.log('\n=== 2. XSS 转义（路径来自用户选择）===')

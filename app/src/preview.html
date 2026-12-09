@@ -140,6 +140,15 @@
     .badge.danger { background: var(--err-soft); color: var(--err); }
     .empty { text-align: center; padding: 28px 12px; color: var(--text-2); }
     .empty-sub { font-size: 13px; color: #9a9a94; }
+    /* ★★★ 多档模型选择（2026-12-09）—— 让小白先装一个能跑的 */
+    .model-choices { display: flex; flex-direction: column; gap: 10px; margin: 12px 0 6px; }
+    .model-choice-row { padding: 12px 14px; border-radius: 9px; background: var(--ok-soft); }
+    .model-choice-row .download-cta-note { margin-top: 8px; font-size: 12px; color: var(--text-2); line-height: 1.6; }
+    .model-badge {
+      display: inline-block; margin-bottom: 8px; padding: 2px 9px; border-radius: 999px;
+      font-size: 11.5px; font-weight: 500; background: #fff; color: var(--ok);
+    }
+    .model-choice .btn-download-model { width: 100%; }
 
     /* ★★★ 隐私边界表 —— 如实列出哪些环节联网 */
     .privacy-card { border-left: 3px solid var(--ok); }

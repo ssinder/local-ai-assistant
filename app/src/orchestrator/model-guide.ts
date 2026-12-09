@@ -13,7 +13,9 @@
 // ★ 第三十六轮：推荐模型改为读共享目录（与 Rust 下载命令同一份字节），
 //   不再本地硬编码 —— 否则前端显示 A、Rust 下 B，用户下载完选不中。
 import { esc } from './html.ts'
-import { recommendedModel, downloadPageUrl, renderDownloadButton } from './model-download.ts'
+import {
+  recommendedModel, catalogModels, downloadPageUrl, renderDownloadButton,
+} from './model-download.ts'
 
 const _rec = recommendedModel()
 /** 推荐模型（保持原有导出形状，兼容已有测试与调用方） */
@@ -43,15 +45,35 @@ export function renderModelEmptyHint(modelDir: string | undefined): string {
     ? `把下载好的 <code>.gguf</code> 文件放进这个文件夹：<br /><code class="model-dir">${esc(dir)}</code>`
     : '先选一个放模型的文件夹，再把下载好的 <code>.gguf</code> 文件放进去。'
 
+  // ★ 多档可选（2026-12-09 新增）：小白的第一件事不该是「等 1.28GB 下完」，
+  //   而是「先装一个能跑的，几十秒看到第一个结果」—— 之后随时可以换更大的。
+  const models = catalogModels()
+  const rec = recommendedModel()
+  const smallest = models.reduce((a, b) => (a.sizeBytes <= b.sizeBytes ? a : b))
+
+  const choices = models
+    .map((m) => {
+      const badge =
+        m.id === rec.id
+          ? '<span class="model-badge">推荐</span>'
+          : m.id === smallest.id
+            ? '<span class="model-badge">最快上手</span>'
+            : ''
+      return `
+      <div class="model-choice-row">
+        ${badge}
+        ${renderDownloadButton(m, { isRecommended: m.id === rec.id })}
+      </div>`
+    })
+    .join('')
+
   return `
     <div class="empty model-empty">
       <div class="model-empty-title">还没有找到模型文件</div>
       <p class="empty-sub">${dirLine}</p>
-      <p class="empty-sub">
-        推荐下载 <code>${esc(RECOMMENDED_MODEL.file)}</code>（${esc(RECOMMENDED_MODEL.size)}），
-        适合大多数 8GB 内存的电脑。
-      </p>
-      ${renderDownloadButton()}
+      <p class="empty-sub">先装一个能跑的就行 —— 之后随时可以换：</p>
+      <div class="model-choices">${choices}</div>
+      <div id="download-progress"></div>
       <p class="empty-sub">
         <a class="model-download-link" href="${esc(modelDownloadUrl())}" target="_blank" rel="noopener noreferrer">
           打开模型下载页 ↗
