@@ -14,6 +14,7 @@ import { createAsserter } from './test_assert.ts'
 import {
   packageFile, parsePackageManifest, verifyPackage,
   createPackageScenarioSource, createCompositeScenarioSource,
+  sanitizePackageId, packageIdFromManifest,
   type InstalledPackage,
 } from '../app/src/orchestrator/package-source.ts'
 import type { ScenarioSource } from '../app/src/orchestrator/host.ts'
@@ -107,6 +108,14 @@ console.log('\n§4 复合 source：内置优先')
   check('★ 没人管的场景 loadModule 要抛', await throws(() => c.loadModule!('nobody', 'x')))
 }
 
+console.log('\n§4b ★ id 必须严格（不许悄悄改名）')
+check('合法 id 原样返回', packageIdFromManifest({ id: 'my-pack_1' }) === 'my-pack_1')
+check('★ 大写 id 被拒（不悄悄改成小写）', packageIdFromManifest({ id: 'Demo' }) === null)
+check('★ 含斜杠/点号的 id 被拒', packageIdFromManifest({ id: 'a/b' }) === null && packageIdFromManifest({ id: 'a.b' }) === null)
+check('缺 id 返回 null', packageIdFromManifest({}) === null && packageIdFromManifest({ id: 123 }) === null)
+check('★ sanitizePackageId 与 Rust 同口径（大写直接丢掉，不转小写）',
+  sanitizePackageId('Ab-C_1!') === 'b-_1')
+
 console.log('\n§5 接线与顺序')
 {
   const main = readFileSync(join(ROOT, 'app/src/main.ts'), 'utf8')
@@ -115,11 +124,17 @@ console.log('\n§5 接线与顺序')
   const ctrl = readFileSync(join(ROOT, 'app/src/ui/scenario-controller.ts'), 'utf8')
 
   check('main.ts 引入了闸门与 source', main.includes('verifyPackage') && main.includes('createPackageScenarioSource'))
-  check('★ 闸门在 loadScenario 之前',
-    main.indexOf('verifyPackage(pkg)') > 0 && main.indexOf('verifyPackage(pkg)') < main.indexOf('loadScenario(pkg.id'))
+  // ★ 在**安装函数内部**比顺序（恢复函数里也各有一份，不能拿全文首次出现来比）
+  const installFn = main.slice(
+    main.indexOf('async function installScenarioPackage'),
+    main.indexOf('/** ★ 已安装的包（id → 显示名）'),
+  )
+  check('★ 闸门在 loadScenario 之前（安装函数内部）',
+    installFn.indexOf('verifyPackage(pkg)') > 0 &&
+    installFn.indexOf('verifyPackage(pkg)') < installFn.indexOf('loadScenario(id,'))
   check('★ 授权在读盘之前',
     main.indexOf("invoke('grant_directory'") < main.indexOf("invoke<InstalledPackage>('read_scenario_package'"))
-  check('★ 不允许顶替内置场景', main.includes('SCENARIO_MANIFESTS.some((m) => m.id === manifest.id)'))
+  check('★ 不允许顶替内置场景', main.includes('SCENARIO_MANIFESTS.some((m) => m.id === id)'))
   check('运行用复合 source（内置优先）', main.includes('scenarioSourceForRun()') && main.includes('createCompositeScenarioSource([bundled'))
   check('Rust 命令已注册', mainRs.includes('read_scenario_package'))
   check('控制器有 addScenario', ctrl.includes('addScenario(manifest: ScenarioManifest)'))
@@ -128,6 +143,21 @@ console.log('\n§5 接线与顺序')
     !/createPackageScenarioSource[\s\S]{0,900}loadModule/.test(src))
   check('预览页如实说明（不假装能用）',
     readFileSync(join(ROOT, 'app/src/dev/mock-preview.ts'), 'utf8').includes("getElementById('btn-install-package')"))
+
+  // ── 持久化（2026-12-09 第二刀）──
+  check('★ 安装会复制进应用数据目录（重启后还在）',
+    main.includes("invoke<InstalledPackage>('install_scenario_package'") && main.includes('{ dir, id }'))
+  check('★ id 来自 manifest 而不是目录名', main.includes('packageIdFromManifest(parsePackageManifest(pkg))'))
+  check('★ 启动时恢复已安装的包', main.includes('await restoreInstalledPackages()') && main.includes("'list_installed_packages'"))
+  check('★ 卸载会摘掉 source（否则运行时读到已删除的包）',
+    main.includes('installedSourceById.get(id)') && main.includes('installedSources.splice(si, 1)'))
+  check('★ 恢复时也过安全闸门', /restoreInstalledPackages[\s\S]{0,900}verifyPackage\(pkg\)/.test(main))
+  check('控制器有 removeScenario', ctrl.includes('removeScenario(id: string)'))
+  check('Rust 三个持久化命令都已注册',
+    mainRs.includes('install_scenario_package') &&
+    mainRs.includes('list_installed_packages') &&
+    mainRs.includes('remove_installed_package'))
+  check('页面有已安装列表', readFileSync(join(ROOT, 'app/src/index.html'), 'utf8').includes('id="installed-list"'))
 }
 
 console.log(`\n${'─'.repeat(60)}`)

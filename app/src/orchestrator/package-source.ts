@@ -51,6 +51,32 @@ export function parsePackageManifest(pkg: InstalledPackage): Record<string, unkn
   return doc as Record<string, unknown>
 }
 
+/**
+ * ★ 场景 id 必须与 Rust 侧 `sanitize_scenario_id` **同口径**：
+ *   只允许小写字母、数字、`-`、`_`，最长 64。
+ */
+export function sanitizePackageId(raw: string): string {
+  return (raw ?? '')
+    .trim()
+    .split('')
+    .filter((c) => /[a-z0-9_-]/.test(c))
+    .join('')
+    .slice(0, 64)
+}
+
+/**
+ * ★ 从 manifest 里取场景 id；不合法返回 null（调用方必须拒绝，不能瞎猜）。
+ *
+ * ★★ **严格**：净化后的结果必须与原值一致，否则返回 null ——
+ *   否则 "Demo" 会被悄悄改成 "emo"，用户装的功能名就变了。
+ */
+export function packageIdFromManifest(manifest: Record<string, unknown>): string | null {
+  const raw = typeof manifest?.id === 'string' ? manifest.id.trim() : ''
+  if (raw.length === 0) return null
+  const id = sanitizePackageId(raw)
+  return id === raw ? id : null
+}
+
 export type PackageVerdict =
   | { ok: true }
   | { ok: false; violations: PackageViolation[] }

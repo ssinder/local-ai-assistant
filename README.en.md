@@ -30,7 +30,7 @@ private document work you have. No account, no cloud, no API key, and **zero byt
 - 🖥️ **Runs on an 8GB integrated-graphics laptop** — 2B model ≈ 1.28GB, measured 113 tok/s
 - 🔒 **Privacy as code invariants, not a slogan** — non-loopback endpoints rejected, network tools fail to load, local requests explicitly bypass system proxies
 - 🧩 **A new scenario = one YAML file** — declarative manifests, no core-code changes, no release needed
-- 🧪 **100-segment test chain, 3,200+ assertions, 261 Rust unit tests** — every guardrail is proven by constructing the input it should reject
+- 🧪 **100-segment test chain, 3,200+ assertions, 269 Rust unit tests** — every guardrail is proven by constructing the input it should reject
 
 > ★★ **The one thing that makes this different from every other local AI tool**: ★★
 > **The model doesn't control the flow — the flow controls the model.**

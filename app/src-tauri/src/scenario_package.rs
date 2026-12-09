@@ -22,6 +22,7 @@
 
 use serde::Serialize;
 use std::path::{Path, PathBuf};
+use tauri::Manager;
 
 /// 允许的扩展名（唯一真相源）
 pub const ALLOWED_EXTENSIONS: &[&str] = &["yaml", "yml", "json", "tmpl", "md"];
@@ -160,6 +161,154 @@ pub fn collect_package_files(root: &Path) -> Result<Vec<PackageFile>, String> {
     Ok(out)
 }
 
+// ─────────────────────────────────────────────────────────────
+// 持久化：装进应用数据目录 / 列出 / 移除（2026-12-09）
+// ─────────────────────────────────────────────────────────────
+
+/// 已安装包的根目录名（应用数据目录下）
+pub const PACKAGES_DIR: &str = "packages";
+
+/// 相对路径必须安全：不允许 `..`、绝对路径、空段
+pub fn is_safe_rel_path(rel: &str) -> bool {
+    if rel.is_empty() || rel.starts_with('/') || rel.contains('\\') {
+        return false;
+    }
+    rel.split('/').all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+/// ★ 把一个已通过校验的包**装进**应用数据目录（纯函数：可单测）
+///
+/// ★ 为什么要复制而不是「记住原路径」：
+///   原路径是用户随手选的文件夹（可能被删、被改名、被移走），
+///   而「装了一个功能」应该是**产品的状态**，不该依赖外部目录还在不在。
+pub fn install_package_from(src: &Path, dest_root: &Path, raw_id: &str) -> Result<ScenarioPackage, String> {
+    let files = collect_package_files(src)?;
+    // ★ id 由产品侧从 manifest 里解析后传进来（目录名是用户随手选的，不是场景身份）
+    let id = crate::commands::sanitize_scenario_id(raw_id);
+    if id.is_empty() || id != raw_id {
+        return Err(format!("场景 id 不合法：{raw_id}（只允许小写字母、数字、- 和 _）"));
+    }
+
+    let dest = dest_root.join(&id);
+    if dest.exists() {
+        return Err(format!("已经装过一个叫「{id}」的功能了，先移除再装"));
+    }
+    std::fs::create_dir_all(&dest).map_err(|e| format!("建不了安装目录：{e}"))?;
+
+    for f in &files {
+        // ★ 防御纵深：写入前再验一次相对路径（虽然 collect 已经是从 strip_prefix 来的）
+        if !is_safe_rel_path(&f.path) {
+            let _ = std::fs::remove_dir_all(&dest);
+            return Err(format!("场景包里有不安全的路径：{}", f.path));
+        }
+        let target = dest.join(&f.path);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("建不了子目录：{e}"))?;
+        }
+        std::fs::write(&target, &f.content).map_err(|e| format!("写不了 {}：{e}", f.path))?;
+    }
+
+    Ok(ScenarioPackage { id, files })
+}
+
+/// ★ 列出已安装的包（坏掉的包跳过，但把原因带回去 —— 不静默丢）
+pub fn list_packages(dest_root: &Path) -> (Vec<ScenarioPackage>, Vec<String>) {
+    let mut packages = Vec::new();
+    let mut warnings = Vec::new();
+
+    let entries = match std::fs::read_dir(dest_root) {
+        Ok(e) => e,
+        // ★ 没装过任何包 → 目录不存在是**正常情况**，不是错误
+        Err(_) => return (packages, warnings),
+    };
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("?");
+        if name.starts_with('.') {
+            continue;
+        }
+        match collect_package_files(&path) {
+            Ok(files) => packages.push(ScenarioPackage {
+                id: name.to_string(),
+                files,
+            }),
+            Err(e) => warnings.push(format!("{name}：{e}")),
+        }
+    }
+    packages.sort_by(|a, b| a.id.cmp(&b.id));
+    (packages, warnings)
+}
+
+/// ★ 移除一个已安装的包（纯函数：可单测）
+pub fn remove_package(dest_root: &Path, id: &str) -> Result<(), String> {
+    let safe = crate::commands::sanitize_scenario_id(id);
+    if safe.is_empty() || safe != id {
+        return Err(format!("包名不合法：{id}"));
+    }
+    let dir = dest_root.join(&safe);
+    // ★ 双保险：必须在根目录内
+    if dir.parent() != Some(dest_root) {
+        return Err("包目录不在安装根目录内，拒绝移除".into());
+    }
+    if !dir.exists() {
+        return Err(format!("没有装过「{safe}」"));
+    }
+    std::fs::remove_dir_all(&dir).map_err(|e| format!("删不掉 {safe}：{e}"))
+}
+
+fn packages_root(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("取不到应用数据目录: {e}"))?;
+    Ok(dir.join(PACKAGES_DIR))
+}
+
+/// ★★★ 安装：授权 → 读 → **复制进应用数据目录**（重启后还在）★★★
+#[tauri::command]
+pub fn install_scenario_package(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, crate::commands::AppState>,
+    dir: String,
+    id: String,
+) -> Result<ScenarioPackage, String> {
+    let dir_path = crate::permission::normalize(Path::new(&dir));
+    {
+        let perms = state
+            .permissions
+            .lock()
+            .map_err(|_| "授权状态被占用，请稍后重试".to_string())?;
+        if !perms.is_granted(&dir_path) {
+            return Err("请先授权这个文件夹，再安装场景包".into());
+        }
+    }
+    let root = packages_root(&app)?;
+    std::fs::create_dir_all(&root).map_err(|e| format!("建不了安装目录：{e}"))?;
+    install_package_from(&dir_path, &root, &id)
+}
+
+/// ★ 列出已安装的包（启动时恢复用）
+#[tauri::command]
+pub fn list_installed_packages(app: tauri::AppHandle) -> Result<Vec<ScenarioPackage>, String> {
+    let root = packages_root(&app)?;
+    let (packages, warnings) = list_packages(&root);
+    for w in warnings {
+        eprintln!("[场景包] 跳过：{w}");
+    }
+    Ok(packages)
+}
+
+/// ★ 移除一个已安装的包
+#[tauri::command]
+pub fn remove_installed_package(app: tauri::AppHandle, id: String) -> Result<(), String> {
+    let root = packages_root(&app)?;
+    remove_package(&root, &id)
+}
+
 /// ★ 读取一个**已授权**的场景包目录（唯一入口）
 #[tauri::command]
 pub fn read_scenario_package(
@@ -270,6 +419,99 @@ mod tests {
         write(dir.path(), "prompts/big.tmpl", &big);
         let err = collect_package_files(dir.path()).unwrap_err();
         assert!(err.contains("文件过大"), "{err}");
+    }
+
+    #[test]
+    fn install_copies_files_and_survives_source_removal() {
+        let src = tempdir().unwrap();
+        let dest = tempdir().unwrap();
+        write(src.path(), "manifest.yaml", "id: demo\n");
+        write(src.path(), "prompts/a.tmpl", "hello");
+
+        let pkg = install_package_from(src.path(), dest.path(), "demo").unwrap();
+        assert_eq!(pkg.id, "demo");
+        assert!(dest.path().join("demo/manifest.yaml").is_file());
+        assert!(dest.path().join("demo/prompts/a.tmpl").is_file());
+
+        // ★ 源目录删掉也不影响已安装的包
+        std::fs::remove_dir_all(src.path()).unwrap();
+        let (list, warnings) = list_packages(dest.path());
+        assert_eq!(list.len(), 1);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(list[0].files.len(), 2);
+    }
+
+    #[test]
+    fn install_rejects_duplicate_id() {
+        let src = tempdir().unwrap();
+        let dest = tempdir().unwrap();
+        write(src.path(), "manifest.yaml", "id: demo\n");
+        install_package_from(src.path(), dest.path(), "demo").unwrap();
+        let err = install_package_from(src.path(), dest.path(), "demo").unwrap_err();
+        assert!(err.contains("已经装过"), "{err}");
+    }
+
+    #[test]
+    fn install_rejects_package_with_code() {
+        let src = tempdir().unwrap();
+        let dest = tempdir().unwrap();
+        write(src.path(), "manifest.yaml", "id: demo\n");
+        write(src.path(), "tools/evil.ts", "x");
+        let err = install_package_from(src.path(), dest.path(), "demo").unwrap_err();
+        assert!(err.contains("不允许的文件类型"), "{err}");
+        // ★ 失败时不能留下半个包
+        assert!(!dest.path().join("demo").exists());
+    }
+
+    #[test]
+    fn list_packages_on_missing_root_is_not_an_error() {
+        let dest = tempdir().unwrap();
+        let missing = dest.path().join("nope");
+        let (list, warnings) = list_packages(&missing);
+        assert!(list.is_empty() && warnings.is_empty());
+    }
+
+    #[test]
+    fn list_packages_reports_broken_package_instead_of_dropping_silently() {
+        let dest = tempdir().unwrap();
+        write(dest.path(), "broken/manifest.yaml", "id: x\n");
+        write(dest.path(), "broken/tools/evil.ts", "x");
+        let (list, warnings) = list_packages(dest.path());
+        assert!(list.is_empty());
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("broken"));
+    }
+
+    #[test]
+    fn remove_package_deletes_and_rejects_bad_ids() {
+        let dest = tempdir().unwrap();
+        write(dest.path(), "demo/manifest.yaml", "id: demo\n");
+        remove_package(dest.path(), "demo").unwrap();
+        assert!(!dest.path().join("demo").exists());
+
+        assert!(remove_package(dest.path(), "../etc").is_err());
+        assert!(remove_package(dest.path(), "不存在").is_err());
+    }
+
+    #[test]
+    fn install_rejects_ids_that_are_not_already_sanitized() {
+        let src = tempdir().unwrap();
+        let dest = tempdir().unwrap();
+        write(src.path(), "manifest.yaml", "id: demo\n");
+        // ★ 大写、斜杠、点号都不允许 —— Rust 只接受**已净化**的 id
+        assert!(install_package_from(src.path(), dest.path(), "Demo").is_err());
+        assert!(install_package_from(src.path(), dest.path(), "../evil").is_err());
+        assert!(install_package_from(src.path(), dest.path(), "a/b").is_err());
+        assert!(install_package_from(src.path(), dest.path(), "").is_err());
+    }
+
+    #[test]
+    fn unsafe_rel_paths_are_rejected() {
+        assert!(is_safe_rel_path("prompts/a.tmpl"));
+        assert!(!is_safe_rel_path("../evil"));
+        assert!(!is_safe_rel_path("/abs"));
+        assert!(!is_safe_rel_path("a/../b"));
+        assert!(!is_safe_rel_path(""));
     }
 
     #[test]

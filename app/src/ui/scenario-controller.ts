@@ -637,6 +637,26 @@ export class ScenarioController {
   }
 
   /**
+   * ★★★ 移除一个场景（2026-12-09）—— 卸载已安装的包时用 ★★★
+   *
+   * ★ 当前场景被移除时要切到剩下的第一个，否则界面会停在一个不存在的场景上。
+   */
+  removeScenario(id: string): void {
+    const view = this.state.views.get(id)
+    if (!view) return
+    this.state.views.delete(id)
+    for (const f of view.fields) {
+      delete this.state.values[f.name]
+      delete this.state.fileStates[f.name]
+      delete this.state.userEdited[f.name]
+    }
+    if (this.state.activeId === id) {
+      this.state.activeId = [...this.state.views.keys()][0] ?? ''
+    }
+    this.render()
+  }
+
+  /**
    * ★ 切换场景
    *
    * ★ 必须清掉上一次的进度与结果 ——

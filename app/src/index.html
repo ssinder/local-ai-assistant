@@ -216,6 +216,10 @@
     }
     .picker-details[open] > summary { margin-bottom: 8px; }
     .picker-install { margin: 10px 0 0; font-size: 12px; color: var(--text-2); }
+    .installed-list { margin-top: 8px; }
+    .installed-title { font-size: 12px; color: var(--text-2); margin-bottom: 4px; }
+    .installed-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 0; }
+    .installed-name { font-size: 13px; color: var(--text); }
     /* ★★★ 语言开关（2026-12-09） */
     .lang-row { display: flex; align-items: center; gap: 8px; margin: 6px 0 2px; }
     .lang-label { font-size: 12px; color: var(--text-2); }
@@ -1083,6 +1087,7 @@
             <button id="btn-install-package" class="link-btn" type="button">加一个功能</button>
             —— 选一个场景包文件夹（只接受不含代码的声明式包）
           </p>
+          <div id="installed-list" class="installed-list"></div>
         </div>
       </details>
 

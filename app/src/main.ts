@@ -43,6 +43,8 @@ import {
   verifyPackage,
   createPackageScenarioSource,
   createCompositeScenarioSource,
+  parsePackageManifest,
+  packageIdFromManifest,
   type InstalledPackage,
 } from './orchestrator/package-source.ts'
 import type { ScenarioSource } from './orchestrator/host.ts'
@@ -2032,24 +2034,116 @@ async function installScenarioPackage(): Promise<void> {
       return
     }
 
-    const source = createPackageScenarioSource(pkg)
-    const loaded = await loadScenario(pkg.id, { source, scenariosRoot: '' })
-    const manifest = loaded.manifest
-
+    // ★ id 来自 manifest（目录名是用户随手选的，不是场景身份）
+    const id = packageIdFromManifest(parsePackageManifest(pkg))
+    if (!id) {
+      showMessage('这个场景包的 manifest 里没有合法的 id（只允许小写字母、数字、- 和 _）', 'error')
+      return
+    }
     // ★ 不允许顶替内置场景
-    if (SCENARIO_MANIFESTS.some((m) => m.id === manifest.id)) {
-      showMessage(`已经有一个叫「${manifest.ui?.tab ?? manifest.name}」的功能了，不能覆盖。`, 'error')
+    if (SCENARIO_MANIFESTS.some((m) => m.id === id)) {
+      showMessage(`已经有一个叫「${id}」的功能了，不能覆盖。`, 'error')
       return
     }
 
+    // ★★★ 复制进应用数据目录 —— 重启后还在（否则「安装」只是内存里的假象）★★★
+    const installed = await invoke<InstalledPackage>('install_scenario_package', { dir, id })
+    const source = createPackageScenarioSource(installed)
+    const loaded = await loadScenario(id, { source, scenariosRoot: '' })
+    const manifest = loaded.manifest
+
     SCENARIO_MANIFESTS.push(manifest)
     installedSources.push(source)
+    installedSourceById.set(id, source)
+    installedNames.set(id, manifest.ui?.tab ?? manifest.name)
     scenarioController?.addScenario(manifest)
     renderIntentEntry()
+    renderInstalledList()
     syncPickerCollapse()
     showMessage(`已装好「${manifest.ui?.tab ?? manifest.name}」，在「换一个功能」里可以选它。`, 'ok')
   } catch (e) {
     showMessage(`安装失败：${String(e)}`, 'error')
+  }
+}
+
+/** ★ 已安装的包（id → 显示名），供列表渲染与卸载用 */
+const installedNames = new Map<string, string>()
+
+/** ★ 已安装的包（id → source），卸载时要按 id 摘掉 */
+const installedSourceById = new Map<string, ScenarioSource>()
+
+/** 渲染「已安装」列表（每行一个移除按钮） */
+function renderInstalledList(): void {
+  const box = document.querySelector<HTMLElement>('#installed-list')
+  if (!box) return
+  if (installedNames.size === 0) {
+    box.innerHTML = ''
+    return
+  }
+  const rows = [...installedNames.entries()]
+    .map(
+      ([id, name]) =>
+        `<div class="installed-row"><span class="installed-name">${esc(name)}</span>` +
+        `<button type="button" class="link-btn" data-remove-package="${esc(id)}">移除</button></div>`,
+    )
+    .join('')
+  box.innerHTML = `<div class="installed-title">已安装的功能</div>${rows}`
+}
+
+/** ★ 启动时恢复已安装的包（重启后「装过的功能」还在） */
+async function restoreInstalledPackages(): Promise<void> {
+  try {
+    const pkgs = await invoke<InstalledPackage[]>('list_installed_packages')
+    for (const pkg of pkgs) {
+      try {
+        const verdict = verifyPackage(pkg)
+        if (!verdict.ok) {
+          console.warn(`已安装的包「${pkg.id}」不再通过安全闸门，跳过：`, verdict.violations)
+          continue
+        }
+        const id = packageIdFromManifest(parsePackageManifest(pkg)) ?? pkg.id
+        // ★ 不顶替内置场景
+        if (SCENARIO_MANIFESTS.some((m) => m.id === id)) continue
+        const source = createPackageScenarioSource(pkg)
+        const loaded = await loadScenario(id, { source, scenariosRoot: '' })
+        SCENARIO_MANIFESTS.push(loaded.manifest)
+        installedSources.push(source)
+        installedSourceById.set(id, source)
+        installedNames.set(id, loaded.manifest.ui?.tab ?? loaded.manifest.name)
+        scenarioController?.addScenario(loaded.manifest)
+      } catch (e) {
+        console.warn(`恢复已安装的包「${pkg.id}」失败：`, e)
+      }
+    }
+    renderIntentEntry()
+    renderInstalledList()
+    syncPickerCollapse()
+  } catch (e) {
+    console.warn('读取已安装场景包失败（不影响内置功能）：', e)
+  }
+}
+
+/** ★ 卸载一个已安装的包 */
+async function uninstallPackage(id: string): Promise<void> {
+  try {
+    await invoke('remove_installed_package', { id })
+    const i = SCENARIO_MANIFESTS.findIndex((m) => m.id === id)
+    if (i >= 0) SCENARIO_MANIFESTS.splice(i, 1)
+    // ★ source 也要摘掉（否则运行时还会读到已删除的包）
+    const src = installedSourceById.get(id)
+    if (src) {
+      const si = installedSources.indexOf(src)
+      if (si >= 0) installedSources.splice(si, 1)
+      installedSourceById.delete(id)
+    }
+    installedNames.delete(id)
+    scenarioController?.removeScenario(id)
+    renderIntentEntry()
+    renderInstalledList()
+    syncPickerCollapse()
+    showMessage(`已移除「${id}」`, 'ok')
+  } catch (e) {
+    showMessage(`移除失败：${String(e)}`, 'error')
   }
 }
 
@@ -2943,6 +3037,17 @@ async function main(): Promise<void> {
 
   // ★★★★ 第四十二轮：加载场景包并初始化控制器 ★★★★
   await initScenarioController()
+
+  // ★★★ 恢复已安装的场景包（重启后还在）★★★
+  await restoreInstalledPackages()
+
+  // ★ 已安装列表的「移除」按钮（事件委托）
+  document.querySelector<HTMLElement>('#installed-list')?.addEventListener('click', (e) => {
+    const target = (e.target as HTMLElement).closest<HTMLElement>('[data-remove-package]')
+    if (!target) return
+    const id = target.dataset.removePackage
+    if (id) void uninstallPackage(id)
+  })
 
   // 手动覆盖入口：默认收起
   $('#toggle-manual').addEventListener('click', () => {
