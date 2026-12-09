@@ -557,6 +557,67 @@ export class ScenarioController {
     this.notifyState()
   }
 
+  /** 当前场景的视图模型（拖放分配需要知道「有哪些文件字段」） */
+  currentView(): ScenarioView | null {
+    return this.current() ?? null
+  }
+
+  /** 当前场景已填的值（只读副本） */
+  currentValues(): Record<string, string> {
+    return { ...this.state.values }
+  }
+
+  /**
+   * ★★★ 把「拖进来 / 选进来」的文件写进当前场景（2026-12-09）★★★
+   *
+   * ★ 为什么不能复用 `setPrefillValues`：
+   *   ① 它跳过「用户手动改过」的字段 —— 拖放是**明确的用户动作**，必须覆盖
+   *   ② 文件字段还要改**文件状态**（ready）并**授权所在目录**
+   *   ③ `files` 字段是**追加**语义（与「选文件」一致），不是覆盖
+   *
+   * ★ 授权仍然走同一条安全路径：`hooks.grantDir` → Rust 的 `grant_directory`。
+   *   ★★ 不新增任何绕过 `permission.rs` 的通道。
+   */
+  async assignFiles(assignments: Record<string, string>): Promise<void> {
+    const view = this.current()
+    if (!view) return
+    const fields = new Map(view.fields.map((f) => [f.name, f]))
+    let changed = false
+
+    for (const [name, value] of Object.entries(assignments ?? {})) {
+      const f = fields.get(name)
+      if (!f || (f.kind !== 'file' && f.kind !== 'files')) continue
+      const incoming = (value ?? '').split('\n').map((s) => s.trim()).filter(Boolean)
+      if (incoming.length === 0) continue
+
+      if (f.kind === 'files') {
+        const existing = (this.state.values[name] ?? '').split('\n').map((s) => s.trim()).filter(Boolean)
+        this.state.values[name] = [...new Set([...existing, ...incoming])].join('\n')
+      } else {
+        this.state.values[name] = incoming[0]
+        // ★ 文件状态必须是 ready —— 否则 `ready()` 会因为「empty」而拦住运行
+        this.state.fileStates[name] = { state: 'ready' }
+      }
+      this.state.userEdited[name] = true
+
+      // ★ 授权每个文件所在的目录（与「选文件」同一条安全路径）
+      const dirs = new Set(
+        (this.state.values[name] ?? '')
+          .split('\n')
+          .filter(Boolean)
+          .map((p) => p.replace(/[\\/][^\\/]*$/, '')),
+      )
+      for (const dir of dirs) {
+        await this.hooks.grantDir?.(dir)
+      }
+      changed = true
+    }
+
+    if (!changed) return
+    this.render()
+    this.notifyState()
+  }
+
   /**
    * ★ 切换场景
    *

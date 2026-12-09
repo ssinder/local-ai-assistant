@@ -36,6 +36,8 @@ import {
   WIZARD_CARDS,
   type WizardState,
 } from './ui/wizard.ts'
+// ★★★ 丢文件入口（2026-12-09）—— 「哪个文件去哪个字段」是产品判断，纯函数
+import { planDrop } from './ui/drop-entry.ts'
 // ★★★ 引擎启动进度（第三十七轮）—— 纯文案函数，可测
 import {
   engineStartText, shouldUpdateMessage,
@@ -2169,6 +2171,57 @@ function renderGeneralResult(res: RunResult): string {
   </div>`
 }
 
+// ── 丢文件入口（2026-12-09）────────────────────────────────
+
+/**
+ * ★★★ 把一批路径交给当前场景（拖放与「选择文件」共用同一条路径）★★★
+ *
+ * ★ 为什么必须共用：两条路径若各写一份分配逻辑，迟早漂移 ——
+ *   「拖进来的文件进了字段、选进来的没进」这种 bug 极难自查。
+ */
+async function handleIncomingFiles(paths: string[]): Promise<void> {
+  if (!scenarioController || !paths || paths.length === 0) return
+
+  // ★ 用户已经说了要做什么、但还没路由 → 先路由（否则文件无处可去）
+  const inputEl = document.querySelector<HTMLInputElement>('#intent-input')
+  const text = (inputEl?.value ?? '').trim()
+  if (text && !lastRoute?.scenarioId) {
+    await handleIntentRoute()
+  }
+
+  const plan = planDrop({
+    files: paths,
+    view: scenarioController.currentView(),
+    values: scenarioController.currentValues(),
+  })
+
+  if (plan.assignments.length > 0) {
+    const map: Record<string, string> = {}
+    for (const a of plan.assignments) map[a.field] = a.paths.join('\n')
+    await scenarioController.assignFiles(map)
+  }
+
+  // ★ 一个文件都没分配出去 → 这是需要用户处理的事，用 warn 而不是 ok
+  showMessage(plan.message || '没有可处理的文件。', plan.assignments.length === 0 ? 'warn' : 'ok')
+  updateScenarioButton()
+}
+
+/**
+ * ★ 原生拖放（Tauri）：拿不到事件就**静默降级** ——
+ *   界面上还有「选择文件」按钮，功能不会因为权限缺失而不可用。
+ */
+async function bindNativeFileDrop(): Promise<void> {
+  try {
+    const { getCurrentWebviewWindow } = await import('@tauri-apps/api/webviewWindow')
+    await getCurrentWebviewWindow().onDragDropEvent((event) => {
+      if (event.payload.type !== 'drop') return
+      void handleIncomingFiles(event.payload.paths ?? [])
+    })
+  } catch (e) {
+    console.warn('原生拖放不可用（已降级为「选择文件」按钮）：', e)
+  }
+}
+
 /**
  * ★★★ 切到路由选中的场景 —— 并预填能确定的输入
  *
@@ -2642,6 +2695,40 @@ async function main(): Promise<void> {
     if (!target.closest('#wiz-toggle')) return
     wizardExpanded = !wizardExpanded
     applyWizard()
+  })
+
+  // ★ 丢文件入口：原生拖放 + HTML5 拖放 + 「选择文件」按钮（三条路都走同一个分配函数）
+  void bindNativeFileDrop()
+  const dropZone = document.querySelector<HTMLElement>('#drop-zone')
+  if (dropZone) {
+    dropZone.addEventListener('dragover', (e) => {
+      e.preventDefault()
+      dropZone.classList.add('drag-over')
+    })
+    dropZone.addEventListener('dragleave', () => dropZone.classList.remove('drag-over'))
+    dropZone.addEventListener('drop', (e) => {
+      e.preventDefault()
+      dropZone.classList.remove('drag-over')
+      const paths = Array.from(e.dataTransfer?.files ?? [])
+        .map((f) => (f as File & { path?: string }).path)
+        .filter((p): p is string => Boolean(p))
+      if (paths.length > 0) {
+        void handleIncomingFiles(paths)
+      } else {
+        showMessage('拖进来的文件需要先授权 —— 请点「选择文件」，或把文件拖到应用窗口上。', 'info')
+      }
+    })
+  }
+  const dropPick = document.querySelector<HTMLButtonElement>('#drop-pick')
+  dropPick?.addEventListener('click', () => {
+    void (async () => {
+      try {
+        const files = await invoke<string[]>('pick_files', { extensions: [] })
+        await handleIncomingFiles(files ?? [])
+      } catch (e) {
+        showMessage(`选择文件失败：${String(e)}`, 'error')
+      }
+    })()
   })
 
   $('#btn-auto').addEventListener('click', () => void runAutoConfigure())

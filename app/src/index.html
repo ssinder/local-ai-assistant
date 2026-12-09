@@ -208,6 +208,18 @@
     /* ★★★ 应用内模型下载（第三十六轮） */
     .download-cta { margin: 14px 0 10px; padding: 14px; border-radius: 9px; background: var(--ok-soft); }
     .download-cta-note { margin-top: 9px; font-size: 12px; color: var(--text-2); line-height: 1.6; }
+    /* ★★★ 丢文件入口（2026-12-09） */
+    .drop-zone {
+      margin-bottom: 14px; padding: 18px 16px; border-radius: 10px; text-align: center;
+      border: 2px dashed var(--line, #e3e1da); background: #fbfcfd; transition: background .15s, border-color .15s;
+    }
+    .drop-zone.drag-over { border-color: var(--accent); background: var(--accent-soft); }
+    .drop-zone-title { font-size: 15px; font-weight: 600; color: var(--text); }
+    .drop-zone-sub { margin-top: 6px; font-size: 12.5px; color: var(--text-2); }
+    .link-btn {
+      border: none; background: none; padding: 0; font: inherit; cursor: pointer;
+      color: var(--accent); text-decoration: underline;
+    }
     /* ★★★ 首启三步向导（2026-12-09）—— 每屏一件事 */
     .wiz-bar { margin: 4px 0 14px; padding: 12px 14px; border-radius: 10px; background: var(--card); border: 1px solid var(--line, #e3e1da); }
     .wiz-progress { font-size: 12px; color: var(--text-2); margin-bottom: 8px; }
@@ -1011,6 +1023,15 @@
              路由不准时展示候选让用户点，而不是硬选一个。
            ★ tab 列表保留在下方作为**兜底**（永远可见）。
       -->
+      <!-- ★★★ 丢文件入口（2026-12-09）：拖进来或点一下选文件 ★★★ -->
+      <div class="drop-zone" id="drop-zone">
+        <div class="drop-zone-title">把文件拖到这里</div>
+        <div class="drop-zone-sub">
+          或者 <button id="drop-pick" class="link-btn" type="button">选择文件</button>
+          —— 会按当前功能自动放进对应的位置
+        </div>
+      </div>
+
       <div class="intent-entry" id="intent-entry">
         <label for="intent-input">你想做什么？</label>
         <div class="intent-row">

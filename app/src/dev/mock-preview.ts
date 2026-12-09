@@ -440,6 +440,20 @@ function renderAll(): void {
     })
   }
 
+  // ★ 丢文件入口：预览页**没有引擎与授权**，只能如实说明（不许假装能用）
+  const dropPick = document.getElementById('drop-pick')
+  if (dropPick) {
+    dropPick.addEventListener('click', () => {
+      const msg = document.getElementById('message')
+      if (msg) {
+        msg.textContent =
+          '这是界面预览：真实应用里点这里会弹出系统文件对话框，并把文件自动放进当前功能对应的位置。'
+        msg.className = 'message info'
+        msg.style.display = ''
+      }
+    })
+  }
+
   // ── 绑定「检测我的电脑并自动配置」→ 阶段 1 ──
   const btnAuto = document.getElementById('btn-auto')
   if (btnAuto) {
