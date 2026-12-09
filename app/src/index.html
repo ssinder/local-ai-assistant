@@ -208,6 +208,13 @@
     /* ★★★ 应用内模型下载（第三十六轮） */
     .download-cta { margin: 14px 0 10px; padding: 14px; border-radius: 9px; background: var(--ok-soft); }
     .download-cta-note { margin-top: 9px; font-size: 12px; color: var(--text-2); line-height: 1.6; }
+    /* ★★★ 场景选择器收纳（2026-12-09） */
+    .picker-details { margin: 6px 0 12px; }
+    .picker-details > summary {
+      cursor: pointer; font-size: 13px; color: var(--text-2);
+      padding: 6px 10px; border-radius: 7px; background: #f4f3ef; list-style: revert;
+    }
+    .picker-details[open] > summary { margin-bottom: 8px; }
     /* ★★★ 语言开关（2026-12-09） */
     .lang-row { display: flex; align-items: center; gap: 8px; margin: 6px 0 2px; }
     .lang-label { font-size: 12px; color: var(--text-2); }
@@ -1065,10 +1072,14 @@
 
       <!-- ★ 场景选择器 —— tab 由场景包声明生成（第四十二轮） -->
       <!-- ★ 场景选择器 —— 不是「输入字段」，所以用独立类（避免被字段级校验扫到） -->
-      <div class="scenario-picker">
-        <label for="in-scenario">或者直接选：</label>
-        <div class="scenario-tabs" id="scenario-tabs" role="tablist"></div>
-      </div>
+      <!-- ★★★ 场景选择器收纳（2026-12-09）：确定场景后自动收起，但**绝不删除** ★★★ -->
+      <details class="picker-details" id="picker-details" open>
+        <summary id="picker-summary">换一个功能</summary>
+        <div class="scenario-picker">
+          <label for="in-scenario">或者直接选：</label>
+          <div class="scenario-tabs" id="scenario-tabs" role="tablist"></div>
+        </div>
+      </details>
 
       <!-- ★★★★★ 场景面板（第四十二轮：改为**声明驱动**）★★★★★
            ★ 原来这里是 3 个手写面板（resume-rewrite / paper-polish / contract-review），

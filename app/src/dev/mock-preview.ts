@@ -454,6 +454,14 @@ function renderAll(): void {
     })
   }
 
+  // ★ 场景选择器收纳（与产品一致）：点了 tab 或候选 → 收起
+  const picker = document.getElementById('picker-details') as HTMLDetailsElement | null
+  const collapsePicker = (): void => {
+    if (picker) picker.open = false
+  }
+  document.getElementById('scenario-tabs')?.addEventListener('click', collapsePicker)
+  document.getElementById('intent-candidates')?.addEventListener('click', collapsePicker)
+
   // ── 绑定「检测我的电脑并自动配置」→ 阶段 1 ──
   const btnAuto = document.getElementById('btn-auto')
   if (btnAuto) {

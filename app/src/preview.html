@@ -140,6 +140,13 @@
     .badge.danger { background: var(--err-soft); color: var(--err); }
     .empty { text-align: center; padding: 28px 12px; color: var(--text-2); }
     .empty-sub { font-size: 13px; color: #9a9a94; }
+    /* ★★★ 场景选择器收纳（2026-12-09） */
+    .picker-details { margin: 6px 0 12px; }
+    .picker-details > summary {
+      cursor: pointer; font-size: 13px; color: var(--text-2);
+      padding: 6px 10px; border-radius: 7px; background: #f4f3ef; list-style: revert;
+    }
+    .picker-details[open] > summary { margin-bottom: 8px; }
     /* ★★★ 丢文件入口（2026-12-09） */
     .drop-zone {
       margin-bottom: 14px; padding: 18px 16px; border-radius: 10px; text-align: center;
@@ -958,10 +965,14 @@
       </div>
 
       <!-- ★ 场景选择器 —— 不是「输入字段」，所以用独立类（避免被字段级校验扫到） -->
-      <div class="scenario-picker">
-        <label for="in-scenario">或者直接选：</label>
-        <div class="scenario-tabs" id="scenario-tabs" role="tablist"></div>
-      </div>
+      <!-- ★★★ 场景选择器收纳（2026-12-09）：确定场景后自动收起，但**绝不删除** ★★★ -->
+      <details class="picker-details" id="picker-details" open>
+        <summary id="picker-summary">换一个功能</summary>
+        <div class="scenario-picker">
+          <label for="in-scenario">或者直接选：</label>
+          <div class="scenario-tabs" id="scenario-tabs" role="tablist"></div>
+        </div>
+      </details>
 
       <!-- ★ 场景面板由 manifest 声明渲染（第四十二轮） -->
       <div id="scenario-panel-host"></div>

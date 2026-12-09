@@ -40,6 +40,8 @@ import {
 import { planDrop } from './ui/drop-entry.ts'
 // ★★★ i18n（2026-12-09）：文案与代码分离，中英双语
 import { t, initLocale, setLocale, getLocale, availableLocales } from './ui/i18n.ts'
+// ★★★ 场景选择器收纳（2026-12-09）：「确定了没有」是产品判断，纯函数
+import { shouldCollapsePicker, type DecisionState } from './ui/focus.ts'
 // ★★★ 引擎启动进度（第三十七轮）—— 纯文案函数，可测
 import {
   engineStartText, shouldUpdateMessage,
@@ -2201,11 +2203,19 @@ async function handleIncomingFiles(paths: string[]): Promise<void> {
     const map: Record<string, string> = {}
     for (const a of plan.assignments) map[a.field] = a.paths.join('\n')
     await scenarioController.assignFiles(map)
+    // ★ 文件已经交给场景了 → tab 列表收起
+    scenarioDecided.filesAssigned = true
+    syncPickerCollapse()
   }
 
   // ★ 一个文件都没分配出去 → 这是需要用户处理的事，用 warn 而不是 ok
   showMessage(plan.message || t('drop.empty'), plan.assignments.length === 0 ? 'warn' : 'ok')
   updateScenarioButton()
+  // ★ 已经可以跑了 → 把焦点交给「开始」按钮（键盘用户直接回车即可）
+  if (plan.canRun) {
+    const runBtn = document.querySelector<HTMLButtonElement>('#btn-run-scenario')
+    if (runBtn && !runBtn.disabled) runBtn.focus()
+  }
 }
 
 /**
@@ -2234,6 +2244,10 @@ async function bindNativeFileDrop(): Promise<void> {
 function applyRoutedScenario(scenarioId: string): void {
   const manifest = SCENARIO_MANIFESTS.find((m) => m.id === scenarioId)
   if (!manifest) return
+
+  // ★ 场景已确定 → tab 列表收起（仍可展开）
+  scenarioDecided.routed = true
+  syncPickerCollapse()
 
   switchScenario(scenarioId)
 
@@ -2685,6 +2699,30 @@ function renderLangSwitch(): void {
   }
 }
 
+// ── 场景选择器收纳 + 一键开始（2026-12-09）────────────────
+
+/** 用户「已经确定要做什么」了吗 —— 决定 tab 列表收不收起 */
+const scenarioDecided: DecisionState = { routed: false, filesAssigned: false, userPicked: false }
+
+/** 折叠区标题：带上当前功能名，用户才知道自己在哪 */
+function renderPickerSummary(): void {
+  const sum = document.querySelector<HTMLElement>('#picker-summary')
+  if (!sum) return
+  const tab = scenarioController?.currentView()?.tab
+  sum.textContent = tab ? `${t('picker.toggle')}（${tab}）` : t('picker.toggle')
+}
+
+/**
+ * ★ 同步折叠状态。
+ *   ★★ 收起 ≠ 删除：tab 永远留在 DOM 里，用户随时能改主意。
+ */
+function syncPickerCollapse(): void {
+  const det = document.querySelector<HTMLDetailsElement>('#picker-details')
+  if (!det) return
+  det.open = !shouldCollapsePicker(scenarioDecided)
+  renderPickerSummary()
+}
+
 // ── 启动 ──────────────────────────────────────────────────
 
 async function main(): Promise<void> {
@@ -2705,6 +2743,7 @@ async function main(): Promise<void> {
     renderLangSwitch()
     applyWizard()
     renderIntentEntry()
+    renderPickerSummary()
     render()
   })
 
@@ -2741,6 +2780,30 @@ async function main(): Promise<void> {
     wizardExpanded = !wizardExpanded
     applyWizard()
   })
+
+  // ★ 场景选择器：用户自己点 tab 也算「已确定」；回车 = 路由 / 已就绪则直接开始
+  document.querySelector<HTMLElement>('#scenario-tabs')?.addEventListener('click', (e) => {
+    const target = (e.target as HTMLElement).closest<HTMLElement>('.scenario-tab')
+    if (!target) return
+    scenarioDecided.userPicked = true
+    syncPickerCollapse()
+  })
+  document.querySelector<HTMLInputElement>('#intent-input')?.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter') return
+    e.preventDefault()
+    // ★★ 已经确定场景且可以跑 → 直接开始（这才是「一句话 + 回车」）
+    if (
+      scenarioDecided.routed &&
+      state.engineRunning &&
+      !state.scenario.running &&
+      scenarioController?.ready().ok
+    ) {
+      scenarioController.run()
+      return
+    }
+    void handleIntentRoute()
+  })
+  syncPickerCollapse()
 
   // ★ 丢文件入口：原生拖放 + HTML5 拖放 + 「选择文件」按钮（三条路都走同一个分配函数）
   void bindNativeFileDrop()

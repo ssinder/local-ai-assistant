@@ -75,6 +75,9 @@ const ZH: Record<string, string> = {
   'dl.progress.starting': '正在准备下载…',
   'dl.progress.running': '已下载 {done} / {total} MB（{pct}%）',
 
+  // ── 场景选择器收纳 + 一键开始（2026-12-09）──
+  'picker.toggle': '换一个功能',
+
   // ── 语言开关 ──
   'lang.label': '界面语言',
   'lang.zh': '中文',
@@ -129,6 +132,8 @@ const EN: Record<string, string> = {
   'dl.progress.failed': 'Download failed',
   'dl.progress.starting': 'Preparing the download…',
   'dl.progress.running': 'Downloaded {done} / {total} MB ({pct}%)',
+
+  'picker.toggle': 'Switch feature',
 
   'lang.label': 'Language',
   'lang.zh': '中文',
