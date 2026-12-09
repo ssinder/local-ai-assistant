@@ -48,6 +48,12 @@ import {
   type InstalledPackage,
 } from './orchestrator/package-source.ts'
 import type { ScenarioSource } from './orchestrator/host.ts'
+// ★★★ 场景包索引（2026-12-09 第三刀）：浏览 + 一键安装
+import {
+  parseRegistryIndex,
+  REGISTRY_INDEX_URL,
+  type RegistryEntry,
+} from './orchestrator/registry.ts'
 // ★★★ i18n（2026-12-09）：文案与代码分离，中英双语
 import { t, initLocale, setLocale, getLocale, availableLocales } from './ui/i18n.ts'
 // ★★★ 场景选择器收纳（2026-12-09）：「确定了没有」是产品判断，纯函数
@@ -2066,6 +2072,95 @@ async function installScenarioPackage(): Promise<void> {
   }
 }
 
+/** ★ 索引里当前列出的条目（安装时按 id 取） */
+let registryEntries: RegistryEntry[] = []
+
+/** 渲染索引列表（空态要说清「怎么贡献」，而不是一句「没有」） */
+function renderRegistryList(entries: RegistryEntry[]): void {
+  const box = document.querySelector<HTMLElement>('#registry-list')
+  if (!box) return
+  if (entries.length === 0) {
+    box.innerHTML =
+      '<div class="registry-empty">暂时没有可安装的第三方功能。<br>' +
+      '想贡献一个？见仓库里的 <code>registry/README.md</code>。</div>'
+    return
+  }
+  box.innerHTML = entries
+    .map(
+      (e) =>
+        `<div class="registry-row">` +
+        `<div class="registry-main"><b>${esc(e.name)}</b> <span class="registry-ver">${esc(e.version)}</span>` +
+        `<div class="registry-desc">${esc(e.description)}</div></div>` +
+        `<button type="button" class="link-btn" data-install-registry="${esc(e.id)}">安装</button></div>`,
+    )
+    .join('')
+}
+
+/** 拉取索引并渲染 */
+async function browseRegistry(): Promise<void> {
+  const box = document.querySelector<HTMLElement>('#registry-list')
+  if (box) box.innerHTML = '<div class="registry-empty">正在获取可安装的功能…</div>'
+  try {
+    const raw = await invoke<string>('fetch_package_registry', { url: REGISTRY_INDEX_URL })
+    const { entries, rejected } = parseRegistryIndex(raw)
+    if (rejected.length > 0) console.warn('索引里有条目被拒绝：', rejected)
+    registryEntries = entries
+    renderRegistryList(entries)
+  } catch (e) {
+    registryEntries = []
+    renderRegistryList([])
+    showMessage(`获取功能列表失败：${String(e)}`, 'error')
+  }
+}
+
+/**
+ * ★★★ 从索引安装一个包 ★★★
+ *
+ * 顺序即安全：下载到**暂存区**（Rust 已验域名 + SHA-256 + 文件规则）
+ *   → 纯声明式闸门 → 通过才**提交**，不通过就**丢弃暂存**。
+ */
+async function installFromRegistry(id: string): Promise<void> {
+  const entry = registryEntries.find((e) => e.id === id)
+  if (!entry) return
+  try {
+    const staged = await invoke<InstalledPackage>('download_scenario_package', {
+      url: entry.url,
+      sha256: entry.sha256,
+      id: entry.id,
+    })
+
+    const verdict = verifyPackage(staged)
+    if (!verdict.ok) {
+      await invoke('discard_staged_package', { id: entry.id })
+      const detail = verdict.violations.map((v) => `· ${v.where}：${v.what}`).join('\n')
+      showMessage(`「${entry.name}」不能安装（它带了可执行代码）：\n${detail}`, 'error')
+      return
+    }
+    if (SCENARIO_MANIFESTS.some((m) => m.id === entry.id)) {
+      await invoke('discard_staged_package', { id: entry.id })
+      showMessage(`已经装过一个叫「${entry.name}」的功能了。`, 'error')
+      return
+    }
+
+    // ★ 闸门通过 → 才真正落地
+    await invoke('commit_staged_package', { id: entry.id })
+
+    const source = createPackageScenarioSource(staged)
+    const loaded = await loadScenario(entry.id, { source, scenariosRoot: '' })
+    SCENARIO_MANIFESTS.push(loaded.manifest)
+    installedSources.push(source)
+    installedSourceById.set(entry.id, source)
+    installedNames.set(entry.id, loaded.manifest.ui?.tab ?? loaded.manifest.name)
+    scenarioController?.addScenario(loaded.manifest)
+    renderIntentEntry()
+    renderInstalledList()
+    syncPickerCollapse()
+    showMessage(`已装好「${entry.name}」，在「换一个功能」里可以选它。`, 'ok')
+  } catch (e) {
+    showMessage(`安装失败：${String(e)}`, 'error')
+  }
+}
+
 /** ★ 已安装的包（id → 显示名），供列表渲染与卸载用 */
 const installedNames = new Map<string, string>()
 
@@ -3040,6 +3135,17 @@ async function main(): Promise<void> {
 
   // ★★★ 恢复已安装的场景包（重启后还在）★★★
   await restoreInstalledPackages()
+
+  // ★ 索引：浏览 + 一键安装（事件委托）
+  document.querySelector<HTMLButtonElement>('#btn-browse-registry')?.addEventListener('click', () => {
+    void browseRegistry()
+  })
+  document.querySelector<HTMLElement>('#registry-list')?.addEventListener('click', (e) => {
+    const target = (e.target as HTMLElement).closest<HTMLElement>('[data-install-registry]')
+    if (!target) return
+    const id = target.dataset.installRegistry
+    if (id) void installFromRegistry(id)
+  })
 
   // ★ 已安装列表的「移除」按钮（事件委托）
   document.querySelector<HTMLElement>('#installed-list')?.addEventListener('click', (e) => {

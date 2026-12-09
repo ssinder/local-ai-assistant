@@ -30,7 +30,7 @@ private document work you have. No account, no cloud, no API key, and **zero byt
 - 🖥️ **Runs on an 8GB integrated-graphics laptop** — 2B model ≈ 1.28GB, measured 113 tok/s
 - 🔒 **Privacy as code invariants, not a slogan** — non-loopback endpoints rejected, network tools fail to load, local requests explicitly bypass system proxies
 - 🧩 **A new scenario = one YAML file** — declarative manifests, no core-code changes, no release needed
-- 🧪 **100-segment test chain, 3,200+ assertions, 269 Rust unit tests** — every guardrail is proven by constructing the input it should reject
+- 🧪 **101-segment test chain, 3,200+ assertions, 275 Rust unit tests** — every guardrail is proven by constructing the input it should reject
 
 > ★★ **The one thing that makes this different from every other local AI tool**: ★★
 > **The model doesn't control the flow — the flow controls the model.**
@@ -303,7 +303,7 @@ See [`docs/scenario-authoring.md`](./docs/scenario-authoring.md) §8.
 
 ```bash
 cd app
-npm test              # full frontend test chain (100 segments)
+npm test              # full frontend test chain (101 segments)
 npm run typecheck     # real type checking (tsc --noEmit)
 
 cd src-tauri
@@ -322,6 +322,9 @@ Live e2e requires the engine running (**always with `--reasoning off`**), see
 
 | Doc | Contents |
 |---|---|
+| [`docs/ONBOARDING.md`](./docs/ONBOARDING.md) | **★ 10-minute onboarding** — setup / run / tests / directory map / common traps |
+| [`docs/good-first-issues.md`](./docs/good-first-issues.md) | **★ Find something to work on** — every task has acceptance criteria |
+| [`registry/README.md`](./registry/README.md) | **Third-party scenario package index** — how to submit one (still empty) |
 | [`docs/windows-acceptance.md`](./docs/windows-acceptance.md) | **Windows acceptance checklist** — 20 minutes to fill our biggest gap |
 | [`docs/development-plan.md`](./docs/development-plan.md) | Design decisions and measurements (49 rounds of first-hand records) |
 | [`docs/testing-guide.md`](./docs/testing-guide.md) | How to use it as a user / how to run tests / **how to verify the UI visually** / troubleshooting |
@@ -342,7 +345,10 @@ The rule of this project: **prove it actually runs before arguing about what it 
 - 🐛 **Report bugs** — especially Windows behavior, that's our scarcest data
 - 🎨 **Improve the UI** — "the copy is confusing" or "the layout broke" turns no assertion red; it needs human eyes
 - 📦 **Add a scenario package** — one YAML + one schema, validated by the contract suite
+- 🧩 **Install third-party features** — "Switch feature → See what's installable" in the app; the index is still empty, [submit the first one](./registry/README.md)
 - 📖 **Translate** — the UI is currently Chinese; the English pass is underway
+
+★ First time here? Start with [10-minute onboarding](./docs/ONBOARDING.md), then pick one from [good first issues](./docs/good-first-issues.md).
 
 See [`CONTRIBUTING.md`](./CONTRIBUTING.md).
 

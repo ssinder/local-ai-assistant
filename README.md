@@ -27,7 +27,7 @@
 - 🖥️ **8GB 核显笔记本也跑得动** —— 2B 模型约 1.28GB，作者机器实测 113 tok/s
 - 🔒 **隐私不是口号，是三条代码不变量** —— 端点拒绝非回环、联网工具加载即失败、本地请求显式绕过系统代理
 - 🧩 **加一个场景 = 写一个 YAML** —— 声明式 manifest，不改核心代码、不用发版
-- 🧪 **100 段测试链 + 3200+ 处断言 + 269 个 Rust 单测** —— 每道护栏都有「构造它该拦的输入，看它拦不拦」的反向验证
+- 🧪 **101 段测试链 + 3200+ 处断言 + 275 个 Rust 单测** —— 每道护栏都有「构造它该拦的输入，看它拦不拦」的反向验证
 
 > ★★ **和别的本地 AI 工具最不一样的一点**：★★
 > **模型不控制流程，流程控制模型。**
@@ -367,12 +367,12 @@ npm run scenario:check -- my-scenario   # 自查(和 CI 同一条路)
 
 ```bash
 cd app
-npm test              # 全量前端测试链(100 段)
+npm test              # 全量前端测试链(101 段)
 npm run typecheck     # 真实类型检查(tsc --noEmit)
 
 cd src-tauri
 export PATH="$HOME/.cargo/bin:$PATH"
-cargo test --lib      # 全量 Rust 单测(269 项)
+cargo test --lib      # 全量 Rust 单测(275 项)
 ```
 
 **测试纪律:测试通过 ≠ 构建通过 ≠ 产品能跑**,三个层次分别验。
@@ -396,6 +396,9 @@ npm run build         # 构建静态站点
 |---|---|
 | **[📖 文档站](https://ssinder.github.io/local-ai-assistant/)** | **在线浏览 + 搜索** —— 从这里开始 |
 | [`docs/README.md`](./docs/README.md) | **文档索引** —— 按「你想干什么」组织 |
+| [`docs/ONBOARDING.md`](./docs/ONBOARDING.md) | **★ 新人 10 分钟上手** —— 环境 / 跑起来 / 测试 / 目录地图 / 常见坑 |
+| [`docs/good-first-issues.md`](./docs/good-first-issues.md) | **★ 找活干** —— 每个任务都带验收标准 |
+| [`registry/README.md`](./registry/README.md) | **第三方场景包索引** —— 怎么提交一个包（现在还是空的，等第一个） |
 | [`docs/windows-acceptance.md`](./docs/windows-acceptance.md) | **Windows 验收清单** —— 20 分钟帮我们补最关键的一块 |
 | [`docs/architecture.md`](./docs/architecture.md) | **★ 架构论证** —— 为什么「模型不控制流程」(含反面证据与代价) |
 | [`docs/eval/README.md`](./docs/eval/README.md) | **★ 评测台** —— 把「确定性」变成可运行的证据 |
@@ -453,7 +456,10 @@ MCP 值得接,已经有[完整决策记录](docs/mcp-evaluation.md):**只接 std
 - 🐛 **发现问题** —— 尤其 Windows 真机行为,那是最缺的数据
 - 🎨 **改进界面** —— 「文案难懂」「布局错乱」不会让任何断言变红,需要人眼
 - 📦 **加场景包** —— 写一个 YAML + 一个 schema,契约套件自动验证
+- 🧩 **装第三方功能** —— 应用里「换一个功能 → 看看有什么可装的」;索引目前是空的,[提交第一个包](./registry/README.md)
 - 📖 **翻译** —— 界面目前是中文,英文版在推进
+
+★ 第一次来?先看 [10 分钟上手](./docs/ONBOARDING.md),再从 [good first issues](./docs/good-first-issues.md) 挑一个。
 
 见 [`CONTRIBUTING.md`](./CONTRIBUTING.md) ·
 [社区行为准则](./.github/CODE_OF_CONDUCT.md) ·

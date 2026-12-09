@@ -474,6 +474,15 @@ function renderAll(): void {
     }
   })
 
+  // ★ 「看看有什么可装的」：预览页不联网 —— 如实说明
+  document.getElementById('btn-browse-registry')?.addEventListener('click', () => {
+    const list = document.getElementById('registry-list')
+    if (list) {
+      list.innerHTML =
+        '<div class="registry-empty">这是界面预览：真实应用里点这里会从项目索引获取可安装的功能列表。</div>'
+    }
+  })
+
   // ── 绑定「检测我的电脑并自动配置」→ 阶段 1 ──
   const btnAuto = document.getElementById('btn-auto')
   if (btnAuto) {

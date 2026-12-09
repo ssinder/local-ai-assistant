@@ -24,6 +24,11 @@ fn main() {
             local_ai_assistant_lib::scenario_package::install_scenario_package,
             local_ai_assistant_lib::scenario_package::list_installed_packages,
             local_ai_assistant_lib::scenario_package::remove_installed_package,
+            // ★★★ 索引下载通道（2026-12-09 第三刀）：先暂存，过闸门才提交
+            local_ai_assistant_lib::scenario_package::fetch_package_registry,
+            local_ai_assistant_lib::scenario_package::download_scenario_package,
+            local_ai_assistant_lib::scenario_package::commit_staged_package,
+            local_ai_assistant_lib::scenario_package::discard_staged_package,
             // ★★ 一键自动配置 —— 设备检测 + 模型自动选型的单一入口
             local_ai_assistant_lib::commands::autoconfigure,
             // ★★ 应用内模型下载（第三十六轮）—— 唯一允许出网的命令，带白名单与强校验

@@ -149,7 +149,30 @@ Qwen3.5-4B-Q4_K_M.gguf    00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1
 | **权限清单与原生拖放：自验证闭环** | ✅ 完成 | 真实 IPC + 真实权限上下文的 Rust 测试 **3/3**：本项目命令不受 ACL 影响、main 窗口可监听事件、未授权窗口被明确拒绝（报错含 `allowed on: [windows: "main"]`）。Rust 全量 **254/254**，前端全链 **EXIT=0** |
 | **P2 第一刀：场景包运行时安装** | ✅ 完成 | `test_package_guard.ts` **19/19**、`test_package_install.ts` **34/34**；Rust `scenario_package` **7/7**（全量 **261/261**）；`tsc` 0 错误；`npm test` **EXIT=0**；全部 10 个内置场景 `scenario:check --all` 仍通过 |
 | **P2 第二刀：安装持久化 + 卸载** | ✅ 完成 | `test_package_install.ts` **47/47**；Rust `scenario_package` **15/15**（全量 **269/269**）；`tsc` 0 错误；`npm test` **EXIT=0** |
-| P2 剩余（场景包索引 registry） / P3 / P0-3 / P0-4 | ⏳ 未开始 | — |
+| **P2 第三刀：场景包索引（registry）** | ✅ 完成 | `test_registry.ts` **34/34**；Rust `scenario_package` **21/21**（全量 **275/275**）；`tsc` 0 错误；`npm test` **EXIT=0** |
+| **P3 社区与传播（本地可做的部分）** | ✅ 完成 | 三份新文档（10 分钟上手 / good first issues / 录制指南）+ CONTRIBUTING 与中英 README 接入；`npm test` **EXIT=0** |
+| P3 剩余（真实桌面录屏 —— 需要真机） / P0-3 / P0-4 | ⏳ 未开始 | — |
+
+### P2 第三刀实际改了什么
+
+1. **下载通道（Rust）**：域名白名单**只含 GitHub 一族**（与模型下载的白名单分开，互不扩大攻击面）；
+   跳转终点也过白名单；SHA-256 校验（没有就拒绝）；大小上限。
+2. **包格式是 JSON bundle（`{files:[{path,content}]}`），不是 zip**：解压要引新依赖，
+   而 zip slip / 符号链接 / 代码文件每一项都是攻击面；bundle 的规则可以在 Rust 侧一次验完。
+3. **★ 暂存区机制**：下载先落 `.staging/<id>/`，产品侧过完纯声明式闸门才 **commit**，
+   不通过就 **discard** —— 闸门拒绝的包不会在应用数据目录里留垃圾。
+4. **索引解析（TS）**：坏条目**只丢自己**并带原因，不拖垮整个索引；解析失败不抛（界面据此提示）。
+5. **隐私边界表新增一行**「第三方功能（场景包）」如实标注需要联网 —— 这是新增的联网通道，必须写在明面上。
+6. 仓库新增 `registry/index.json`（**目前是空的**，机制完整但还没有第一个包）与 `registry/README.md`（提交规则）。
+
+### P3 实际做了什么
+
+1. **`docs/ONBOARDING.md`**：新人 10 分钟上手（环境 / 跑起来 / 测试 / 目录地图 / 三条铁律 / 常见坑）。
+2. **`docs/good-first-issues.md`**：9 个任务，每个都带**验收标准与验证命令**（含「不需要编程」的两类）。
+3. **`docs/recording-guide.md`**：真实演示的录制要求与自检清单 —— ★ 明确写了「不许用预览页冒充真实输出」。
+4. CONTRIBUTING 与中英 README 接入这三份文档，并新增「装第三方功能」入口说明。
+
+★ **没能做的**：真实桌面录屏本身（需要真机窗口）。这件事已经写进 good first issues 第 2 条。
 
 ### P2 第二刀实际改了什么
 

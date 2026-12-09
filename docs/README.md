@@ -21,7 +21,10 @@
 
 | 我想 | 看这个 |
 |---|---|
-| **加一个新场景** | [场景包编写指南](scenario-authoring.md) ← **从这里开始** |
+| **我是新人，先看这个** | [10 分钟上手](ONBOARDING.md) ← **从这里开始** |
+| **找活干** | [Good First Issues](good-first-issues.md) |
+| **加一个新场景** | [场景包编写指南](scenario-authoring.md) |
+| **录真实演示** | [录制指南](recording-guide.md) |
 | **跑测试 / 加测试** | [测试指南](testing-guide.md) |
 | **理解架构约束** | [开发方案](development-plan.md) §1–§3 |
 | **看 MCP 接入决策** | [MCP 决策记录](mcp-evaluation.md) |

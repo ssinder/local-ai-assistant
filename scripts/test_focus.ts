@@ -30,8 +30,13 @@ console.log('\n§2 ★ 结构：收起 ≠ 删除')
 for (const f of ['app/src/index.html', 'app/src/preview.html']) {
   const html = readFileSync(join(ROOT, f), 'utf8')
   check(`${f} 有折叠容器`, html.includes('id="picker-details"'))
-  check(`${f} ★ tab 仍在折叠容器里（没被删掉）`,
-    /<details[^>]*id="picker-details"[\s\S]{0,600}id="scenario-tabs"[\s\S]{0,300}<\/details>/.test(html))
+  // ★ 判据：截取整个 details 块，再看 tabs 在不在里面
+  //   （不能用固定字符窗口 —— 块里后来加了「加一个功能 / 索引 / 已安装」）
+  const block = html.slice(
+    html.indexOf('id="picker-details"'),
+    html.indexOf('</details>', html.indexOf('id="picker-details"')),
+  )
+  check(`${f} ★ tab 仍在折叠容器里（没被删掉）`, block.includes('id="scenario-tabs"'))
   check(`${f} ★ 初始展开（有 open）`, /<details[^>]*id="picker-details"[^>]*\sopen/.test(html))
   check(`${f} 有折叠标题`, html.includes('id="picker-summary"'))
 }

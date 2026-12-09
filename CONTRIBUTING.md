@@ -4,6 +4,8 @@
 
 ## 开始前
 
+0. ★ **先看 [`docs/ONBOARDING.md`](./docs/ONBOARDING.md)**（10 分钟：环境、跑起来、测试、目录地图、三条铁律、常见坑）。
+   不知道从哪下手？→ [`docs/good-first-issues.md`](./docs/good-first-issues.md)（每个任务都带验收标准）。
 1. 先按 [`README.md`](./README.md) 的「快速开始」跑通一次。**跑不通就先开 issue** —— 那正是最有价值的贡献。
 2. 读 [`docs/development-plan.md`](./docs/development-plan.md) 的「一页纸总结」，理解为什么是「确定性流程 + 受限模型节点」而不是自主 Agent。
 3. 确认你的改动落在下面哪一类，不同类别要求不同。
@@ -177,6 +179,9 @@ npm run scenario:check -- my-scenario
 尊重每一位参与者。技术分歧用可复现的事实说话，不用立场说话。
 
 ## good first issues（建议从这些入手）
+
+★ 完整清单（带验收标准与验证命令）见 [`docs/good-first-issues.md`](./docs/good-first-issues.md)，其中包括：
+把某个模块的中文文案迁到 i18n、给内置场景补英文名、写第一个第三方场景包提交到索引、Linux 发布产物、8GB 机器实测速度。
 
 - 补 Windows / Linux 平台的真机测试报告
 - 把 `docs/testing-guide.md` 里的示例改成跨平台命令
