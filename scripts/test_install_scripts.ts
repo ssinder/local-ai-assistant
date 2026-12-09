@@ -176,22 +176,55 @@ for (const [label, reSh, rePs] of capabilityMarkers) {
   )
 }
 
-// ★★ 隐含的对齐项：模型默认仓库名必须一致
-const modelRepoSh = /Qwen\/Qwen3\.5-2B-GGUF/.test(sh)
-const modelRepoPs = /Qwen\/Qwen3\.5-2B-GGUF/.test(ps)
-check(
-  '两个脚本默认模型一致',
-  modelRepoSh && modelRepoPs,
-  '★ 默认模型不一致 → 用户在不同平台拿到的模型不一样',
-)
+// ★★ 隐含的对齐项：两个脚本的默认模型必须与**共享目录**一致
+//
+// ★★★ 2026-12-09 修正（这次改造抓到的假绿）★★★
+//
+//   原来的判据是硬编码 `Qwen/Qwen3.5-2B-GGUF` 与 `qwen3.5-2b-q4km.gguf`，
+//   而**那个仓库根本不存在**（HF API 返回 Repository not found）——
+//   守卫却一直是绿的：它匹配到的是注释里的那串字。
+//   → 判据必须**锁定到真相源**（model-catalog.json），而不是硬编码字面量，
+//     更不能靠「文件里出现过这串字」这种会被注释骗过的匹配。
+const catalog = JSON.parse(
+  readFileSync(resolve(ROOT, 'app/src/orchestrator/model-catalog.json'), 'utf8'),
+) as { recommendedId: string; models: Array<{ id: string; repo: string; file: string; sha256: string }> }
+const recModel = catalog.models.find((m) => m.id === catalog.recommendedId)
+check('目录里有推荐模型', () => Boolean(recModel), '★ recommendedId 指向不存在的模型')
 
-const modelFileSh = /qwen3\.5-2b-q4km\.gguf/i.test(sh)
-const modelFilePs = /qwen3\.5-2b-q4km\.gguf/i.test(ps)
-check(
-  '两个脚本默认模型文件名一致',
-  modelFileSh && modelFilePs,
-  '★ 默认文件名不一致 → 一个平台会下不到',
-)
+if (recModel) {
+  const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  // ★ 只认**赋值语句**（行首），注释里出现不算
+  const shRepo = new RegExp(`^DEFAULT_MODEL_REPO="${esc(recModel.repo)}"`, 'm').test(sh)
+  const psRepo = new RegExp(`^\\s*\\[string\\]\\$ModelRepo = '${esc(recModel.repo)}'`, 'm').test(ps)
+  check(
+    '两个脚本默认模型仓库与目录一致',
+    shRepo && psRepo,
+    `★ 脚本必须下载目录里的真实仓库 ${recModel.repo}（不一致 = 用户下不到模型）`,
+  )
+
+  const shFile = new RegExp(`^DEFAULT_MODEL_FILE="${esc(recModel.file)}"`, 'm').test(sh)
+  const psFile = new RegExp(`^\\s*\\[string\\]\\$ModelFile = '${esc(recModel.file)}'`, 'm').test(ps)
+  check(
+    '两个脚本默认模型文件名与目录一致',
+    shFile && psFile,
+    `★ 脚本必须下载目录里的真实文件 ${recModel.file}`,
+  )
+
+  const shSha = new RegExp(`^DEFAULT_MODEL_SHA="${esc(recModel.sha256)}"`, 'm').test(sh)
+  const psSha = new RegExp(`^\\s*\\[string\\]\\$ModelSha\\s*= '${esc(recModel.sha256)}'`, 'm').test(ps)
+  check(
+    '两个脚本都带上钉死的 SHA-256',
+    shSha && psSha,
+    '★ 没有 SHA 就没有完整性校验（分段下载损坏只有 SHA 能查）',
+  )
+
+  check(
+    '★ 脚本不再指向那个不存在的仓库',
+    !/^DEFAULT_MODEL_REPO="Qwen\/Qwen3\.5-2B-GGUF"/m.test(sh) &&
+      !/^\s*\[string\]\$ModelRepo = 'Qwen\/Qwen3\.5-2B-GGUF'/m.test(ps),
+    '★ 该仓库已确认不存在（HF API: Repository not found）',
+  )
+}
 
 // ─────────────────────────────────────────────────────────────
 // §5 隐私承诺在脚本里也成立（不许悄悄联网拉文档）

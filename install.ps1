@@ -23,9 +23,17 @@ param(
   [string]$Prefix = "$env:LOCALAPPDATA\Programs\LocalAI",
   [switch]$SkipModel,
   [switch]$SkipBinary,
-  [string]$ModelRepo = 'Qwen/Qwen3.5-2B-GGUF',
-  [string]$ModelFile = 'qwen3.5-2b-q4km.gguf'
+  # ★ 2026-12-09 修正：Qwen/Qwen3.5-2B-GGUF 这个仓库**不存在**
+  #   （HF API 返回 Repository not found）—— 官方只发 safetensors，GGUF 在 unsloth 仓库。
+  #   真实文件名是 Qwen3.5-2B-Q4_K_M.gguf，SHA-256 如下（实测取得）。
+  [string]$ModelRepo = 'unsloth/Qwen3.5-2B-GGUF',
+  [string]$ModelFile = 'Qwen3.5-2B-Q4_K_M.gguf',
+  [string]$ModelSha  = 'aaf42c8b7c3cab2bf3d69c355048d4a0ee9973d48f16c731c0520ee914699223'
 )
+
+# ★ 下载源（主源 + 国内镜像）。可用 $env:MODEL_MIRRORS 覆盖（逗号分隔）。
+#   实测：国内直连 huggingface.co 超时，hf-mirror.com 可达。
+$ModelMirrors = if ($env:MODEL_MIRRORS) { $env:MODEL_MIRRORS } else { 'https://huggingface.co,https://hf-mirror.com' }
 
 $ErrorActionPreference = 'Stop'
 $RepoOwner = 'ssinder'
@@ -150,17 +158,25 @@ if (-not $SkipModel) {
           Invoke-WebRequest -Uri "https://raw.githubusercontent.com/$RepoOwner/$RepoName/main/scripts/fetch_model.py" `
                             -OutFile $dl -UseBasicParsing
           Write-Host '  下载中（已启用 SHA-256 校验与断点续传）…'
-          & $python.Source $dl $ModelRepo $ModelFile $modelPath
+          $env:MODEL_MIRRORS = $ModelMirrors
+          & $python.Source $dl $ModelRepo $ModelFile $modelPath $ModelSha
           if ($LASTEXITCODE -eq 0) { $fetched = $true }
         } catch { Write-Warn "下载器不可用，改为直连下载…" }
       }
       if (-not $fetched) {
-        $url = "https://huggingface.co/$ModelRepo/resolve/main/$ModelFile"
-        try {
-          Invoke-WebRequest -Uri $url -OutFile $modelPath -UseBasicParsing
-          $fetched = $true
-        } catch {
-          Write-Warn "模型下载失败：$($_.Exception.Message)"
+        # ★ 退路：按镜像顺序直连（主源 → 国内镜像）
+        foreach ($base in ($ModelMirrors -split ',')) {
+          $base = $base.Trim().TrimEnd('/')
+          if (-not $base) { continue }
+          $url = "$base/$ModelRepo/resolve/main/$ModelFile"
+          Write-Host "  尝试下载源：$base"
+          try {
+            Invoke-WebRequest -Uri $url -OutFile $modelPath -UseBasicParsing
+            $fetched = $true
+            break
+          } catch {
+            Write-Warn "该源失败：$($_.Exception.Message)"
+          }
         }
       }
       if ($fetched) { Write-Ok "模型就绪：$modelPath" }

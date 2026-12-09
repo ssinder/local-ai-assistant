@@ -18,7 +18,11 @@ import { recommendedModel, downloadPageUrl, renderDownloadButton } from './model
 const _rec = recommendedModel()
 /** 推荐模型（保持原有导出形状，兼容已有测试与调用方） */
 export const RECOMMENDED_MODEL = {
+  id: _rec.id,
+  /** 下载源里的真实文件名（用户手动下载时看到的就是它） */
   file: _rec.file,
+  /** 落盘文件名（应用内下载会存成这个名字） */
+  localName: _rec.localName,
   size: `约 ${_rec.sizeGB} GB`,
   repo: _rec.repo,
 }

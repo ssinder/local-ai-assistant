@@ -1,14 +1,14 @@
 /**
- * 应用内模型下载（纯展示函数，第三十六轮）。
+ * 应用内模型下载（纯展示函数，第三十六轮；2026-12-09 改为多模型目录 + 镜像）。
  *
  * ★ 为什么单独成模块：
  *   进度文案、按钮 HTML、共享模型目录的读取都是纯计算 ——
  *   放进 main.ts 就测不了，而本项目已经反复证明「展示逻辑必须可测」。
  *
- * ★ 隐私边界：下载只取模型权重（官方 HF 仓库），不碰任何用户文档内容。
+ * ★ 隐私边界：下载只取模型权重（公开仓库），不碰任何用户文档内容。
  *   这一步是唯一联网步骤，必须在隐私边界表里如实标注（buildOfflineBoundary(true)）。
  *
- * ★ 跨语言纪律：repo/file 从 model-catalog.json 读，与 Rust 侧读同一份字节 ——
+ * ★ 跨语言纪律：repo/file/sha256 从 model-catalog.json 读，与 Rust 侧读同一份字节 ——
  *   前端显示的文件名，就是 Rust 真正下载的文件名，不会漂移。
  */
 import { esc } from './html.ts'
@@ -26,32 +26,63 @@ export interface DownloadProgressShape {
   message: string
 }
 
-export interface RecommendedModel {
+/** 目录里的一个模型（与 Rust 的 CatalogModel 同构） */
+export interface CatalogModel {
+  id: string
+  /** 下载源仓库（必须真实存在） */
   repo: string
+  /** 下载源里的真实文件名 */
   file: string
+  /** 落盘文件名 —— 必须能在 autopilot.rs 的知识库里查到 */
+  localName: string
+  /** 官方 SHA-256（钉死；空串表示需要运行时查 API） */
+  sha256: string
+  sizeBytes: number
   sizeGB: number
   label: string
 }
 
-/** 推荐模型（唯一真相源） */
-export function recommendedModel(): RecommendedModel {
-  return catalog.recommended as RecommendedModel
+/** 目录里的全部模型 */
+export function catalogModels(): CatalogModel[] {
+  return catalog.models as CatalogModel[]
 }
 
-/** 官方下载页（外链兜底；应用内下载走 Tauri 命令，不用 WebView fetch） */
-export function downloadPageUrl(): string {
-  return `https://huggingface.co/${recommendedModel().repo}/tree/main`
+/** 按 id 取模型；未知 id 返回 undefined（调用方必须拒绝，不能瞎猜） */
+export function modelById(id: string): CatalogModel | undefined {
+  return catalogModels().find((m) => m.id === id)
+}
+
+/** 推荐模型（唯一真相源：catalog.recommendedId） */
+export function recommendedModel(): CatalogModel {
+  const m = modelById(catalog.recommendedId)
+  if (!m) throw new Error(`model-catalog.json 的 recommendedId 指向不存在的模型：${catalog.recommendedId}`)
+  return m
+}
+
+/** 下载源列表（主源在前） */
+export function downloadMirrors(): string[] {
+  return catalog.mirrors
+}
+
+/**
+ * 官方下载页（外链兜底；应用内下载走 Tauri 命令，不用 WebView fetch）。
+ * ★ 用主源域名 —— 镜像域名给用户点开不一定能访问。
+ */
+export function downloadPageUrl(m: CatalogModel = recommendedModel()): string {
+  return `${downloadMirrors()[0]}/${m.repo}/tree/main`
 }
 
 /**
  * 空态里的「一键下载」按钮 HTML。
  * ★ 按钮 id 固定为 btn-download-model，main.ts 据此绑定事件。
+ * ★ data-model-id 让前端把「下哪个」交给 Rust 侧校验（Rust 只认目录里的 id）。
  */
-export function renderDownloadButton(): string {
-  const m = recommendedModel()
+export function renderDownloadButton(m: CatalogModel = recommendedModel()): string {
   return `
     <div class="download-cta">
-      <button id="btn-download-model" class="primary big">一键下载推荐模型</button>
+      <button id="btn-download-model" class="primary big"
+              data-model-id="${esc(m.id)}"
+              data-label="一键下载推荐模型">一键下载推荐模型</button>
       <div class="download-cta-note">
         将下载 <code>${esc(m.file)}</code>（约 ${esc(String(m.sizeGB))} GB）到上面这个文件夹。
         下载时会联网，下载完成后可永久离线使用。

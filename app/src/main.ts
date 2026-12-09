@@ -1133,9 +1133,10 @@ async function downloadRecommendedModel(): Promise<void> {
       }
     }
 
-    // ★ repo/file 不接受前端传入 —— 能力最小化，从共享表在 Rust 侧取
+    // ★ 前端只传「模型 id」—— repo/file/URL 全部在 Rust 侧从共享表取（能力最小化）
     const downloaded = await invoke<ModelFile>('download_model', {
       dir: state.modelDir,
+      modelId: btn?.dataset.modelId,
       channel,
     })
 
@@ -1150,7 +1151,7 @@ async function downloadRecommendedModel(): Promise<void> {
   } finally {
     if (btn) {
       btn.disabled = false
-      btn.textContent = '一键下载推荐模型'
+      btn.textContent = btn.dataset.label ?? '一键下载推荐模型'
     }
   }
 }

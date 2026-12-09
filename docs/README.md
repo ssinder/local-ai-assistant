@@ -28,6 +28,7 @@
 | **看实测数据** | [基准摘要](benchmarks-summary.md) |
 | **了解社区规则** | [贡献指南](../CONTRIBUTING.md) · [行为准则](../.github/CODE_OF_CONDUCT.md) · [治理](../.github/GOVERNANCE.md) |
 | **看接下来的计划** | [路线图](../.github/ROADMAP.md) |
+| **看万星改造方案** | [改造方案](upgrade-plan.md) ← 现状诊断 + 四条主线 + 验收标准 |
 
 ---
 

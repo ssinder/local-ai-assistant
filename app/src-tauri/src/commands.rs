@@ -1656,11 +1656,21 @@ pub fn usage_summary(app: tauri::AppHandle) -> Result<crate::usage_log::UsageSum
 pub async fn download_model(
     state: State<'_, AppState>,
     dir: String,
+    model_id: Option<String>,
     channel: tauri::ipc::Channel<DownloadProgress>,
 ) -> Result<ModelFile, String> {
-    // ★★★ 能力最小化：repo/file 不接受前端传入，只从共享表取推荐模型 ——
-    //   前端连「下载什么」都控制不了，这从根本上杜绝把下载器当通用 fetch 代理。
-    let (repo, file) = downloader::recommended_model();
+    // ★★★ 能力最小化：前端只能传「目录里的模型 id」，repo/file/URL 全部在 Rust 侧
+    //   从共享表取 —— 前端连「下载什么」都控制不了，这从根本上杜绝把下载器当通用 fetch 代理。
+    //   未知 id 一律拒绝（不瞎猜一个）。
+    let model = match model_id.as_deref() {
+        Some(id) => downloader::model_by_id(id).ok_or_else(|| {
+            format!(
+                "没有这个模型：{id}\n  → 可选：{}",
+                downloader::model_ids().join(" / ")
+            )
+        })?,
+        None => downloader::recommended_model(),
+    };
 
     // ① 目标目录必须已授权 —— 下载也是写盘，不能绕过授权边界
     let dir_path = crate::permission::normalize(Path::new(&dir));
@@ -1672,9 +1682,11 @@ pub async fn download_model(
         }
     }
 
-    // ② URL 在 Rust 侧拼装 + 白名单（file 参数在 hf_resolve_url 里校验无路径穿越）
-    let url = downloader::hf_resolve_url(&repo, &file)?;
-    let target = dir_path.join(&file);
+    // ② URL 在 Rust 侧按镜像顺序拼装 + 白名单（file 参数在 resolve_url 里校验无路径穿越）
+    let urls = downloader::resolve_urls(&model.repo, &model.file)?;
+    // ★ 落盘名用目录里的 localName —— 它必须在 autopilot.rs 的知识库里查得到，
+    //   否则用户下到的模型会被当成「未实测模型」（准确率占位、丢失实测依据）。
+    let target = dir_path.join(&model.local_name);
     // 双保险：规范化后必须仍在目录内
     if crate::permission::normalize(&target).parent() != Some(dir_path.as_path()) {
         return Err("模型文件名不合法（不能包含路径）".into());
@@ -1683,18 +1695,37 @@ pub async fn download_model(
     // ③ 磁盘空间预检（复用现成的 free_disk_gb，探测失败放行）
     // ★ 返回 Option<u64>（GB 整数），探测失败为 None = 放行
     if let Some(free) = free_disk_gb() {
-        if free < 2 {
-            return Err(format!("磁盘可用空间不足 2GB（当前约 {free}GB），下载约 1.3GB 的模型可能失败\n  → 请先清理磁盘"));
+        // 留 1GB 余量给 .part 与系统
+        let need_gb = (model.size_bytes / 1_000_000_000) + 1;
+        if free < need_gb {
+            return Err(format!(
+                "磁盘可用空间不足（当前约 {free}GB），下载 {} 约需 {need_gb}GB\n  → 请先清理磁盘",
+                model.local_name
+            ));
         }
     }
 
-    // ④ HEAD 取总长 + 查官方 SHA（异步）
+    // ④ HEAD 取总长（按镜像顺序试）+ 官方 SHA
     let _ = channel.send(DownloadProgress {
         phase: "preparing".into(), downloaded: 0, total: 0,
         message: "正在连接模型服务器…".into(),
     });
-    let total = downloader::head_content_length(&url).await?;
-    let sha = downloader::fetch_official_sha(&repo, &file).await?;
+    let (total, hit) = downloader::head_content_length_any(&urls).await?;
+    // ★ 镜像给的长度必须与目录里钉死的体积一致 —— 不一致说明这个源给的不是同一个文件
+    if total != model.size_bytes {
+        return Err(format!(
+            "下载源声明的长度与预期不符：{total} ≠ {}（{}）\n  → 换用其它下载源或稍后重试",
+            model.size_bytes, model.file
+        ));
+    }
+    // ★ 目录里钉死了 sha256 就不必再联网查 API（国内网络下 HF API 常不可达）
+    let sha = if model.sha256.trim().is_empty() {
+        let tree = downloader::tree_urls(&model.repo)?;
+        downloader::fetch_official_sha_any(&tree, &model.file).await?
+    } else {
+        model.sha256.clone()
+    };
+    let url = urls[hit].clone();
 
     // ⑤ 实际下载放到 blocking 线程（run_download 内部用 Handle::block_on 驱动流式请求）
     let url_clone = url.clone();
@@ -1715,7 +1746,7 @@ pub async fn download_model(
     // ⑥ 返回模型信息（复用 ModelFile，标记已校验）
     let size = std::fs::metadata(&target).map(|m| m.len()).unwrap_or(total);
     Ok(ModelFile {
-        name: file,
+        name: model.local_name.clone(),
         path: target.to_string_lossy().to_string(),
         size_bytes: size,
         sha256: Some(sha),

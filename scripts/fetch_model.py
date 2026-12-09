@@ -7,6 +7,14 @@ import os, sys, threading, urllib.request, time, hashlib
 
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"
 
+# ★ 下载源（主源 + 国内镜像），可用 MODEL_MIRRORS 覆盖（逗号分隔）。
+#   2026-12-09 实测：国内直连 huggingface.co 超时，hf-mirror.com 可达 ——
+#   只有一个源等于「仓库名修对了也下不到」。
+MIRRORS = [m.strip().rstrip("/") for m in
+           (os.environ.get("MODEL_MIRRORS") or
+            "https://huggingface.co,https://hf-mirror.com").split(",")
+           if m.strip()]
+
 # ★ 代理一律读环境变量，不写死到某台机器的 clash 端口。
 #   未设置时 ProxyHandler({}) 会让 urllib 走系统默认（直连或系统代理），
 #   外部用户在干净机器上不会因为某个不存在的本地代理端口而全线失败。
@@ -79,21 +87,45 @@ def range_get(url, start, end, path, idx, done):
             time.sleep(3)
     raise RuntimeError(f"part {idx} failed")
 
+def pick_source(repo, fname):
+    """★ 按镜像顺序找一个可用源，返回 (url, total)。全部失败则抛错并列出每个源的原因。"""
+    errors = []
+    for base in MIRRORS:
+        url = f"{base}/{repo}/resolve/main/{fname}"
+        try:
+            total = head_size(url)
+            if total > 0:
+                return url, total
+            errors.append(f"  · {base} → 没返回文件长度")
+        except Exception as e:
+            errors.append(f"  · {base} → {e}")
+    raise RuntimeError("所有下载源都连不上：\n" + "\n".join(errors))
+
+
 def hf_sha256(repo, fname):
-    """从 HF API 拉取文件的官方 SHA-256（lfs.oid）。
+    """从 tree API 拉取文件的官方 SHA-256（lfs.oid），按镜像顺序尝试。
 
     ★ 这是必须的：分段并行下载在代理返回 200（忽略 Range）时会静默写错偏移，
       文件大小正确但内容损坏 —— 尾部非零校验查不出来，只有 SHA-256 能查。
     """
     import json
-    url = f"https://huggingface.co/api/models/{repo}/tree/main"
-    req = urllib.request.Request(url, headers={"User-Agent": UA})
-    with opener().open(req, timeout=60) as r:
-        tree = json.load(r)
-    for node in tree:
-        if node.get("path") == fname:
-            lfs = node.get("lfs") or {}
-            return lfs.get("oid") or ""
+    errors = []
+    for base in MIRRORS:
+        url = f"{base}/api/models/{repo}/tree/main"
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": UA})
+            with opener().open(req, timeout=60) as r:
+                tree = json.load(r)
+            for node in tree:
+                if node.get("path") == fname:
+                    lfs = node.get("lfs") or {}
+                    oid = lfs.get("oid") or ""
+                    if oid:
+                        return oid
+            errors.append(f"  · {base} → 没找到 {fname} 的 lfs.oid")
+        except Exception as e:
+            errors.append(f"  · {base} → {e}")
+    sys.stderr.write("  ⚠ 取官方 SHA-256 失败：\n" + "\n".join(errors) + "\n")
     return ""
 
 
@@ -142,8 +174,8 @@ def download(repo, fname, out, nthreads=8, expect_sha=None):
 
 
 def _download_locked(repo, fname, out, nthreads, expect_sha):
-    url = f"https://huggingface.co/{repo}/resolve/main/{fname}"
-    total = head_size(url)
+    url, total = pick_source(repo, fname)
+    print(f"source {url}", flush=True)
     print(f"target {total/1e9:.3f} GB -> {out}", flush=True)
 
     # ★ 自动取官方 SHA-256（除非显式传入）。不校验就会踩「大小对但内容损坏」的坑。
@@ -201,5 +233,6 @@ def _download_locked(repo, fname, out, nthreads, expect_sha):
 
 if __name__ == "__main__":
     repo, fname, out = sys.argv[1], sys.argv[2], sys.argv[3]
-    sha = sys.argv[4] if len(sys.argv) > 4 else None
+    # ★ 第 4 个参数是钉死的官方 SHA-256（空串 → 退化为联网查 API）
+    sha = sys.argv[4] if len(sys.argv) > 4 and sys.argv[4].strip() else None
     download(repo, fname, out, expect_sha=sha)

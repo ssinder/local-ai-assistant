@@ -1,11 +1,43 @@
 {
-  "_comment": "推荐模型目录 —— TS 前端与 Rust 下载命令读同一份字节，防漂移（第三十六轮）",
-  "_why": "repo/file 在两处各写一份必然漂移：前端显示 A、Rust 下载 B，用户下载完发现选不中。共享表让两边无法不一致。",
-  "_rule": "改推荐模型必须只改本文件；Rust 侧 include_str! 读取，TS 侧 import ... with { type: 'json' }。",
-  "recommended": {
-    "repo": "Qwen/Qwen3.5-2B-GGUF",
-    "file": "qwen3.5-2b-q4km.gguf",
-    "sizeGB": 1.28,
-    "label": "2B 模型（推荐，适合 8GB 内存）"
-  }
+  "_comment": "模型目录 —— TS 前端与 Rust 下载命令读同一份字节，防漂移。",
+  "_why": "repo/file/sha256 在两处各写一份必然漂移：前端显示 A、Rust 下载 B，用户下载完发现选不中。共享表让两边无法不一致。",
+  "_rule": "改模型必须只改本文件；Rust 侧 include_str! 读取，TS 侧 import ... with { type: 'json' }。新增模型必须给出真实 repo/file/sha256，且 localName 必须能在 autopilot.rs 的知识库里查到（跨语言守卫会拦）。",
+  "_verified": "2026-12-09 实测：下列三个仓库与文件均真实存在（HF tree API），字节数与 autopilot.rs 知识库完全一致。原目录写的 Qwen/Qwen3.5-2B-GGUF 不存在（Repository not found）—— 官方只有 safetensors，GGUF 在 unsloth 仓库。",
+  "mirrors": [
+    "https://huggingface.co",
+    "https://hf-mirror.com"
+  ],
+  "recommendedId": "qwen3.5-2b-q4km",
+  "models": [
+    {
+      "id": "qwen3.5-0.8b-q4km",
+      "repo": "unsloth/Qwen3.5-0.8B-GGUF",
+      "file": "Qwen3.5-0.8B-Q4_K_M.gguf",
+      "localName": "qwen3.5-0.8b-q4km.gguf",
+      "sha256": "bd258782e35f7f458f8aced1adc053e6e92e89bc735ba3be89d38a06121dc517",
+      "sizeBytes": 532517120,
+      "sizeGB": 0.53,
+      "label": "0.8B 模型（最小巧，4GB 内存也能跑）"
+    },
+    {
+      "id": "qwen3.5-2b-q4km",
+      "repo": "unsloth/Qwen3.5-2B-GGUF",
+      "file": "Qwen3.5-2B-Q4_K_M.gguf",
+      "localName": "qwen3.5-2b-q4km.gguf",
+      "sha256": "aaf42c8b7c3cab2bf3d69c355048d4a0ee9973d48f16c731c0520ee914699223",
+      "sizeBytes": 1280835840,
+      "sizeGB": 1.28,
+      "label": "2B 模型（推荐，适合 8GB 内存）"
+    },
+    {
+      "id": "qwen3.5-4b-q4km",
+      "repo": "unsloth/Qwen3.5-4B-GGUF",
+      "file": "Qwen3.5-4B-Q4_K_M.gguf",
+      "localName": "qwen3.5-4b-q4km.gguf",
+      "sha256": "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4",
+      "sizeBytes": 2740937888,
+      "sizeGB": 2.74,
+      "label": "4B 模型（更准，需要 16GB 内存）"
+    }
+  ]
 }

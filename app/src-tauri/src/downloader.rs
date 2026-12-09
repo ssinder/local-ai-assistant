@@ -10,6 +10,7 @@
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use std::sync::OnceLock;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -47,25 +48,89 @@ pub type FetchRange<'a> = dyn FnMut(u64, &mut ChunkSink<'_>) -> Result<FetchOutc
 /// 共享模型目录（TS 与 Rust 读同一份字节，防漂移）。
 const MODEL_CATALOG_JSON: &str = include_str!("../../src/orchestrator/model-catalog.json");
 
-/// 推荐模型的 {repo, file}。解析失败直接 panic —— 共享表坏了却静默跳过
-/// 会让前后端各用各的，用户下载完选不中（比报错更危险）。
-pub fn recommended_model() -> (String, String) {
-    let v: serde_json::Value = serde_json::from_str(MODEL_CATALOG_JSON)
-        .expect("model-catalog.json 解析失败");
-    let rec = v.get("recommended").expect("model-catalog.json 缺 recommended");
-    let repo = rec.get("repo").and_then(|x| x.as_str()).expect("缺 repo").to_string();
-    let file = rec.get("file").and_then(|x| x.as_str()).expect("缺 file").to_string();
-    (repo, file)
+/// 主下载源（HuggingFace）。镜像列表在目录里，由 `mirrors()` 给出。
+pub const PRIMARY_BASE: &str = "https://huggingface.co";
+
+/// 目录里的一个模型。
+///
+/// ★ `repo`/`file` 是**下载源**的真实坐标（必须真实存在，否则下载必失败）；
+///   `local_name` 是**落盘文件名** —— 它必须能在 `autopilot.rs` 的知识库里查到，
+///   否则用户下到的模型会被当成「未实测模型」。
+/// ★ `sha256` 钉死官方值：拿到它就不再需要联网查 API（国内网络下 HF API 常不可达）。
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogModel {
+    pub id: String,
+    pub repo: String,
+    pub file: String,
+    pub local_name: String,
+    pub sha256: String,
+    pub size_bytes: u64,
+    // ★ JSON 里是 sizeGB（全大写 B），serde 的 camelCase 会期望 sizeGb —— 必须显式改名
+    #[serde(rename = "sizeGB")]
+    pub size_gb: f64,
+    pub label: String,
 }
 
-/// 允许下载的域名（HuggingFace 及 LFS CDN）。
-/// ★ 命令只收 {repo, file, dir}，URL 在 Rust 侧拼装；这里再兜一层，
+#[derive(Debug, Clone, serde::Deserialize)]
+struct CatalogFile {
+    mirrors: Vec<String>,
+    #[serde(rename = "recommendedId")]
+    recommended_id: String,
+    models: Vec<CatalogModel>,
+}
+
+/// 解析共享目录。解析失败直接 panic —— 共享表坏了却静默跳过
+/// 会让前后端各用各的，用户下载完选不中（比报错更危险）。
+fn catalog() -> &'static CatalogFile {
+    static C: OnceLock<CatalogFile> = OnceLock::new();
+    C.get_or_init(|| {
+        serde_json::from_str(MODEL_CATALOG_JSON).expect("model-catalog.json 解析失败")
+    })
+}
+
+/// 目录里的全部模型（按目录顺序）。
+pub fn catalog_models() -> &'static [CatalogModel] {
+    &catalog().models
+}
+
+/// 全部模型 id（给前端做下拉、给错误信息列举可选值）。
+pub fn model_ids() -> Vec<String> {
+    catalog_models().iter().map(|m| m.id.clone()).collect()
+}
+
+/// 按 id 取模型；未知 id 返回 None（调用方必须拒绝，不能瞎猜一个）。
+pub fn model_by_id(id: &str) -> Option<&'static CatalogModel> {
+    catalog_models().iter().find(|m| m.id == id)
+}
+
+/// 推荐模型。目录里没有 `recommendedId` 对应的条目 → panic（配置坏了必须炸）。
+pub fn recommended_model() -> &'static CatalogModel {
+    let id = catalog().recommended_id.clone();
+    model_by_id(&id).expect("model-catalog.json 的 recommendedId 指向不存在的模型")
+}
+
+/// 下载源列表（主源 + 镜像）。顺序即尝试顺序。
+pub fn mirrors() -> &'static [String] {
+    &catalog().mirrors
+}
+
+/// 允许下载的域名（HuggingFace 及其 LFS CDN + 国内镜像）。
+/// ★ 命令只收 {模型 id, dir}，URL 在 Rust 侧拼装；这里再兜一层，
 ///   防止将来有人误把「任意 URL」传进来，把下载器变成通用 fetch 代理。
 const ALLOWED_HOSTS: &[&str] = &[
     "huggingface.co",
     "cdn-lfs.huggingface.co",
     "cdn-lfs-us-1.huggingface.co",
     "cdn-lfs-eu-1.huggingface.co",
+    // ★ 国内镜像（2026-12-09 新增）：实测直连 huggingface.co 在国内超时，
+    //   而 hf-mirror.com 可达 —— 没有它，国内用户即使仓库名对了也下不到模型。
+    "hf-mirror.com",
+    // ★ HF 的 Xet/CDN 跳转目标（2026-12-09 实测）：镜像与主源都会 302 到
+    //   cas-bridge.xethub.hf.co。**必须放行**，否则跟随跳转后会被最终 URL 校验拦掉。
+    //   用后缀匹配覆盖 cas-bridge / transfer 等子域。
+    "xethub.hf.co",
+    "hf.co",
 ];
 
 /// 从 URL 里取出 host（不引入 url crate，简单可靠即可）。
@@ -91,40 +156,77 @@ pub fn is_allowed_download_url(url: &str) -> bool {
     ALLOWED_HOSTS.iter().any(|h| host == *h || host.ends_with(&format!(".{h}")))
 }
 
-/// 拼装 HuggingFace 的解析下载地址。
-/// ★ repo 只允许 [A-Za-z0-9._-]/[A-Za-z0-9._-] 形态，file 不允许路径穿越，
-///   避免参数注入把 URL 指到别的域名。
-pub fn hf_resolve_url(repo: &str, file: &str) -> Result<String, String> {
+/// 校验仓库名：只允许 [A-Za-z0-9._-]/[A-Za-z0-9._-]，且拒绝 `..`/`.`/空段
+/// —— 否则 `Qwen/../evil` 会把 URL 指到别的仓库。
+fn validate_repo(repo: &str) -> Result<(), String> {
     if repo.is_empty() || !repo.chars().all(|c| c.is_ascii_alphanumeric() || "._-/".contains(c)) {
         return Err("模型仓库名格式不对（只允许字母、数字、点、横线、下划线和斜杠）".into());
     }
-    // ★ 拒绝任何 `..` 路径段 —— 否则 "Qwen/../evil" 会把 URL 指向别的仓库
     if repo.split('/').any(|seg| seg == ".." || seg == "." || seg.is_empty()) {
         return Err("模型仓库名含有非法路径段".into());
     }
+    Ok(())
+}
+
+/// 校验文件名：不允许路径穿越。
+fn validate_file(file: &str) -> Result<(), String> {
     if file.is_empty() || file.contains('/') || file.contains('\\') || file.contains("..") {
         return Err("模型文件名格式不对（不能包含路径）".into());
     }
-    let url = format!("https://huggingface.co/{repo}/resolve/main/{file}");
+    Ok(())
+}
+
+/// 校验下载源 base：必须是 https，且拼出来的地址落在白名单域名内。
+fn validate_base(base: &str) -> Result<&str, String> {
+    let base = base.trim_end_matches('/');
+    if !base.starts_with("https://") {
+        return Err(format!("下载源必须使用 https：{base}"));
+    }
+    Ok(base)
+}
+
+/// 拼装某个下载源的解析下载地址。
+pub fn resolve_url(base: &str, repo: &str, file: &str) -> Result<String, String> {
+    validate_repo(repo)?;
+    validate_file(file)?;
+    let base = validate_base(base)?;
+    let url = format!("{base}/{repo}/resolve/main/{file}");
     if !is_allowed_download_url(&url) {
-        return Err("拼接出的下载地址不在允许域名内".into());
+        return Err(format!("拼接出的下载地址不在允许域名内：{url}"));
     }
     Ok(url)
 }
 
-/// 官方 SHA-256 查询地址（HuggingFace tree API）。
-pub fn hf_tree_url(repo: &str) -> Result<String, String> {
-    if repo.is_empty() || !repo.chars().all(|c| c.is_ascii_alphanumeric() || "._-/".contains(c)) {
-        return Err("模型仓库名格式不对".into());
-    }
-    if repo.split('/').any(|seg| seg == ".." || seg == "." || seg.is_empty()) {
-        return Err("模型仓库名含有非法路径段".into());
-    }
-    let url = format!("https://huggingface.co/api/models/{repo}/tree/main");
+/// 拼装某个下载源的 tree API 地址（查官方 SHA-256 用）。
+pub fn tree_url(base: &str, repo: &str) -> Result<String, String> {
+    validate_repo(repo)?;
+    let base = validate_base(base)?;
+    let url = format!("{base}/api/models/{repo}/tree/main");
     if !is_allowed_download_url(&url) {
-        return Err("拼接出的地址不在允许域名内".into());
+        return Err(format!("拼接出的地址不在允许域名内：{url}"));
     }
     Ok(url)
+}
+
+/// ★ 按镜像顺序拼出全部候选下载地址（主源在前）。
+///   任一镜像拼装失败 → 整体失败（配置坏了必须炸，不能静默少一个源）。
+pub fn resolve_urls(repo: &str, file: &str) -> Result<Vec<String>, String> {
+    mirrors().iter().map(|b| resolve_url(b, repo, file)).collect()
+}
+
+/// 按镜像顺序拼出全部候选 tree API 地址。
+pub fn tree_urls(repo: &str) -> Result<Vec<String>, String> {
+    mirrors().iter().map(|b| tree_url(b, repo)).collect()
+}
+
+/// 主源（HuggingFace）的解析下载地址 —— 兼容既有调用方与测试。
+pub fn hf_resolve_url(repo: &str, file: &str) -> Result<String, String> {
+    resolve_url(PRIMARY_BASE, repo, file)
+}
+
+/// 主源的官方 SHA-256 查询地址 —— 兼容既有调用方与测试。
+pub fn hf_tree_url(repo: &str) -> Result<String, String> {
+    tree_url(PRIMARY_BASE, repo)
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -410,6 +512,14 @@ pub async fn head_content_length(url: &str) -> Result<u64, String> {
     let client = reqwest::Client::new();
     let resp = client.head(url).send().await
         .map_err(|e| format!("连接模型下载服务器失败：{e}\n  → 请检查网络或代理设置"))?;
+    // ★★★ 跳转后的**最终**地址也必须过白名单 ★★★
+    //   2026-12-09 实测：主源与镜像都会 302 到 HF 的 Xet CDN。
+    //   既然现在会跟随第三方镜像的跳转，就必须校验终点 ——
+    //   否则一个恶意镜像只要 302 到 evil.com 就能让下载器去拉任意内容。
+    let final_url = resp.url().to_string();
+    if !is_allowed_download_url(&final_url) {
+        return Err(format!("下载源跳转到了不在允许域名内的地址：{final_url}"));
+    }
     if !resp.status().is_success() {
         return Err(format!("模型下载服务器返回 HTTP {}", resp.status().as_u16()));
     }
@@ -442,6 +552,69 @@ pub async fn fetch_official_sha(repo: &str, file: &str) -> Result<String, String
     Err(format!("没找到 {file} 的官方 SHA-256 —— 拒绝下载（无法校验完整性）"))
 }
 
+/// ★ 按镜像顺序 HEAD，返回（总长度, 命中的镜像下标）。
+///
+/// ★★ 为什么必须有（2026-12-09 实测）：国内网络直连 huggingface.co 超时，
+///   而 hf-mirror.com 可达 —— 只有一个源等于「仓库名修对了也下不到」。
+///   逐个尝试，**全部失败才报错**，且错误信息要列出每个源为什么失败
+///   （否则用户只会看到一句「下载失败」，无从下手）。
+pub async fn head_content_length_any(urls: &[String]) -> Result<(u64, usize), String> {
+    if urls.is_empty() {
+        return Err("没有可用的下载源".into());
+    }
+    let mut errors: Vec<String> = Vec::new();
+    for (idx, url) in urls.iter().enumerate() {
+        match head_content_length(url).await {
+            Ok(total) => return Ok((total, idx)),
+            Err(e) => errors.push(format!("  · {} → {}", url, e)),
+        }
+    }
+    Err(format!(
+        "所有下载源都连不上：\n{}\n  → 请检查网络（或代理）后重试",
+        errors.join("\n")
+    ))
+}
+
+/// ★ 按镜像顺序查官方 SHA-256（lfs.oid）。全部失败才报错。
+///   ★ 目录里钉死了 sha256 时**根本不会走到这里**（见 commands.rs）——
+///     这一层只是给「目录里没钉死」的新模型兜底。
+pub async fn fetch_official_sha_any(urls: &[String], file: &str) -> Result<String, String> {
+    if urls.is_empty() {
+        return Err("没有可用的校验信息源".into());
+    }
+    let client = reqwest::Client::new();
+    let mut errors: Vec<String> = Vec::new();
+    for url in urls {
+        match client.get(url).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                match resp.json::<Vec<serde_json::Value>>().await {
+                    Ok(tree) => {
+                        for node in &tree {
+                            if node.get("path").and_then(|v| v.as_str()) == Some(file) {
+                                if let Some(s) = node
+                                    .get("lfs")
+                                    .and_then(|v| v.get("oid"))
+                                    .and_then(|v| v.as_str())
+                                {
+                                    return Ok(s.to_string());
+                                }
+                            }
+                        }
+                        errors.push(format!("  · {url} → 没找到 {file} 的官方 SHA-256"));
+                    }
+                    Err(e) => errors.push(format!("  · {url} → 解析失败：{e}")),
+                }
+            }
+            Ok(resp) => errors.push(format!("  · {url} → HTTP {}", resp.status().as_u16())),
+            Err(e) => errors.push(format!("  · {url} → {e}")),
+        }
+    }
+    Err(format!(
+        "查不到 {file} 的官方 SHA-256，拒绝下载（无法校验完整性）：\n{}",
+        errors.join("\n")
+    ))
+}
+
 /// 构造真实 HTTP 的 fetch 闭包：从 `start` 起 Range 下载，边收边写。
 /// ★ 内部严格校验 206 + Content-Range（移植自 Python fetch_model.py:57-61）。
 ///   返回的总长度供 run_download 与 HEAD 结果交叉核对。
@@ -459,6 +632,11 @@ pub fn http_fetch_range<'a>(
             .header(reqwest::header::RANGE, format!("bytes={range_start}-"))
             .send()
             .map_err(|e| format!("下载请求失败：{e}"))?;
+        // ★ 跳转后的最终地址必须过白名单（理由同 head_content_length）
+        let final_url = resp.url().to_string();
+        if !is_allowed_download_url(&final_url) {
+            return Err(format!("下载源跳转到了不在允许域名内的地址：{final_url}"));
+        }
         if resp.status().as_u16() != 206 {
             return Err(format!("服务器未返回 206 Partial Content（实际 {}），可能是代理忽略了 Range 头 —— 拒绝续传以免文件损坏", resp.status().as_u16()));
         }
@@ -528,6 +706,70 @@ mod tests {
         assert!(hf_resolve_url("Qwen/x", "../evil.gguf").is_err());
         assert!(hf_resolve_url("Qwen/x", "a/b.gguf").is_err());
         assert!(hf_tree_url("Qwen/x").unwrap().contains("/api/models/Qwen/x/tree/main"));
+    }
+
+    #[test]
+    fn mirror_host_is_allowed_but_lookalikes_are_not() {
+        // ★ 镜像必须放行（否则国内用户下不到模型）
+        assert!(is_allowed_download_url("https://hf-mirror.com/unsloth/Qwen3.5-2B-GGUF/resolve/main/x.gguf"));
+        // ★ 但伪装域名仍然必须被拒
+        assert!(!is_allowed_download_url("https://hf-mirror.com.evil.com/x.gguf"));
+        assert!(!is_allowed_download_url("https://evil.com/x.gguf"));
+    }
+
+    #[test]
+    fn xet_cdn_redirect_targets_are_allowed_but_others_are_not() {
+        // ★ 实测：主源与镜像都会 302 到 cas-bridge.xethub.hf.co —— 必须放行
+        assert!(is_allowed_download_url("https://cas-bridge.xethub.hf.co/xet-bridge-us/abc"));
+        assert!(is_allowed_download_url("https://transfer.xethub.hf.co/x"));
+        // ★ 但跳转终点仍然不能是任意外部域名
+        assert!(!is_allowed_download_url("https://evil.com/x.gguf"));
+        assert!(!is_allowed_download_url("https://xethub.hf.co.evil.com/x"));
+    }
+
+    #[test]
+    fn non_https_base_is_rejected() {
+        assert!(resolve_url("http://huggingface.co", "a/b", "x.gguf").is_err(), "下载源必须是 https");
+        assert!(resolve_url("https://evil.com", "a/b", "x.gguf").is_err(), "非白名单源必须被拒");
+    }
+
+    #[test]
+    fn resolve_urls_covers_every_mirror_in_order() {
+        let urls = resolve_urls("unsloth/Qwen3.5-2B-GGUF", "Qwen3.5-2B-Q4_K_M.gguf").unwrap();
+        assert_eq!(urls.len(), mirrors().len(), "每个镜像都要有一个候选地址");
+        assert!(urls[0].starts_with(PRIMARY_BASE), "主源必须排第一");
+        for u in &urls {
+            assert!(is_allowed_download_url(u), "候选地址必须过白名单：{u}");
+            assert!(u.ends_with("/unsloth/Qwen3.5-2B-GGUF/resolve/main/Qwen3.5-2B-Q4_K_M.gguf"));
+        }
+    }
+
+    #[test]
+    fn catalog_is_wellformed_and_pinned() {
+        let models = catalog_models();
+        assert!(models.len() >= 3, "至少要有三档模型（0.8B / 2B / 4B）");
+
+        let mut ids = std::collections::BTreeSet::new();
+        for m in models {
+            assert!(ids.insert(m.id.clone()), "模型 id 必须唯一：{}", m.id);
+            assert!(
+                m.sha256.len() == 64 && m.sha256.chars().all(|c| c.is_ascii_hexdigit()),
+                "sha256 必须是 64 位十六进制（钉死官方值）：{}",
+                m.id
+            );
+            assert!(m.local_name.ends_with(".gguf"), "落盘名必须是 .gguf：{}", m.local_name);
+            assert!(!m.local_name.contains('/') && !m.local_name.contains('\\'), "落盘名不能含路径");
+            assert!(m.size_bytes > 0, "体积必须标注：{}", m.id);
+            // ★ 源坐标必须能拼出合法地址（否则下载必失败）
+            let urls = resolve_urls(&m.repo, &m.file).expect("目录里的源坐标必须合法");
+            assert_eq!(urls.len(), mirrors().len());
+        }
+
+        // ★ 推荐模型必须在目录里（否则 recommended_model() 会 panic）
+        let rec = recommended_model();
+        assert!(model_by_id(&rec.id).is_some());
+        // ★ 未知 id 必须返回 None —— 调用方据此拒绝，不能瞎猜
+        assert!(model_by_id("不存在的模型").is_none());
     }
 
     #[test]

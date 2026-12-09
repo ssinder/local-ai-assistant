@@ -36,8 +36,15 @@ set -euo pipefail
 APP_NAME="local-ai-assistant"
 REPO_OWNER="ssinder"
 REPO_NAME="local-ai-assistant"
-DEFAULT_MODEL_REPO="Qwen/Qwen3.5-2B-GGUF"
-DEFAULT_MODEL_FILE="qwen3.5-2b-q4km.gguf"
+# ★ 2026-12-09 修正：Qwen/Qwen3.5-2B-GGUF 这个仓库**不存在**
+#   （HF API 返回 Repository not found）—— 官方只发 safetensors，GGUF 在 unsloth 仓库。
+#   真实文件名是 Qwen3.5-2B-Q4_K_M.gguf，SHA-256 如下（实测取得）。
+DEFAULT_MODEL_REPO="unsloth/Qwen3.5-2B-GGUF"
+DEFAULT_MODEL_FILE="Qwen3.5-2B-Q4_K_M.gguf"
+DEFAULT_MODEL_SHA="aaf42c8b7c3cab2bf3d69c355048d4a0ee9973d48f16c731c0520ee914699223"
+# ★ 下载源（主源 + 国内镜像）。可用 MODEL_MIRRORS 覆盖（逗号分隔）。
+#   实测：国内直连 huggingface.co 超时，hf-mirror.com 可达。
+MODEL_MIRRORS="${MODEL_MIRRORS:-https://huggingface.co,https://hf-mirror.com}"
 MIN_MACOS="12"
 
 # ── 颜色（非 TTY 时不输出）──────────────────────────────
@@ -57,13 +64,14 @@ SKIP_MODEL=0
 SKIP_BINARY=0
 MODEL_REPO="$DEFAULT_MODEL_REPO"
 MODEL_FILE="$DEFAULT_MODEL_FILE"
+MODEL_SHA="$DEFAULT_MODEL_SHA"
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --prefix)     PREFIX="$2"; shift 2 ;;
     --skip-model) SKIP_MODEL=1; shift ;;
     --skip-binary) SKIP_BINARY=1; shift ;;
-    --model)      MODEL_REPO="$2"; MODEL_FILE="$2"; shift 2 ;;
+    --model)      MODEL_REPO="$2"; MODEL_FILE="$3"; MODEL_SHA=""; shift 3 ;;
     --help|-h)
       sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'
       exit 0 ;;
@@ -310,7 +318,7 @@ install_model() {
   if command -v python3 >/dev/null 2>&1; then
     if curl -fsSL "https://raw.githubusercontent.com/${REPO_OWNER}/${REPO_NAME}/main/scripts/fetch_model.py" -o "$dl" 2>/dev/null; then
       say "  下载中（已启用 SHA-256 校验与断点续传）…"
-      if python3 "$dl" "$MODEL_REPO" "$MODEL_FILE" "$MODEL_DIR/$MODEL_FILE"; then
+      if MODEL_MIRRORS="$MODEL_MIRRORS" python3 "$dl" "$MODEL_REPO" "$MODEL_FILE" "$MODEL_DIR/$MODEL_FILE" "$MODEL_SHA"; then
         ok "模型就绪：${MODEL_DIR}/${MODEL_FILE}"
         return 0
       fi
@@ -318,12 +326,18 @@ install_model() {
     fi
   fi
 
-  # 退路：直连 HuggingFace
-  local url="https://huggingface.co/${MODEL_REPO}/resolve/main/${MODEL_FILE}"
-  if curl -fL --progress-bar "$url" -o "$MODEL_DIR/$MODEL_FILE"; then
-    ok "模型就绪：${MODEL_DIR}/${MODEL_FILE}"
-    return 0
-  fi
+  # 退路：按镜像顺序直连（主源 → 国内镜像）
+  local base url
+  local IFS=,
+  for base in $MODEL_MIRRORS; do
+    url="${base}/${MODEL_REPO}/resolve/main/${MODEL_FILE}"
+    say "  尝试下载源：${base}"
+    if curl -fL --progress-bar "$url" -o "$MODEL_DIR/$MODEL_FILE"; then
+      ok "模型就绪：${MODEL_DIR}/${MODEL_FILE}"
+      return 0
+    fi
+  done
+  unset IFS
   warn "模型下载失败 —— 应用内点「一键下载推荐模型」可重试。"
   return 1
 }

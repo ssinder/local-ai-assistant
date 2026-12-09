@@ -182,9 +182,26 @@ pub const MODEL_CATALOG: &[ModelProfile] = &[
     },
 ];
 
-/// 按文件名查档案
+/// ★ 文件名归一化：只保留字母数字并转小写。
+///
+/// ★★ 为什么需要（2026-12-09 实测）：下载源里的真实文件名是
+///   `Qwen3.5-2B-Q4_K_M.gguf`，而知识库里记的是落盘名 `qwen3.5-2b-q4km.gguf`。
+///   两者归一化后相同 → 用户**手动**从下载页下的文件也能查到实测档案，
+///   否则会被当成「未实测模型」（准确率显示占位值 60，丢失实测依据）。
+pub fn normalize_model_name(name: &str) -> String {
+    name.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// 按文件名查档案（归一化匹配）
 pub fn lookup_model(file_name: &str) -> Option<&'static ModelProfile> {
-    MODEL_CATALOG.iter().find(|m| m.file_name == file_name)
+    let key = normalize_model_name(file_name);
+    if key.is_empty() {
+        return None;
+    }
+    MODEL_CATALOG.iter().find(|m| normalize_model_name(m.file_name) == key)
 }
 
 /// ★★★ 推断模型所属档位的**唯一公共入口**
@@ -2954,6 +2971,54 @@ mod tests {
     ///   不一致的后果：某个模型在「硬门槛」阶段被放行，
     ///   但档案里却记着更高的档位 → 运行时参数（ctx）按错档位给。
     #[test]
+    /// ★★★ 归一化匹配：下载源里的真实文件名必须能查到实测档案 ★★★
+    ///
+    /// 2026-12-09 实测：下载源里的文件名是 `Qwen3.5-2B-Q4_K_M.gguf`，
+    /// 而知识库记的是落盘名 `qwen3.5-2b-q4km.gguf`。
+    /// 不归一化 → 用户手动下载的模型会被当成「未实测模型」（准确率显示占位值 60）。
+    #[test]
+    fn real_download_file_names_resolve_to_measured_profiles() {
+        for (real_name, expected) in [
+            ("Qwen3.5-0.8B-Q4_K_M.gguf", "qwen3.5-0.8b-q4km.gguf"),
+            ("Qwen3.5-2B-Q4_K_M.gguf", "qwen3.5-2b-q4km.gguf"),
+            ("Qwen3.5-4B-Q4_K_M.gguf", "qwen3.5-4b-q4km.gguf"),
+        ] {
+            let hit = lookup_model(real_name).expect("下载源文件名必须能查到档案");
+            assert_eq!(hit.file_name, expected, "{real_name} 归一化后应命中 {expected}");
+            assert!(hit.measured, "{real_name} 必须带实测准确率");
+        }
+    }
+
+    #[test]
+    fn normalized_names_are_unique_across_the_catalog() {
+        let mut seen = std::collections::BTreeSet::new();
+        for m in MODEL_CATALOG {
+            let key = normalize_model_name(m.file_name);
+            assert!(!key.is_empty(), "知识库文件名不能为空");
+            assert!(
+                seen.insert(key.clone()),
+                "归一化后撞名：{} → {}（会把两个不同模型认成同一个）",
+                m.file_name,
+                key
+            );
+        }
+    }
+
+    #[test]
+    fn lookup_rejects_unknown_and_empty_names() {
+        assert!(lookup_model("完全不存在的模型.gguf").is_none());
+        assert!(lookup_model("").is_none(), "空名不能命中任何档案");
+        assert!(lookup_model("---").is_none(), "归一化后为空必须返回 None");
+    }
+
+    #[test]
+    fn exact_names_still_resolve_after_normalization() {
+        // ★ 归一化不能破坏原有的精确匹配
+        for m in MODEL_CATALOG {
+            assert!(lookup_model(m.file_name).is_some(), "{} 精确匹配失效", m.file_name);
+        }
+    }
+
     fn tier_for_and_profile_for_agree_on_tier() {
         for (name, size) in [
             ("qwen3.5-0.8b-q4km.gguf", 532_517_120u64),
