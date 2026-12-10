@@ -154,6 +154,8 @@ section('2. ★★★ 端到端：产品路径生成 Word 回写稿')
   }
 
   const runner = new Runner({
+    // ★ 2026-12-10：门禁收紧后必须显式给出确认通道（本测试验的不是权限）
+    confirm: async () => '允许',
     llm: fakeLLM as never,
     tools: mergeTools(
       BUILTIN_TOOLS,
@@ -304,6 +306,8 @@ section('5. ★★★ system 提示词支持模板渲染')
   }
 
   const runner = new Runner({
+    // ★ 2026-12-10：门禁收紧后必须显式给出确认通道（本测试验的不是权限）
+    confirm: async () => '允许',
     llm: fakeLLM as never,
     tools: mergeTools(BUILTIN_TOOLS, loaded.tools ?? {}, (n) => loaded.toolScopes?.[n] ?? 'network') as never,
     io: nodeFileIO(),

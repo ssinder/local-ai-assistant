@@ -192,6 +192,10 @@ async function runScenario(
     io: nodeFileIO(),
     input: { file: contractPath },
     output: { path: outPath },
+    // ★ 2026-12-10：本测试验的是**分支互斥**，不是权限门禁。
+    //   门禁收紧后「没有确认通道」会明确拒绝（不再静默放行），
+    //   所以这里**显式**给出「用户允许」的确认通道。
+    confirm: async () => '允许',
     grantedPaths: [workdir],
     maxRetries: 0,
   })

@@ -705,9 +705,22 @@ export function createTauriScenarioSource(
         }
       }
       if (!key) {
-        throw new Error(`场景包代码模块不存在: ${scenarioId}/${relPath}`)
+        throw new Error(
+          `场景包代码模块不存在: ${scenarioId}/${relPath}\n` +
+            `  → 打包产物里没有这个模块（键形态：${Object.keys(bundledCode).slice(0, 3).join(' | ')}…）`,
+        )
       }
-      return bundledCode[key]!()
+      // ★★★ 2026-12-10：动态 import 失败时**必须带上底层原因** ★★★
+      //   真机实测「只加载 1/10」时，失败原因只写进了 console.warn，用户与验证人都看不到。
+      //   → 这里把底层错误原样带出来，界面上的失败面板才能给出可定位的信息。
+      try {
+        return await bundledCode[key]!()
+      } catch (e) {
+        throw new Error(
+          `场景「${scenarioId}」的代码模块加载失败：${relPath}\n` +
+            `  → 底层错误：${(e as Error)?.message ?? String(e)}`,
+        )
+      }
     },
     /**
      * ★ 读契约文件（第五十轮新增）

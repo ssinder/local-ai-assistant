@@ -97,6 +97,8 @@ section('1. 异常逃逸不再丢三样东西（usage / trace / 终止事件）'
 
   const events: string[] = []
   const runner = new Runner({
+    // ★ 2026-12-10：门禁收紧后必须显式给出确认通道（本测试验的不是权限）
+    confirm: async () => '允许',
     llm: okLLM(),
     tools: {
       read_contract: async () => '第一条 付款\n第二条 违约',
@@ -182,6 +184,8 @@ section('2. foreach 循环体里的 branch / 嵌套 foreach 被拒绝')
       { id: 'pathOffice', type: 'script', tool: 'pathOffice', args: {} },
     ])
     const runner = new Runner({
+    // ★ 2026-12-10：门禁收紧后必须显式给出确认通道（本测试验的不是权限）
+    confirm: async () => '允许',
       llm: okLLM(),
       tools: tools as never,
       io: nodeFileIO(),
@@ -214,6 +218,8 @@ section('2. foreach 循环体里的 branch / 嵌套 foreach 被拒绝')
       },
     ])
     const runner = new Runner({
+    // ★ 2026-12-10：门禁收紧后必须显式给出确认通道（本测试验的不是权限）
+    confirm: async () => '允许',
       llm: okLLM(),
       tools: tools as never,
       io: nodeFileIO(),
@@ -482,6 +488,8 @@ section('7. 内容守恒护栏可由场景显式关闭（摘要/提炼类场景�
 
   const run = async (scenario: LoadedScenario) => {
     const runner = new Runner({
+    // ★ 2026-12-10：门禁收紧后必须显式给出确认通道（本测试验的不是权限）
+    confirm: async () => '允许',
       llm: okLLM(JSON.stringify({ 摘要: '这是一段很长的正文内容，用来测试摘要场景。'.slice(0, 12) })),
       tools: { src: async () => ({ chunks: [{ body: longBody }] }) } as never,
       io: nodeFileIO(),
@@ -565,6 +573,8 @@ section('8. sanity 的比对基准不是文件路径')
   } as unknown as LoadedScenario
 
   const runner = new Runner({
+    // ★ 2026-12-10：门禁收紧后必须显式给出确认通道（本测试验的不是权限）
+    confirm: async () => '允许',
     llm: okLLM(JSON.stringify({ 正文: body })),
     tools: { read_file: async () => body } as never,
     io: nodeFileIO(),

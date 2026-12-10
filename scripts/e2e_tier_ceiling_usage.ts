@@ -218,6 +218,8 @@ const SECRET = '张三-13800138000-阿里终面-offer'
   const scenario = await loadTempScenario(dir)
 
   const runner = new Runner({
+    // ★ 2026-12-10：门禁收紧后必须显式给出确认通道（本测试验的不是权限）
+    confirm: async () => '允许',
     llm: {
       async chat() {
         return {
@@ -327,6 +329,8 @@ async function fakeInvoke(cmd: string, args?: Record<string, unknown>): Promise<
   } as unknown as LLMClient
 
   const runner = new Runner({
+    // ★ 2026-12-10：门禁收紧后必须显式给出确认通道（本测试验的不是权限）
+    confirm: async () => '允许',
     llm,
     tools: [],
     io: fakeIO,
@@ -418,6 +422,8 @@ section('④ 失败路径也上报')
   const scenario = await loadTempScenario(dir)
 
   const runner = new Runner({
+    // ★ 2026-12-10：门禁收紧后必须显式给出确认通道（本测试验的不是权限）
+    confirm: async () => '允许',
     llm: {
       async chat() {
         // ★ 恒定返回不合法的 JSON → 校验必然失败

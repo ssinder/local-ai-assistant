@@ -359,6 +359,8 @@ section('4. Runner：minModelTier 真的被接线')
 
   // ★★★ 档位不足 + strict → 应当在流程开始前就阻断
   const strictRunner = new Runner({
+    // ★ 2026-12-10：门禁收紧后必须显式给出确认通道（本测试验的不是权限）
+    confirm: async () => '允许',
     llm: spendingLLM({ content: JSON.stringify({ 结论: 'ok' }) }) as unknown as LLMClient,
     tools: {},
     io: fakeIO,
@@ -379,6 +381,8 @@ section('4. Runner：minModelTier 真的被接线')
 
   // ★★★ 档位不足但非 strict → 警告并继续
   const warnRunner = new Runner({
+    // ★ 2026-12-10：门禁收紧后必须显式给出确认通道（本测试验的不是权限）
+    confirm: async () => '允许',
     llm: spendingLLM({ content: JSON.stringify({ 结论: 'ok' }) }) as unknown as LLMClient,
     tools: {},
     io: fakeIO,
@@ -395,6 +399,8 @@ section('4. Runner：minModelTier 真的被接线')
 
   // ★★★ 档位够 → 不该有 warning
   const okRunner = new Runner({
+    // ★ 2026-12-10：门禁收紧后必须显式给出确认通道（本测试验的不是权限）
+    confirm: async () => '允许',
     llm: spendingLLM({ content: JSON.stringify({ 结论: 'ok' }) }) as unknown as LLMClient,
     tools: {},
     io: fakeIO,
@@ -439,6 +445,8 @@ section('5. 降级交付：预算类失败交付已完成的部分')
   }
 
   const runner = new Runner({
+    // ★ 2026-12-10：门禁收紧后必须显式给出确认通道（本测试验的不是权限）
+    confirm: async () => '允许',
     llm: spendingLLM({
       perCall: { prompt: 500, completion: 500 },
       content: JSON.stringify({ 结论: 'ok' }),
@@ -503,6 +511,8 @@ section('6. 对照组：非预算类失败绝不降级')
 
   // ★ 模型恒定失败（配置类错误）→ 必须是硬失败，不降级
   const runner = new Runner({
+    // ★ 2026-12-10：门禁收紧后必须显式给出确认通道（本测试验的不是权限）
+    confirm: async () => '允许',
     llm: failingLLM('HTTP 500 Internal Server Error') as unknown as LLMClient,
     tools,
     io: fakeIO,
@@ -542,6 +552,8 @@ section('7. 预算错误码不再被压成 STEP_EXCEPTION')
   //   → 第 4 次应被 BUDGET_REPEAT_CALL 拦下
   //   → 错误码必须**原样保留**，不能变成 STEP_EXCEPTION
   const runner = new Runner({
+    // ★ 2026-12-10：门禁收紧后必须显式给出确认通道（本测试验的不是权限）
+    confirm: async () => '允许',
     llm: spendingLLM({ content: JSON.stringify({ 结论: 'ok' }) }) as unknown as LLMClient,
     tools,
     io: fakeIO,

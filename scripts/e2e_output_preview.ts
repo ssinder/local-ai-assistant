@@ -49,7 +49,7 @@ const SCENARIOS_ROOT = resolve(import.meta.dirname, '../app/scenarios')
 //   报出来的错是「模型产生了思考内容」，与真实原因毫无关联，极难排查。
 const PORT = Number(process.env.E2E_PORT ?? 8399)
 const BASE_URL = `http://127.0.0.1:${PORT}`
-const API_KEY = 'testkey123'
+const API_KEY = process.env.E2E_API_KEY ?? 'testkey123'
 
 let passed = 0
 let failed = 0
@@ -104,6 +104,8 @@ const scenario = await loadScenario('paper-polish', {
 })
 
 const runner = new Runner({
+    // ★ 2026-12-10：门禁收紧后必须显式给出确认通道（本测试验的不是权限）
+    confirm: async () => '允许',
   llm: new LLMClient({
     baseUrl: BASE_URL,
     apiKey: API_KEY,

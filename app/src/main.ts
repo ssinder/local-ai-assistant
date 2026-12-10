@@ -54,6 +54,14 @@ import {
   REGISTRY_INDEX_URL,
   type RegistryEntry,
 } from './orchestrator/registry.ts'
+// ★★★ 场景加载失败必须可见（2026-12-10）：真机实测 9/10 个功能静默消失
+import {
+  buildLoadFailureView,
+  buildLoadFailureReport,
+  type ScenarioLoadFailure,
+} from './ui/scenario-load-view.ts'
+// ★★★ 确认弹窗（2026-12-10）：真机实测 window.confirm 在 WKWebView 里永久悬空
+import { askInApp } from './ui/confirm-dialog.ts'
 // ★★★ i18n（2026-12-09）：文案与代码分离，中英双语
 import { t, initLocale, setLocale, getLocale, availableLocales } from './ui/i18n.ts'
 // ★★★ 场景选择器收纳（2026-12-09）：「确定了没有」是产品判断，纯函数
@@ -1896,15 +1904,22 @@ async function initScenarioController(): Promise<void> {
     const source = createTauriScenarioSource(bundledScenarios, bundledScenarioCode)
     const ids = await listScenarios({ source, scenariosRoot: '' })
     const manifests: ScenarioManifest[] = []
+    // ★★★ 2026-12-10：失败必须**收集起来给用户看**，不能只 console.warn ★★★
+    //   真机实测：9/10 个场景加载失败却只写进控制台 → 用户以为「功能不存在」，
+    //   意图路由也连带失效（说「帮我改简历」被判成无匹配）。
+    const failures: ScenarioLoadFailure[] = []
     for (const id of ids) {
       try {
         const loaded = await loadScenario(id, { source, scenariosRoot: '' })
         manifests.push(loaded.manifest)
       } catch (e) {
-        // ★ 单个场景加载失败**不阻塞其他场景**
+        // ★ 单个场景加载失败**不阻塞其他场景**，但**必须让用户看见**
+        const message = (e as Error)?.message ?? String(e)
         console.warn(`场景「${id}」加载失败：`, e)
+        failures.push({ id, message })
       }
     }
+    renderScenarioLoadFailures(failures)
 
     if (manifests.length === 0) {
       showMessage('没有找到可用的场景包 —— 请重新安装应用。', 'error')
@@ -2426,6 +2441,54 @@ function renderGeneralResult(res: RunResult): string {
   </div>`
 }
 
+// ── 场景加载失败面板（2026-12-10）──────────────────────────
+
+/** 当前收集到的加载失败（供「复制诊断」用） */
+let lastLoadFailures: ScenarioLoadFailure[] = []
+
+/** ★ 把加载失败渲染成用户看得见的面板（不是 console.warn） */
+function renderScenarioLoadFailures(failures: ScenarioLoadFailure[]): void {
+  lastLoadFailures = failures
+  const box = document.querySelector<HTMLElement>('#scenario-load-errors')
+  if (!box) return
+  const v = buildLoadFailureView(failures)
+  if (!v.visible) {
+    box.innerHTML = ''
+    box.style.display = 'none'
+    return
+  }
+  const rows = v.rows
+    .map(
+      (r) =>
+        `<div class="load-error-row"><b>${esc(r.id)}</b><pre class="load-error-msg">${esc(r.message)}</pre></div>`,
+    )
+    .join('')
+  box.innerHTML =
+    `<div class="load-error-title">${esc(v.title)}</div>` +
+    `<div class="load-error-hint">${esc(v.hint)}</div>` +
+    rows +
+    `<button type="button" id="btn-copy-load-errors" class="link-btn">复制诊断信息</button>`
+  box.style.display = ''
+
+  box.querySelector<HTMLButtonElement>('#btn-copy-load-errors')?.addEventListener('click', () => {
+    const text = buildLoadFailureReport(lastLoadFailures)
+    // ★ WKWebView 里 navigator.clipboard 可能不可用 → 用 textarea 兜底
+    try {
+      const ta = document.createElement('textarea')
+      ta.value = text
+      ta.style.position = 'fixed'
+      ta.style.opacity = '0'
+      document.body.appendChild(ta)
+      ta.select()
+      document.execCommand('copy')
+      ta.remove()
+      showMessage('诊断信息已复制到剪贴板。', 'ok')
+    } catch {
+      showMessage('复制失败 —— 请手动选中上面的文字。', 'warn')
+    }
+  })
+}
+
 // ── 丢文件入口（2026-12-09）────────────────────────────────
 
 /**
@@ -2856,16 +2919,20 @@ async function runCurrentScenario(
 /**
  * ★★ 用户确认回调 —— 写文件等需要用户点头的操作
  *
- * ★ 用原生 `confirm` 而不是自绘弹窗：
- *   - Tauri WebView 里 `window.confirm` 是可用的
- *   - 自绘弹窗要多写一套焦点管理、Esc 关闭、层级处理
- *   - ★★★ 而这个确认出现在**流程中间**（写文件那一刻），
- *         用户此刻正在等结果，一个系统级弹窗反而更清楚
+ * ★★★ 2026-12-10 真机实测推翻了一个从未被测试的假设 ★★★
+ *
+ *   原实现用 `window.confirm`，注释写着「Tauri WebView 里 window.confirm 是可用的」。
+ *   **实测（macOS / WKWebView）：它既不弹框也不返回，Promise 永远悬空** ——
+ *   于是所有「最后一步要存文件」的场景**永久转圈**：没超时、没报错、没取消按钮。
+ *
+ *   ★ 而 CI 全绿：e2e 注入的是**桩**（`confirm: async () => '允许'`），
+ *     **产品自己的确认实现一行都没被执行过**。
+ *
+ *   → 改用自绘弹窗（`ui/confirm-dialog.ts`）：可点、可 Esc 取消、**有超时兜底**，
+ *     焦点默认落在「拒绝」（误触回车不会直接放行写文件）。
  */
 async function askUserConfirm(question: string, options: string[]): Promise<string> {
-  const allowed = options.length > 0 ? options : ['允许', '拒绝']
-  const ans = window.confirm(`${question}\n\n（${allowed.join(' / ')}）`)
-  return ans ? (allowed[0] ?? '允许') : (allowed[1] ?? '拒绝')
+  return askInApp(question, options)
 }
 
 /**

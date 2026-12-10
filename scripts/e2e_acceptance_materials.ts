@@ -169,6 +169,8 @@ async function testContractChain(): Promise<void> {
   const llm = new LLMClient({ baseUrl: BASE_URL, apiKey: API_KEY, modelTier: 'medium' })
   const events: RunnerEvent[] = []
   const runner = new Runner({
+    // ★ 2026-12-10：门禁收紧后必须显式给出确认通道（本测试验的不是权限）
+    confirm: async () => '允许',
     llm,
     tools: BUILTIN_TOOLS,
     io: nodeFileIO(),
@@ -281,6 +283,8 @@ async function testResumeChain(): Promise<void> {
   const llm = new LLMClient({ baseUrl: BASE_URL, apiKey: API_KEY, modelTier: 'medium' })
   const events: RunnerEvent[] = []
   const runner = new Runner({
+    // ★ 2026-12-10：门禁收紧后必须显式给出确认通道（本测试验的不是权限）
+    confirm: async () => '允许',
     llm,
     tools: BUILTIN_TOOLS,
     io: nodeFileIO(),
@@ -417,6 +421,8 @@ async function testPaperChain(): Promise<void> {
   const llm = new LLMClient({ baseUrl: BASE_URL, apiKey: API_KEY, modelTier: 'medium' })
   const events: RunnerEvent[] = []
   const runner = new Runner({
+    // ★ 2026-12-10：门禁收紧后必须显式给出确认通道（本测试验的不是权限）
+    confirm: async () => '允许',
     llm,
     tools: BUILTIN_TOOLS,
     io: nodeFileIO(),

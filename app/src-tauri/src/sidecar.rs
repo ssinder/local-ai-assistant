@@ -192,6 +192,27 @@ pub struct SidecarManager {
     }
 
 
+/// ★ 健康检查超时（2026-12-10 真机实测后放宽：60 秒 → 180 秒）
+///
+/// ★ 为什么 60 秒不够：真机实测「同时跑两个 4B 模型」时，
+///   加载到 28 秒还在 Loading model，60 秒就被健康检查超时**杀掉**。
+///   而内存紧张时加载本来就会更慢 —— 那是**正常**的，不是失败。
+pub const HEALTH_TIMEOUT_SECS: u64 = 180;
+
+/// ★ 在首选端口被占用时，往后找一个空闲端口（最多试 20 个）
+///
+/// ★★★ 2026-12-10 真机实测：用户自己开着 Ollama / LM Studio 时，
+///   固定端口被占 → App **100% 起不来**，只报「端口已被占用」。
+///   而换端口对用户完全无感（端点由 Rust 返回，前端按返回的端口连）。
+pub fn pick_available_port(preferred: u16) -> Option<u16> {
+    if port_available(preferred) {
+        return Some(preferred);
+    }
+    (1..=20u16)
+        .map(|d| preferred.saturating_add(d))
+        .find(|p| port_available(*p))
+}
+
 impl SidecarManager {
     pub fn new() -> Self {
         Self {
@@ -336,12 +357,29 @@ pub async fn start(
 
     emit_progress(progress, "preparing", "正在检查运行环境…", 0);
 
-    // 端口检查
-    if !port_available(cfg.port) {
-        let msg = format!("端口 {} 已被占用，请释放后重试", cfg.port);
-        self.set_error("PORT_CONFLICT", &msg);
-        emit_progress(progress, "failed", &msg, 0);
-        return Err(msg);
+    // ★ 端口：被占就自动换一个（不再直接失败）
+    let mut cfg = cfg;
+    match pick_available_port(cfg.port) {
+        Some(port) => {
+            if port != cfg.port {
+                emit_progress(
+                    progress,
+                    "preparing",
+                    &format!("端口 {} 已被占用（可能你开着 Ollama / LM Studio），改用 {}", cfg.port, port),
+                    0,
+                );
+                cfg.port = port;
+            }
+        }
+        None => {
+            let msg = format!(
+                "端口 {} 及后续 20 个都被占用，请关掉占用端口的程序（常见的是 Ollama / LM Studio）后重试",
+                cfg.port
+            );
+            self.set_error("PORT_CONFLICT", &msg);
+            emit_progress(progress, "failed", &msg, 0);
+            return Err(msg);
+        }
     }
 
     let binary = Self::resolve_binary(app)?;
@@ -383,27 +421,35 @@ pub async fn start(
         emit_progress(progress, "loading", "正在把模型加载进内存，第一次会慢一些…", 0);
 
         // 等待健康检查通过 —— 每过一秒推一次已等待时间
-        let ok = wait_healthy(cfg.port, std::time::Duration::from_secs(60), progress).await;
+        let ok = wait_healthy(
+            cfg.port,
+            std::time::Duration::from_secs(HEALTH_TIMEOUT_SECS),
+            progress,
+        )
+        .await;
         if !ok {
             // ★ 进程已经退出 → 直接给出退出码与 stderr 尾部，而不是笼统的「超时」
             let (exit_hint, stderr_tail) = self.diagnose_exit().await;
+            // ★★★ 2026-12-10：超时后我们会**自己停掉**这个进程 ★★★
+            //   原来的文案写「进程仍在运行（健康检查未通过）」——
+            //   而进程恰恰是 App 自己杀的，验证人因此被误导。
             self.stop().await;
             let code = classify_start_error(&stderr_tail);
             let hint = error_hint(code);
             let msg = format!(
-                "{}\n退出码：{}\n{}",
+                "{}\n{}",
                 hint,
-                exit_hint
-                    .map(|c| c.to_string())
-                    .unwrap_or_else(|| "进程仍在运行（健康检查未通过）".to_string()),
-                if stderr_tail.is_empty() {
-                    "（无 stderr 输出）".to_string()
-                } else {
-                    stderr_tail
+                match exit_hint {
+                    Some(c) => format!("引擎自己退出了（退出码 {c}）\n{stderr_tail}"),
+                    None => format!(
+                        "启动超过 {HEALTH_TIMEOUT_SECS} 秒仍未就绪，**已停止本次启动**（不是你的其它程序在跑）。\n\
+                         常见原因：内存不够（同时开着别的模型）、磁盘慢、模型太大。\n\
+                         → 关掉其它占内存的程序再试，或换一个更小的模型。\n{stderr_tail}"
+                    ),
                 }
             );
             self.set_error(code, &msg);
-            emit_progress(progress, "failed", &msg, 60);
+            emit_progress(progress, "failed", &msg, HEALTH_TIMEOUT_SECS);
             return Err(msg);
         }
 
@@ -1067,6 +1113,32 @@ mod tests {
     }
 
     /// ★★ Vulkan 产物（Windows 核显）必须被认出来
+    #[test]
+    fn pick_available_port_skips_occupied_one() {
+        // ★ 占住一个端口，断言会往后找而不是直接失败
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let taken = listener.local_addr().unwrap().port();
+        let picked = pick_available_port(taken).expect("应能找到后续空闲端口");
+        assert_ne!(picked, taken, "被占的端口不能被选中");
+        assert!(picked > taken && picked <= taken.saturating_add(20));
+    }
+
+    #[test]
+    fn pick_available_port_prefers_the_requested_one() {
+        // ★ 先找一个空闲端口，然后断言「首选可用时原样返回」
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let free = probe.local_addr().unwrap().port();
+        drop(probe);
+        assert_eq!(pick_available_port(free), Some(free));
+    }
+
+    #[test]
+    fn health_timeout_is_generous_but_finite() {
+        // ★ 60 秒是真机实测不够的（两个 4B 同时跑，28 秒还在 Loading）
+        assert!(HEALTH_TIMEOUT_SECS >= 120, "超时不能太短");
+        assert!(HEALTH_TIMEOUT_SECS <= 600, "超时也不能无限");
+    }
+
     #[test]
     fn detects_vulkan_backend() {
         let exe = write_fake_version_exe(

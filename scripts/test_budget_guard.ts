@@ -485,6 +485,8 @@ steps:
   const record = { calls: 0 }
   // 每个调用消耗 400 token，预算 900 → 第 3 次调用前就超了
   const runner = new Runner({
+    // ★ 2026-12-10：门禁收紧后必须显式给出确认通道（本测试验的不是权限）
+    confirm: async () => '允许',
     llm: spendingLLM({
       perCall: { prompt: 300, completion: 100 },
       content: '{"ok":true}',
@@ -554,6 +556,8 @@ steps:
   }
 
   const runner = new Runner({
+    // ★ 2026-12-10：门禁收紧后必须显式给出确认通道（本测试验的不是权限）
+    confirm: async () => '允许',
     llm: countingFailingLLM,
     tools: {},
     io: fakeIO,
@@ -628,6 +632,8 @@ steps:
   // ★ 记录退避时长
   const sleeps: number[] = []
   const runner = new Runner({
+    // ★ 2026-12-10：门禁收紧后必须显式给出确认通道（本测试验的不是权限）
+    confirm: async () => '允许',
     llm: flakyLLM,
     tools: {},
     io: fakeIO,
@@ -685,6 +691,8 @@ steps:
   const scenario = await loadTempScenario(dir)
 
   const runner = new Runner({
+    // ★ 2026-12-10：门禁收紧后必须显式给出确认通道（本测试验的不是权限）
+    confirm: async () => '允许',
     llm: spendingLLM({ perCall: { prompt: 30, completion: 20 }, content: '{"ok":true}' }),
     tools: {},
     io: fakeIO,
@@ -720,6 +728,8 @@ section('10. 真实场景包：预算与用量指标')
   )
 
   const runner = new Runner({
+    // ★ 2026-12-10：门禁收紧后必须显式给出确认通道（本测试验的不是权限）
+    confirm: async () => '允许',
     // ★★★ 假 LLM 必须按**当前步骤的 schema** 返回合规内容 ——
     //   否则守卫层会正常拦下（这本身说明校验在工作，
     //   但本节要验的是「预算机制不误停」，不该被 schema 拦）。

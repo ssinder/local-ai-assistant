@@ -132,6 +132,8 @@ section('§1 产出物回传')
   })
 
   const runner = new Runner({
+    // ★ 2026-12-10：门禁收紧后必须显式给出确认通道（本测试验的不是权限）
+    confirm: async () => '允许',
     llm,
     tools: BUILTIN_TOOLS,
     io: nodeFileIO(),
@@ -218,6 +220,8 @@ section('§1.5 显式点名才回传')
 
   // ★ 不传 exposeOutputs —— 调用方没点名，就一个都不该回传
   const runner = new Runner({
+    // ★ 2026-12-10：门禁收紧后必须显式给出确认通道（本测试验的不是权限）
+    confirm: async () => '允许',
     llm,
     tools: BUILTIN_TOOLS,
     io: nodeFileIO(),
@@ -238,6 +242,8 @@ section('§1.5 显式点名才回传')
 
   // ★ 只点名一个 → 只回传那一个
   const runner2 = new Runner({
+    // ★ 2026-12-10：门禁收紧后必须显式给出确认通道（本测试验的不是权限）
+    confirm: async () => '允许',
     llm,
     tools: BUILTIN_TOOLS,
     io: nodeFileIO(),
@@ -296,6 +302,8 @@ section('§2 降级路径')
   })
 
   const runner = new Runner({
+    // ★ 2026-12-10：门禁收紧后必须显式给出确认通道（本测试验的不是权限）
+    confirm: async () => '允许',
     llm,
     tools: BUILTIN_TOOLS,
     io: nodeFileIO(),
@@ -348,6 +356,8 @@ section('§3 隐私红线')
   })
 
   const runner = new Runner({
+    // ★ 2026-12-10：门禁收紧后必须显式给出确认通道（本测试验的不是权限）
+    confirm: async () => '允许',
     llm,
     tools: BUILTIN_TOOLS,
     io: nodeFileIO(),

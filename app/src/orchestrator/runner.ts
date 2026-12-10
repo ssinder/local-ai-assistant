@@ -173,6 +173,17 @@ export interface RunnerOptions {
   /** 权限 */
   grantedPaths?: string[]
   confirm?: (question: string, options: string[]) => Promise<string>
+  /**
+   * ★★★ 2026-12-10：没有确认回调时，**默认拒绝**需要权限的步骤 ★★★
+   *
+   * ★ 为什么加这个开关（而不是直接「没回调就放行」）：
+   *   原实现是 `if (step.requiresPermission && this.opts.confirm)` ——
+   *   **没有确认回调时直接跳过门禁**。这意味着：谁忘了传 confirm，
+   *   写文件就**静默发生**，用户完全不知情。
+   *   → 真机测试同时暴露了另一面：产品传了 confirm，但它在 WKWebView 里永久悬空。
+   *   → 两件事一起修：**没有确认通道就明确失败**，测试要放行必须**显式**声明。
+   */
+  allowUnconfirmedPermission?: boolean
   onProgress?: (msg: string, detail?: string) => void
   /** 单个 LLM 步骤的最大重试次数 */
   maxRetries?: number
@@ -1803,20 +1814,33 @@ export class Runner {
     }
 
     // 权限门禁
-    if (step.requiresPermission && this.opts.confirm) {
-      const q = `步骤「${step.id}」需要${step.permission === 'write' ? '写入' : '访问'}：${
-        String(step.args?.path ?? '（未指定路径）')
-      }`
-      const ans = await this.opts.confirm(q, ['允许', '拒绝'])
-      if (ans !== '允许') {
-        // ★★★★ 第四十轮：产出 `CANCELLED` 错误码
-        //   「用户拒绝了」与「步骤执行失败」是**完全不同**的事 ——
-        //   前者用户知道是自己点的，后者用户会以为是软件坏了。
-        const err = new Error(`用户拒绝了步骤「${step.id}」的权限请求`) as Error & {
-          errorCode?: string
+    if (step.requiresPermission) {
+      const what = step.permission === 'write' ? '写入' : '访问'
+      const target = String(step.args?.path ?? '（未指定路径）')
+
+      if (!this.opts.confirm) {
+        // ★★★ 没有确认通道 → 明确失败，绝不静默放行 ★★★
+        if (!this.opts.allowUnconfirmedPermission) {
+          const err = new Error(
+            `步骤「${step.id}」需要${what}权限：${target}\n` +
+              `  → 但当前没有确认通道，已拒绝执行（不会替你决定）`,
+          ) as Error & { errorCode?: string }
+          err.errorCode = 'PERMISSION_CONFIRM_UNAVAILABLE'
+          throw err
         }
-        err.errorCode = 'CANCELLED'
-        throw err
+      } else {
+        const q = `步骤「${step.id}」需要${what}：${target}`
+        const ans = await this.opts.confirm(q, ['允许', '拒绝'])
+        if (ans !== '允许') {
+          // ★★★★ 第四十轮：产出 `CANCELLED` 错误码
+          //   「用户拒绝了」与「步骤执行失败」是**完全不同**的事 ——
+          //   前者用户知道是自己点的，后者用户会以为是软件坏了。
+          const err = new Error(`用户拒绝了步骤「${step.id}」的权限请求`) as Error & {
+            errorCode?: string
+          }
+          err.errorCode = 'CANCELLED'
+          throw err
+        }
       }
     }
     // 模板渲染

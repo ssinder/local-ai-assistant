@@ -51,7 +51,7 @@ const SCENARIOS_ROOT = resolve(import.meta.dirname, '../app/scenarios')
 //   理由同 e2e_output_preview.ts：硬编码会让「换端口」时静默打到别的引擎。
 const PORT = Number(process.env.E2E_PORT ?? 8399)
 const BASE_URL = `http://127.0.0.1:${PORT}`
-const API_KEY = 'testkey123'
+const API_KEY = process.env.E2E_API_KEY ?? 'testkey123'
 
 let passed = 0
 let failed = 0
@@ -161,6 +161,8 @@ async function runAndReport(
   })
 
   const runner = new Runner({
+    // ★ 2026-12-10：门禁收紧后必须显式给出确认通道（本测试验的不是权限）
+    confirm: async () => '允许',
     llm: new LLMClient({
       baseUrl: BASE_URL,
       apiKey: API_KEY,

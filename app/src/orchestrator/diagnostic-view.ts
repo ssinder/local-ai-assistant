@@ -61,6 +61,8 @@ const ERROR_LABELS: Record<string, string> = {
   AUDIT_FAILED: '结果没通过一致性检查',
   LLM_ERROR: '模型调用出错',
   CANCELLED: '已取消',
+  // ★ 2026-12-10：没有确认通道时明确拒绝（不静默放行写文件）
+  PERMISSION_CONFIRM_UNAVAILABLE: '这一步需要你确认，但没有确认通道，已停下',
   TIMEOUT: '等太久，超时了',
   OTHER: '运行出错',
 }
@@ -226,6 +228,10 @@ const FAILURE_ACTIONS: Record<string, { title: string; action: string }> = {
   CANCELLED: {
     title: '这次运行被取消了',
     action: '重新点一次开始即可。',
+  },
+  PERMISSION_CONFIRM_UNAVAILABLE: {
+    title: '这一步要写文件，但没有确认通道，所以停下了',
+    action: '这是应用的问题（不是你的操作）。请把这条信息发给我们；重新打开应用再试一次通常可以恢复。',
   },
 }
 

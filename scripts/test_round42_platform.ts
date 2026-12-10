@@ -369,6 +369,8 @@ section('5. 演示场景自带工具能加载并执行')
     },
   }
   const runner = new Runner({
+    // ★ 2026-12-10：门禁收紧后必须显式给出确认通道（本测试验的不是权限）
+    confirm: async () => '允许',
     llm: llm as never,
     tools: mergeTools({}, scenario.tools ?? {}, (n) => scenario.toolScopes?.[n] ?? 'network') as never,
     io: nodeFileIO(),

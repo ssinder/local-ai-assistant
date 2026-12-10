@@ -451,7 +451,8 @@ impl McpServer {
             }
             let name = entry.file_name().to_string_lossy().to_string();
             let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
-            let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            // ★ 2026-12-10：必须跟随符号链接（DirEntry::metadata 不跟随 → 51 B 的假大小）
+            let size = std::fs::metadata(entry.path()).map(|m| m.len()).unwrap_or(0);
             lines.push(if is_dir {
                 format!("[目录] {name}")
             } else {

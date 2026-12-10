@@ -43,7 +43,7 @@ const check = asserter.check
 
 const PORT = process.env['E2E_PORT'] ?? '8399'
 const BASE_URL = `http://127.0.0.1:${PORT}`
-const API_KEY = 'testkey123'
+const API_KEY = process.env.E2E_API_KEY ?? 'testkey123'
 
 /** ★ 工具清单（与产品桥接层一致的两个平台工具） */
 const SPECS = [

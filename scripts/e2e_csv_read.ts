@@ -311,6 +311,8 @@ async function main(): Promise<void> {
   section('§7 Runner 全链路')
   {
     const runner = new Runner({
+    // ★ 2026-12-10：门禁收紧后必须显式给出确认通道（本测试验的不是权限）
+    confirm: async () => '允许',
       llm: new LLMClient({ baseUrl: BASE_URL, apiKey: API_KEY }),
       tools: BUILTIN_TOOLS as never,
       io: nodeFileIO(),

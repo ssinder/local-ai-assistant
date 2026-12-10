@@ -960,8 +960,17 @@ check(
     sidecarRs.includes('正在把模型加载进内存') &&
     sidecarRs.includes('emit_progress(progress, "ready"') &&
     sidecarRs.includes('emit_progress(progress, "failed"') &&
-    sidecarRs.includes('wait_healthy(cfg.port, std::time::Duration::from_secs(60), progress)'),
+    // ★ 2026-12-10：判据锁定**常量**而不是字面量 `from_secs(60)` ——
+    //   真机实测 60 秒不够（两个 4B 同时跑，28 秒还在 Loading），
+    //   写死数字会让「改超时」直接撞红判据，而判据本意只是「真的在轮询健康检查」。
+    /wait_healthy\([\s\S]{0,200}HEALTH_TIMEOUT_SECS[\s\S]{0,120}progress/.test(sidecarRs),
   '用户点「开始使用」后仍会干等十几秒，以为卡死',
+)
+check(
+  '★★ 健康检查超时是常量且够宽（真机实测 60 秒不够）',
+  /pub const HEALTH_TIMEOUT_SECS: u64 = (\d+);/.test(sidecarRs) &&
+    Number(/pub const HEALTH_TIMEOUT_SECS: u64 = (\d+);/.exec(sidecarRs)?.[1] ?? '0') >= 120,
+  '超时写死或太短 → 大模型在慢机器上会被误杀',
 )
 check(
   '★★ 前端消费引擎进度（Channel + 不编百分比）',

@@ -451,6 +451,8 @@ function makeScenario(steps: any[]): any {
 
   const llm = fakeLLM((user) => JSON.stringify(`收到:${user.replace('值是 ', '')}`))
   const runner = new Runner({
+    // ★ 2026-12-10：门禁收紧后必须显式给出确认通道（本测试验的不是权限）
+    confirm: async () => '允许',
     llm,
     tools,
     io: { read: async () => '', write: async () => {}, size: async () => -1 },
@@ -519,6 +521,8 @@ function makeScenario(steps: any[]): any {
 
   const llm = fakeLLM(() => JSON.stringify('ok'))
   const runner = new Runner({
+    // ★ 2026-12-10：门禁收紧后必须显式给出确认通道（本测试验的不是权限）
+    confirm: async () => '允许',
     llm,
     tools,
     io: { read: async () => '', write: async () => {}, size: async () => -1 },
@@ -573,6 +577,8 @@ function makeScenario(steps: any[]): any {
   // ★ 模型返回一个**长度差很多**的内容 → 必须被守恒护栏拦下
   const llm = fakeLLM(() => JSON.stringify('短'))
   const runner = new Runner({
+    // ★ 2026-12-10：门禁收紧后必须显式给出确认通道（本测试验的不是权限）
+    confirm: async () => '允许',
     llm,
     tools,
     io: { read: async () => '', write: async () => {}, size: async () => -1 },
@@ -631,6 +637,8 @@ function makeScenario(steps: any[]): any {
   // ★ 模型返回一个**长度相近**的内容 → 必须通过
   const llm = fakeLLM(() => JSON.stringify('这是一段长度相近的润色后内容，测试守恒。'))
   const runner = new Runner({
+    // ★ 2026-12-10：门禁收紧后必须显式给出确认通道（本测试验的不是权限）
+    confirm: async () => '允许',
     llm,
     tools,
     io: { read: async () => '', write: async () => {}, size: async () => -1 },
@@ -682,6 +690,8 @@ function makeScenario(steps: any[]): any {
 
   const llm = fakeLLM(() => JSON.stringify('ok'))
   const runner = new Runner({
+    // ★ 2026-12-10：门禁收紧后必须显式给出确认通道（本测试验的不是权限）
+    confirm: async () => '允许',
     llm,
     tools,
     io: { read: async () => '', write: async () => {}, size: async () => -1 },
@@ -735,6 +745,8 @@ function makeScenario(steps: any[]): any {
 
   const llm = fakeLLM(() => JSON.stringify('ok'))
   const runner = new Runner({
+    // ★ 2026-12-10：门禁收紧后必须显式给出确认通道（本测试验的不是权限）
+    confirm: async () => '允许',
     llm,
     tools,
     io: { read: async () => '', write: async () => {}, size: async () => -1 },
@@ -805,6 +817,8 @@ function makeScenario(steps: any[]): any {
   } as unknown as LLMClient
 
   const runner = new Runner({
+    // ★ 2026-12-10：门禁收紧后必须显式给出确认通道（本测试验的不是权限）
+    confirm: async () => '允许',
     llm,
     tools,
     io: { read: async () => '', write: async () => {}, size: async () => -1 },

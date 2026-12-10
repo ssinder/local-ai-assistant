@@ -439,7 +439,11 @@ pub fn list_models(dir: String) -> Result<Vec<ModelFile>, String> {
         if path.extension().and_then(|s| s.to_str()) != Some("gguf") {
             continue;
         }
-        let size = e.metadata().map(|m| m.len()).unwrap_or(0);
+        // ★★★ 2026-12-10 真机实测：`DirEntry::metadata()` **不跟随符号链接** ★★★
+        //   拿到的是 symlink 本身的长度（macOS 上典型 51 字节），
+        //   于是 2.7GB 的模型在界面上显示成「51 B」，排序与档位推断也跟着错。
+        //   → 必须用 `std::fs::metadata`（跟随链接）拿**真实**大小。
+        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
 
         // ★ 运行时内存需求与适配状态
@@ -1504,6 +1508,8 @@ const USAGE_ERROR_CODE_WHITELIST: &[&str] = &[
     "BUDGET_TOOL_CAP_EXCEEDED",
     "BUDGET_REPEAT_CALL",
     "BUDGET_CONFIG_INVALID",
+    // ★ 2026-12-10：没有确认通道时拒绝执行（与 error-codes.json 同步）
+    "PERMISSION_CONFIRM_UNAVAILABLE",
     "VALIDATION_FAILED",
     "CONFIG_FAILED",
     "PREFLIGHT_FAILED",

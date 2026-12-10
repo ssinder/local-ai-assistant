@@ -127,6 +127,8 @@ section('2. ★★★ 判决性实验：护栏下沉为场景声明')
       }),
     }
     const runner = new Runner({
+    // ★ 2026-12-10：门禁收紧后必须显式给出确认通道（本测试验的不是权限）
+    confirm: async () => '允许',
       llm: shortLLM as never,
       tools: mergeTools(
         BUILTIN_TOOLS,
@@ -212,6 +214,8 @@ section('3. 翻译场景的业务规则（数字不能丢）')
   }
 
   const runner = new Runner({
+    // ★ 2026-12-10：门禁收紧后必须显式给出确认通道（本测试验的不是权限）
+    confirm: async () => '允许',
     llm: dropNumbersLLM as never,
     tools: mergeTools(BUILTIN_TOOLS, scenario.tools ?? {}, (n) => scenario.toolScopes?.[n] ?? 'network') as never,
     io: nodeFileIO(),

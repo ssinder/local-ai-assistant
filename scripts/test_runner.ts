@@ -633,6 +633,12 @@ section('场景 10：真实 resume-rewrite 场景包 + 真实文件工具端到�
     },
   }
 
+  // ★★★ 2026-12-10：写文件步骤**必须**有确认通道 ★★★
+  //   原来这个测试不传 confirm → runner 静默放行写文件（门禁被短路），
+  //   于是「产品里的确认实现」从未被任何测试执行过 ——
+  //   真机上 window.confirm 永久悬空，CI 却全绿。
+  //   → 现在显式传 confirm，并**断言它真的被问到了**。
+  const confirmCalls: string[] = []
   const runner = new Runner({
     llm: llm as never,
     tools: BUILTIN_TOOLS,
@@ -641,12 +647,18 @@ section('场景 10：真实 resume-rewrite 场景包 + 真实文件工具端到�
     output: { path: outPath },
     grantedPaths: [tmpDir],
     maxRetries: 1,
+    confirm: async (q) => {
+      confirmCalls.push(q)
+      return '允许'
+    },
   })
 
   const events: string[] = []
   const res = await runner.run(realScenario, (e) => events.push(`${e.type}:${e.stepId ?? ''}`))
 
   check('整体成功', res.ok, res.error?.message ?? '')
+  check('★ 写文件步骤向用户请求了确认（门禁没有被短路）',
+    confirmCalls.some((q) => q.includes('写入')), confirmCalls.join(' | '))
   check('4 个步骤都执行了', res.steps.length === 4, String(res.steps.length))
   check('步骤顺序正确',
     res.steps.map((s) => s.stepId).join(',') === 'read_resume,extract_profile,rewrite,export',

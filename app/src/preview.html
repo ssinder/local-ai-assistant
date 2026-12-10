@@ -149,6 +149,18 @@
     .picker-details[open] > summary { margin-bottom: 8px; }
     .picker-install { margin: 10px 0 0; font-size: 12px; color: var(--text-2); }
     .installed-list { margin-top: 8px; }
+    .load-errors {
+      margin-bottom: 14px; padding: 12px 14px; border-radius: 10px;
+      background: var(--err-soft); border: 1px solid var(--err);
+    }
+    .load-error-title { font-size: 14px; font-weight: 600; color: var(--err); }
+    .load-error-hint { margin-top: 4px; font-size: 12.5px; color: var(--text-2); line-height: 1.6; }
+    .load-error-row { margin-top: 8px; }
+    .load-error-msg {
+      margin: 4px 0 0; padding: 8px 10px; border-radius: 6px; background: #fff;
+      font-size: 12px; white-space: pre-wrap; word-break: break-all; color: var(--text);
+      max-height: 160px; overflow: auto;
+    }
     .registry-list { margin-top: 8px; }
     .registry-empty { font-size: 12.5px; color: var(--text-2); line-height: 1.7; }
     .registry-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; padding: 6px 0; }
@@ -949,6 +961,9 @@
            ★★ 更彻底的做法是抽成共享片段（Vite 的 ?raw 片段导入），
              但那要改构建配置；本轮先保证结构一致。
       -->
+      <!-- ★ 场景加载失败面板（2026-12-10）：不许静默消失 -->
+      <div id="scenario-load-errors" class="load-errors" style="display:none"></div>
+
       <!-- ★★★ 丢文件入口（2026-12-09）：拖进来或点一下选文件 ★★★ -->
       <div class="drop-zone" id="drop-zone">
         <div class="drop-zone-title">把文件拖到这里</div>

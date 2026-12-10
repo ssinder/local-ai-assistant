@@ -29,6 +29,7 @@
     "AUDIT_FAILED",
     "LLM_ERROR",
     "CANCELLED",
+    "PERMISSION_CONFIRM_UNAVAILABLE",
     "TIMEOUT",
     "OTHER"
   ],
