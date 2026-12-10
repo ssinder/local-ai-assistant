@@ -1827,7 +1827,18 @@ function buildScenarioInputs(cfg: ScenarioUiConfig): ScenarioInputs | null {
   } else {
     const sourceFile = collected.input[fileField.name]
     if (!sourceFile) return null
+    // ★★★ 2026-12-10 真机实测：单文件分支**从不给 sourceDir 赋值** ★★★
+    //   它一直依赖「选文件时顺手记进 `s.dirs[cfg.id]`」这条**侧信道** ——
+    //   而拖放 / 恢复上次目录 / 切过场景之后，那条侧信道可能是空的，
+    //   输出路径就变成 `/输出/xxx`（前缀丢失）→ 写文件直接失败。
+    //   ★ 此前被「弹窗显示未渲染的 {{output.path}}」遮住了，0.3.2 渲染真实路径后才显形。
+    //   → 改成从**文件路径本身**推导目录，不再依赖侧信道。
+    const derived = sourceFile.replace(/[\\/][^\\/]*$/, '')
+    sourceDir = derived || s.dirs[cfg.id] || ''
   }
+
+  // ★ 目录仍然算不出来 → 宁可拒绝运行，也不要往 `/输出` 这种地方写
+  if (!sourceDir) return null
 
   return {
     input,

@@ -30,7 +30,7 @@ private document work you have. No account, no cloud, no API key, and **zero byt
 - 🖥️ **Runs on an 8GB integrated-graphics laptop** — 2B model ≈ 1.28GB, measured 113 tok/s
 - 🔒 **Privacy as code invariants, not a slogan** — non-loopback endpoints rejected, network tools fail to load, local requests explicitly bypass system proxies
 - 🧩 **A new scenario = one YAML file** — declarative manifests, no core-code changes, no release needed
-- 🧪 **104-segment test chain, 3,200+ assertions, 278 Rust unit tests** — every guardrail is proven by constructing the input it should reject
+- 🧪 **105-segment test chain, 3,200+ assertions, 278 Rust unit tests** — every guardrail is proven by constructing the input it should reject
 
 > ★★ **The one thing that makes this different from every other local AI tool**: ★★
 > **The model doesn't control the flow — the flow controls the model.**
@@ -303,7 +303,7 @@ See [`docs/scenario-authoring.md`](./docs/scenario-authoring.md) §8.
 
 ```bash
 cd app
-npm test              # full frontend test chain (104 segments)
+npm test              # full frontend test chain (105 segments)
 npm run typecheck     # real type checking (tsc --noEmit)
 
 cd src-tauri
