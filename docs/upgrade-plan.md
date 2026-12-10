@@ -260,6 +260,35 @@ Qwen3.5-4B-Q4_K_M.gguf    00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1
 
 ---
 
+## 2.2 ★ CSP `unsafe-eval`：临时方案与移除计划（2026-12-10）
+
+**真机测试定位到「9/10 场景加载失败」的根因**：内置场景的 `businessRules[].check` 由
+`compileRule` 用 `new Function` **运行时编译**，而 CSP 没有 `script-src 'unsafe-eval'`
+→ 编译被浏览器安全策略挡掉。唯一没有 step 级业务规则的 table-analyze 因此能加载。
+
+### 现在的做法（临时）
+
+`tauri.conf.json` 的 CSP 加了 `script-src 'self' 'unsafe-eval'`。可接受的理由：
+
+- eval 只用于编译**内置、随源码发版、经人工审查**的规则源码；
+- 第三方场景包**不能**带 `check`（`package-guard` 会拒，`test_package_guard` 守着）；
+- WebView 不加载任何远程内容，`connect-src` 仍锁死本机回环。
+
+★ 但它确实**削弱了纵深防御**（任何能执行脚本的地方都能 eval）。
+
+### 真正的修法（待做）：构建期预编译规则
+
+把内置场景的 `check` 源码在**构建期**编译成普通模块（生成 `compiled-rules.generated.ts`），
+产品运行时只做**查表**，**完全不再 eval** → 就可以把 `unsafe-eval` 从 CSP 里删掉。
+
+- 生成脚本：遍历 `app/scenarios/*/manifest.yaml`，抽出每个 `businessRules[].check`，
+  以 `sha1(源码)` 为键生成函数表。
+- `compileRule` 改成查表；查不到就明确报错（第三方包本来就不允许带 `check`）。
+- 守卫：每个内置规则的源码都必须在生成表里（防漂移）；产品路径不得出现 `new Function`。
+- Node 测试宿主若要编译临时规则，必须**显式**声明（与确认门禁同一套纪律）。
+
+---
+
 ## 3. 执行约定
 
 1. **每一步都在本地完成并提交**，不 push（维护者要求）。

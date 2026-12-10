@@ -1813,10 +1813,17 @@ export class Runner {
       throw err
     }
 
+    // ★★★ 2026-12-10：先算 vars —— 门禁必须问**真实路径** ★★★
+    //   原来门禁在模板渲染**之前**跑，问的是未渲染的 `{{output.path}}`，
+    //   用户既看不懂也无法核对（0.3.1 真机测试报回的新引入问题）。
+    const vars = this.buildVars(scenario, stepValues, stepOutputs, loopCtx)
+
     // 权限门禁
     if (step.requiresPermission) {
       const what = step.permission === 'write' ? '写入' : '访问'
-      const target = String(step.args?.path ?? '（未指定路径）')
+      const rawTarget = String(step.args?.path ?? '')
+      // ★ 渲染成真实路径；模板缺失时 renderTemplate 会保留原文（不会变空串）
+      const target = rawTarget ? renderTemplate(rawTarget, vars).text : '（未指定路径）'
 
       if (!this.opts.confirm) {
         // ★★★ 没有确认通道 → 明确失败，绝不静默放行 ★★★
@@ -1843,8 +1850,7 @@ export class Runner {
         }
       }
     }
-    // 模板渲染
-    const vars = this.buildVars(scenario, stepValues, stepOutputs, loopCtx)
+    // 模板渲染（vars 已在门禁之前算好 —— 见上面 2026-12-10 的说明）
     const rendered: Record<string, unknown> = {}
     const missing: string[] = []
     for (const [k, v] of Object.entries(step.args ?? {})) {
