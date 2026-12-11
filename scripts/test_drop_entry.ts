@@ -11,7 +11,7 @@
 import { readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { createAsserter } from './test_assert.ts'
-import { planDrop, type DropPlanInput } from '../app/src/ui/drop-entry.ts'
+import { planDrop, scenarioLabel, type DropPlanInput } from '../app/src/ui/drop-entry.ts'
 import type { ScenarioView } from '../app/src/ui/scenario-view.ts'
 
 const ROOT = resolve(import.meta.dirname, '..')
@@ -116,6 +116,25 @@ console.log('\n§7 边界')
     const p = planDrop(base({ view: v2, files: ['/b/2.txt'], values: { files: '/a/1.txt' } }))
     return p.assignments[0].paths.length === 1 && p.canRun
   })())
+}
+
+console.log('\n§7b ★ 提示里永远不许出现 undefined（2026-12-11 真机实测报回）')
+{
+  check('场景名按 tab → title → id 取', scenarioLabel({ tab: '审合同', title: 'T', id: 'i' }) === '审合同')
+  check('tab 缺失用 title', scenarioLabel({ title: 'T', id: 'i' }) === 'T')
+  check('title 也缺失用 id', scenarioLabel({ id: 'i' }) === 'i')
+  check('★ 全缺失用兜底文案（不是 undefined）',
+    scenarioLabel({}) === '这个功能' && scenarioLabel(null) === '这个功能')
+
+  // ★ 造一个「名字全空」的场景，确认提示里没有 undefined
+  const weird = {
+    id: '', tab: '', title: '', runLabel: '', capabilities: [], detailsTitle: '', outputs: [],
+    fields: [{ name: 'file', kind: 'file' as const, required: true, label: '文件', id: 'in-x-file', accept: ['.txt'] }],
+  } as never
+  const p = planDrop({ files: ['/a/x.txt'], view: weird, values: {} })
+  check('★ 分配成功也不出现 undefined', !p.message.includes('undefined'), p.message)
+  const p2 = planDrop({ files: ['/a/x.docx'], view: weird, values: {} })
+  check('★ 拒绝时也不出现 undefined', !p2.message.includes('undefined'), p2.message)
 }
 
 console.log('\n§8 接线：控制器有 assignFiles，拖放走授权路径')

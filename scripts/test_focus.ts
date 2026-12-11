@@ -28,17 +28,24 @@ check('★ 判据不恒成立（两种输入结果不同）',
 
 console.log('\n§2 ★ 结构：收起 ≠ 删除')
 for (const f of ['app/src/index.html', 'app/src/preview.html']) {
+  // ★ 判据必须剥注释（解释「为什么不用 <details>」的注释会命中 <details）
   const html = readFileSync(join(ROOT, f), 'utf8')
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/\/\*[\s\S]*?\*\//g, '')
   check(`${f} 有折叠容器`, html.includes('id="picker-details"'))
-  // ★ 判据：截取整个 details 块，再看 tabs 在不在里面
-  //   （不能用固定字符窗口 —— 块里后来加了「加一个功能 / 索引 / 已安装」）
-  const block = html.slice(
-    html.indexOf('id="picker-details"'),
-    html.indexOf('</details>', html.indexOf('id="picker-details"')),
-  )
+  // ★ 判据：截取整个容器块，再看 tabs 在不在里面
+  const start = html.indexOf('id="picker-details"')
+  const block = html.slice(start, html.indexOf('id="installed-list"', start))
   check(`${f} ★ tab 仍在折叠容器里（没被删掉）`, block.includes('id="scenario-tabs"'))
-  check(`${f} ★ 初始展开（有 open）`, /<details[^>]*id="picker-details"[^>]*\sopen/.test(html))
-  check(`${f} 有折叠标题`, html.includes('id="picker-summary"'))
+  check(`${f} ★ 初始展开（aria-expanded="true"）`,
+    /id="picker-summary"[\s\S]{0,120}aria-expanded="true"/.test(html))
+  check(`${f} 有折叠标题按钮`, /<button[^>]*id="picker-summary"/.test(html))
+  check(`${f} ★ 内容区有 id 供 aria-controls 指向`, html.includes('id="picker-body"'))
+  // ★★★ 2026-12-11：页面里不许再有 <details>（真机实测辅助技术展不开）★★★
+  check(`${f} ★ 不再使用 <details>`, !/<details/.test(html))
+  check(`${f} 隐私边界改成按钮式披露`,
+    /id="privacy-toggle"[\s\S]{0,160}aria-expanded="false"/.test(html) &&
+    html.includes('id="privacy-boundary" hidden'))
 }
 
 console.log('\n§3 接线')
@@ -56,7 +63,8 @@ console.log('\n§3 接线')
   check('就绪后焦点交给「开始」按钮', /plan\.canRun[\s\S]{0,300}runBtn\.focus\(\)/.test(main))
   check('切语言时同步折叠标题', main.includes('renderPickerSummary()'))
   const mock = readFileSync(join(ROOT, 'app/src/dev/mock-preview.ts'), 'utf8')
-  check('★ 预览页与产品一致（也收起）', mock.includes("getElementById('picker-details')"))
+  check('★ 预览页与产品一致（也收起）',
+    mock.includes("getElementById('picker-summary')") && mock.includes("getElementById('picker-body')"))
 }
 
 console.log(`\n${'─'.repeat(60)}`)

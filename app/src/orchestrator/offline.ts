@@ -481,12 +481,16 @@ export function assertScenarioOffline(
  *   用户看到的是营销话术，不是边界。
  */
 export interface OfflineBoundaryRow {
-  /** 功能项 */
+  /** 功能项（中文原文 —— 守卫按它断言，渲染走 itemKey） */
   item: string
+  /** ★ i18n 键（2026-12-11）：渲染时用 t(itemKey)，中文必须与 item 逐字一致 */
+  itemKey: string
   /** 是否联网 */
   network: 'never' | 'local-only' | 'yes'
-  /** 给用户看的一句话 */
+  /** 给用户看的一句话（中文原文） */
   detail: string
+  /** ★ i18n 键：渲染时用 t(detailKey)，中文必须与 detail 逐字一致 */
+  detailKey: string
 }
 
 /**
@@ -500,37 +504,51 @@ export function buildOfflineBoundary(
   const rows: OfflineBoundaryRow[] = [
     {
       item: '简历 / 文档内容',
+      itemKey: 'privacy.row.content.item',
       network: 'never',
       detail: '只在本机处理，不会被上传到任何服务器',
+      detailKey: 'privacy.row.content.detail',
     },
     {
       item: '模型推理',
+      itemKey: 'privacy.row.inference.item',
       network: 'local-only',
       detail: '在你自己的电脑上运行，连的是本机 127.0.0.1，不经过网络',
+      detailKey: 'privacy.row.inference.detail',
     },
     {
       item: '模型文件',
+      itemKey: 'privacy.row.model.item',
       network: hasModelDownload ? 'yes' : 'never',
       detail: hasModelDownload
         ? '需要联网下载一次（下载后可永久离线使用）'
         : '需要你自己下载模型文件放进「模型」文件夹，之后一直离线',
+      detailKey: hasModelDownload
+        ? 'privacy.row.model.detail.download'
+        : 'privacy.row.model.detail.manual',
     },
     {
       item: '第三方功能（场景包）',
+      itemKey: 'privacy.row.packages.item',
       network: 'yes',
       detail:
         '只有你点「看看有什么可装的」或「安装」时才会联网获取；' +
         '包只接受不含代码的声明文件，装完可永久离线使用',
+      detailKey: 'privacy.row.packages.detail',
     },
     {
       item: '使用统计 / 崩溃上报',
+      itemKey: 'privacy.row.telemetry.item',
       network: 'never',
       detail: '本应用不采集任何统计信息，也不向外发送错误日志',
+      detailKey: 'privacy.row.telemetry.detail',
     },
     {
       item: '结果导出',
+      itemKey: 'privacy.row.export.item',
       network: 'never',
       detail: '文件保存在你授权的文件夹里',
+      detailKey: 'privacy.row.export.detail',
     },
   ]
   return rows

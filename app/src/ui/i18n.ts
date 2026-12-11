@@ -44,6 +44,8 @@ const ZH: Record<string, string> = {
   'drop.missing': '还差：{fields}',
   'drop.ready': '可以开始了。',
   'drop.empty': '没有可处理的文件。',
+  // ★ 场景名兜底（2026-12-11）：任何路径都不许把 undefined 漏给用户
+  'drop.thisFeature': '这个功能',
 
   // ── 意图入口 ──
   'intent.placeholder': '告诉我想做什么，比如「帮我改简历」',
@@ -75,6 +77,27 @@ const ZH: Record<string, string> = {
   'dl.progress.starting': '正在准备下载…',
   'dl.progress.running': '已下载 {done} / {total} MB（{pct}%）',
 
+  // ── 隐私卡片（2026-12-11 国际化）──
+  'privacy.title': '隐私说明',
+  'privacy.details': '查看完整能力边界',
+  'privacy.promise': '你的文件只在这台电脑上处理，不会上传到任何服务器。',
+  'privacy.net.never': '不联网',
+  'privacy.net.local-only': '仅本机',
+  'privacy.net.yes': '需要联网',
+  'privacy.row.content.item': '简历 / 文档内容',
+  'privacy.row.content.detail': '只在本机处理，不会被上传到任何服务器',
+  'privacy.row.inference.item': '模型推理',
+  'privacy.row.inference.detail': '在你自己的电脑上运行，连的是本机 127.0.0.1，不经过网络',
+  'privacy.row.model.item': '模型文件',
+  'privacy.row.model.detail.download': '需要联网下载一次（下载后可永久离线使用）',
+  'privacy.row.model.detail.manual': '需要你自己下载模型文件放进「模型」文件夹，之后一直离线',
+  'privacy.row.packages.item': '第三方功能（场景包）',
+  'privacy.row.packages.detail': '只有你点「看看有什么可装的」或「安装」时才会联网获取；包只接受不含代码的声明文件，装完可永久离线使用',
+  'privacy.row.telemetry.item': '使用统计 / 崩溃上报',
+  'privacy.row.telemetry.detail': '本应用不采集任何统计信息，也不向外发送错误日志',
+  'privacy.row.export.item': '结果导出',
+  'privacy.row.export.detail': '文件保存在你授权的文件夹里',
+
   // ── 场景选择器收纳 + 一键开始（2026-12-09）──
   'picker.toggle': '换一个功能',
 
@@ -105,6 +128,27 @@ const EN: Record<string, string> = {
   'drop.missing': 'still needed: {fields}',
   'drop.ready': 'Ready to start.',
   'drop.empty': 'No files to work on.',
+  'drop.thisFeature': 'this feature',
+
+  'privacy.title': 'Privacy',
+  'privacy.details': 'See the full capability boundary',
+  'privacy.promise': 'Your files are processed only on this computer and are never uploaded to any server.',
+  'privacy.net.never': 'No network',
+  'privacy.net.local-only': 'This device only',
+  'privacy.net.yes': 'Needs network',
+  'privacy.row.content.item': 'Resumes / document content',
+  'privacy.row.content.detail': 'Processed locally only; never uploaded to any server',
+  'privacy.row.inference.item': 'Model inference',
+  'privacy.row.inference.detail': 'Runs on your own computer, connecting to 127.0.0.1 only — never over the network',
+  'privacy.row.model.item': 'Model files',
+  'privacy.row.model.detail.download': 'Downloaded once over the network (fully offline afterwards)',
+  'privacy.row.model.detail.manual': 'You download the model file yourself into the "models" folder; offline from then on',
+  'privacy.row.packages.item': 'Third-party features (scenario packages)',
+  'privacy.row.packages.detail': 'Network is used only when you click "See what is installable" or "Install"; packages may only contain declarative files without code, and work fully offline once installed',
+  'privacy.row.telemetry.item': 'Usage stats / crash reports',
+  'privacy.row.telemetry.detail': 'This app collects no statistics and sends no error logs',
+  'privacy.row.export.item': 'Result export',
+  'privacy.row.export.detail': 'Files are saved into the folder you authorized',
 
   'intent.placeholder': 'Tell me what you want, e.g. “help me improve my resume”',
   'intent.hint': 'Tell me what you want to do and I will find the right feature.',

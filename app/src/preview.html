@@ -873,12 +873,13 @@
         这里的做法是：给一句话承诺 + 一个可展开的完整边界表。
     -->
     <section class="card privacy-card">
-      <h2><span class="step done">✓</span>隐私说明</h2>
+      <h2><span class="step done">✓</span><span id="privacy-title">隐私说明</span></h2>
       <p class="hint" style="margin: 0 0 10px" id="privacy-promise"></p>
-      <details class="why">
-        <summary>查看完整能力边界</summary>
-        <div id="privacy-boundary"></div>
-      </details>
+      <div class="why">
+        <button type="button" id="privacy-toggle" class="disclosure-btn"
+                aria-expanded="false" aria-controls="privacy-boundary">查看完整能力边界</button>
+        <div id="privacy-boundary" hidden></div>
+      </div>
     </section>
 
     <!-- ★★★ 第 0 步：一键自动配置 —— 首屏唯一的主操作 ★★★ -->
@@ -992,8 +993,10 @@
 
       <!-- ★ 场景选择器 —— 不是「输入字段」，所以用独立类（避免被字段级校验扫到） -->
       <!-- ★★★ 场景选择器收纳（2026-12-09）：确定场景后自动收起，但**绝不删除** ★★★ -->
-      <details class="picker-details" id="picker-details" open>
-        <summary id="picker-summary">换一个功能</summary>
+      <div class="picker-details" id="picker-details">
+        <button type="button" id="picker-summary" class="picker-summary"
+                aria-expanded="true" aria-controls="picker-body">换一个功能</button>
+        <div id="picker-body">
         <div class="scenario-picker">
           <label for="in-scenario">或者直接选：</label>
           <div class="scenario-tabs" id="scenario-tabs" role="tablist"></div>
@@ -1008,7 +1011,8 @@
           <div id="registry-list" class="registry-list"></div>
           <div id="installed-list" class="installed-list"></div>
         </div>
-      </details>
+        </div>
+      </div>
 
       <!-- ★ 场景面板由 manifest 声明渲染（第四十二轮） -->
       <div id="scenario-panel-host"></div>

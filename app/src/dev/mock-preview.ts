@@ -455,9 +455,11 @@ function renderAll(): void {
   }
 
   // ★ 场景选择器收纳（与产品一致）：点了 tab 或候选 → 收起
-  const picker = document.getElementById('picker-details') as HTMLDetailsElement | null
+  const pickerBtn = document.getElementById('picker-summary')
+  const pickerBody = document.getElementById('picker-body')
   const collapsePicker = (): void => {
-    if (picker) picker.open = false
+    pickerBtn?.setAttribute('aria-expanded', 'false')
+    if (pickerBody) pickerBody.hidden = true
   }
   document.getElementById('scenario-tabs')?.addEventListener('click', collapsePicker)
   document.getElementById('intent-candidates')?.addEventListener('click', collapsePicker)

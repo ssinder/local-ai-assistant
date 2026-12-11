@@ -150,14 +150,14 @@
     .metric b { display: block; font-size: 17px; font-weight: 600; }
 
     /* ★ 被排除的模型 —— 折叠显示，不喧宾夺主 */
-    details.why { margin-top: 12px; }
-    details.why summary {
+    /* ★ 2026-12-11：按钮式披露（替代 <details>，辅助技术可操作） */
+    .why { margin-top: 12px; }
+    .disclosure-btn {
       cursor: pointer; font-size: 13px; color: var(--text-2);
-      list-style: none; padding: 5px 0; user-select: none;
+      background: none; border: none; padding: 5px 0; user-select: none; text-align: left;
     }
-    details.why summary::-webkit-details-marker { display: none; }
-    details.why summary::before { content: '▸ '; }
-    details.why[open] summary::before { content: '▾ '; }
+    .disclosure-btn::before { content: '▸ '; }
+    .disclosure-btn[aria-expanded="true"]::before { content: '▾ '; }
     .rejected-item {
       font-size: 12.5px; color: var(--text-2);
       padding: 5px 0 5px 12px; border-left: 2px solid var(--line); margin-bottom: 4px;
@@ -210,11 +210,12 @@
     .download-cta-note { margin-top: 9px; font-size: 12px; color: var(--text-2); line-height: 1.6; }
     /* ★★★ 场景选择器收纳（2026-12-09） */
     .picker-details { margin: 6px 0 12px; }
-    .picker-details > summary {
+    .picker-summary {
       cursor: pointer; font-size: 13px; color: var(--text-2);
-      padding: 6px 10px; border-radius: 7px; background: #f4f3ef; list-style: revert;
+      padding: 6px 10px; border-radius: 7px; background: #f4f3ef;
+      border: none; width: 100%; text-align: left;
     }
-    .picker-details[open] > summary { margin-bottom: 8px; }
+    .picker-summary[aria-expanded="true"] { margin-bottom: 8px; }
     .picker-install { margin: 10px 0 0; font-size: 12px; color: var(--text-2); }
     .installed-list { margin-top: 8px; }
     .confirm-backdrop {
@@ -998,12 +999,15 @@
         这里的做法是：给一句话承诺 + 一个可展开的完整边界表。
     -->
     <section class="card privacy-card">
-      <h2><span class="step done">✓</span>隐私说明</h2>
+      <h2><span class="step done">✓</span><span id="privacy-title">隐私说明</span></h2>
       <p class="hint" style="margin: 0 0 10px" id="privacy-promise"></p>
-      <details class="why">
-        <summary>查看完整能力边界</summary>
-        <div id="privacy-boundary"></div>
-      </details>
+      <!-- ★★★ 2026-12-11：不用 <details> —— 真机实测辅助技术展不开 ★★★
+           改成按钮 + aria-expanded + hidden：语义等价，但辅助技术能操作。 -->
+      <div class="why">
+        <button type="button" id="privacy-toggle" class="disclosure-btn"
+                aria-expanded="false" aria-controls="privacy-boundary">查看完整能力边界</button>
+        <div id="privacy-boundary" hidden></div>
+      </div>
     </section>
 
     <!-- ★★★ 第 0 步：一键自动配置 —— 首屏唯一的主操作 ★★★ -->
@@ -1113,8 +1117,10 @@
       <!-- ★ 场景选择器 —— tab 由场景包声明生成（第四十二轮） -->
       <!-- ★ 场景选择器 —— 不是「输入字段」，所以用独立类（避免被字段级校验扫到） -->
       <!-- ★★★ 场景选择器收纳（2026-12-09）：确定场景后自动收起，但**绝不删除** ★★★ -->
-      <details class="picker-details" id="picker-details" open>
-        <summary id="picker-summary">换一个功能</summary>
+      <div class="picker-details" id="picker-details">
+        <button type="button" id="picker-summary" class="picker-summary"
+                aria-expanded="true" aria-controls="picker-body">换一个功能</button>
+        <div id="picker-body">
         <div class="scenario-picker">
           <label for="in-scenario">或者直接选：</label>
           <div class="scenario-tabs" id="scenario-tabs" role="tablist"></div>
@@ -1129,7 +1135,8 @@
           <div id="registry-list" class="registry-list"></div>
           <div id="installed-list" class="installed-list"></div>
         </div>
-      </details>
+        </div>
+      </div>
 
       <!-- ★★★★★ 场景面板（第四十二轮：改为**声明驱动**）★★★★★
            ★ 原来这里是 3 个手写面板（resume-rewrite / paper-polish / contract-review），

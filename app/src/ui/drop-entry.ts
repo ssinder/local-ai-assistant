@@ -53,6 +53,19 @@ export interface DropPlan {
   message: string
 }
 
+/**
+ * ★ 场景的显示名 —— **必须永不返回空/undefined**（2026-12-11）
+ *
+ * ★★★ 真机实测：拖放提示里场景名显示成 `undefined` ★★★
+ *   根因是模板插值把 `undefined` 直接 `String()` 成了字面量。
+ *   → 统一从这里取名：tab → title → id → 兜底文案（i18n），
+ *     **任何一条路径都不会把 undefined 漏给用户**。
+ */
+export function scenarioLabel(view: { tab?: string; title?: string; id?: string } | null): string {
+  const pick = (v: unknown): string => (typeof v === 'string' ? v.trim() : '')
+  return pick(view?.tab) || pick(view?.title) || pick(view?.id) || t('drop.thisFeature')
+}
+
 /** 扩展名归一化：统一小写 + 带点 */
 function normExt(e: string): string {
   const s = (e ?? '').trim().toLowerCase()
@@ -136,13 +149,14 @@ export function planDrop(input: DropPlanInput): DropPlan {
   // ── 一句话：说清「发生了什么」+「下一步做什么」──
   const accepted = assignments.reduce((n, a) => n + a.paths.length, 0)
   const parts: string[] = []
+  const label = scenarioLabel(view)
   if (accepted > 0) {
-    parts.push(t('drop.assigned', { n: accepted, tab: view.tab }))
+    parts.push(t('drop.assigned', { n: accepted, tab: label }))
   }
   if (rejected.length > 0) {
     const exts = [...new Set(rejected.map((r) => normExt(extname(r.path)) || '无扩展名'))].join('、')
     if (fileFields.length === 0) {
-      parts.push(t('drop.noField', { tab: view.tab }))
+      parts.push(t('drop.noField', { tab: label }))
     } else {
       const supported = [...new Set(fileFields.flatMap((f) => f.accept ?? []).map(normExt))]
       parts.push(

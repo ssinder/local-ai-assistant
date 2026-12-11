@@ -649,8 +649,14 @@ const state = {
  *   不愿意读的人拿到「一句话承诺」已经够用。
  */
 function renderPrivacyBoundary(): void {
+  // ★ 2026-12-11：隐私卡片**全量国际化**（标题 / 折叠按钮 / 承诺 / 边界表每一行）
+  const titleEl = $('#privacy-title')
+  if (titleEl) titleEl.textContent = t('privacy.title')
+  const toggleEl = $('#privacy-toggle')
+  if (toggleEl) toggleEl.textContent = t('privacy.details')
   const promiseEl = $('#privacy-promise')
-  if (promiseEl) promiseEl.textContent = buildPrivacyPromise()
+  // ★ 中文必须与 buildPrivacyPromise() 逐字一致（守卫按它断言）
+  if (promiseEl) promiseEl.textContent = t('privacy.promise')
 
   const box = $('#privacy-boundary')
   if (!box) return
@@ -658,19 +664,14 @@ function renderPrivacyBoundary(): void {
   // ★★★ 第三十六轮：翻转下载开关 —— 应用内下载后，如实标注「模型下载这一步需要联网」
   //   （此前是 false，因为只能手动下载；现在产品自己提供下载，承诺必须跟着变）
   const rows = buildOfflineBoundary(true)
-  const NET_LABEL: Record<string, string> = {
-    never: '不联网',
-    'local-only': '仅本机',
-    yes: '需要联网',
-  }
 
   box.innerHTML = rows
     .map(
       (r) => `
       <div class="boundary-row">
-        <span class="boundary-item">${esc(r.item)}</span>
-        <span class="boundary-net ${r.network}">${esc(NET_LABEL[r.network] ?? r.network)}</span>
-        <span class="boundary-detail">${esc(r.detail)}</span>
+        <span class="boundary-item">${esc(t(r.itemKey))}</span>
+        <span class="boundary-net ${r.network}">${esc(t(`privacy.net.${r.network}`))}</span>
+        <span class="boundary-detail">${esc(t(r.detailKey))}</span>
       </div>
     `,
     )
@@ -3046,9 +3047,12 @@ function renderPickerSummary(): void {
  *   ★★ 收起 ≠ 删除：tab 永远留在 DOM 里，用户随时能改主意。
  */
 function syncPickerCollapse(): void {
-  const det = document.querySelector<HTMLDetailsElement>('#picker-details')
-  if (!det) return
-  det.open = !shouldCollapsePicker(scenarioDecided)
+  // ★ 2026-12-11：按钮式披露（<details> 在 WKWebView 里辅助技术展不开）
+  const btn = document.querySelector<HTMLButtonElement>('#picker-summary')
+  const body = document.querySelector<HTMLElement>('#picker-body')
+  const open = !shouldCollapsePicker(scenarioDecided)
+  if (btn) btn.setAttribute('aria-expanded', String(open))
+  if (body) body.hidden = !open
   renderPickerSummary()
 }
 
@@ -3073,6 +3077,7 @@ async function main(): Promise<void> {
     applyWizard()
     renderIntentEntry()
     renderPickerSummary()
+    renderPrivacyBoundary()
     render()
   })
 
@@ -3133,6 +3138,24 @@ async function main(): Promise<void> {
     void handleIntentRoute()
   })
   syncPickerCollapse()
+
+  // ★ 两个披露开关（2026-12-11）：按钮 + aria-expanded + hidden
+  document.querySelector<HTMLButtonElement>('#privacy-toggle')?.addEventListener('click', () => {
+    const btn = document.querySelector<HTMLButtonElement>('#privacy-toggle')
+    const box = document.querySelector<HTMLElement>('#privacy-boundary')
+    if (!btn || !box) return
+    const open = btn.getAttribute('aria-expanded') === 'true'
+    btn.setAttribute('aria-expanded', String(!open))
+    box.hidden = open
+  })
+  document.querySelector<HTMLButtonElement>('#picker-summary')?.addEventListener('click', () => {
+    const btn = document.querySelector<HTMLButtonElement>('#picker-summary')
+    const body = document.querySelector<HTMLElement>('#picker-body')
+    if (!btn || !body) return
+    const open = btn.getAttribute('aria-expanded') === 'true'
+    btn.setAttribute('aria-expanded', String(!open))
+    body.hidden = open
+  })
 
   // ★ 「加一个功能」：运行时安装场景包（先过纯声明式闸门）
   document.querySelector<HTMLButtonElement>('#btn-install-package')?.addEventListener('click', () => {
