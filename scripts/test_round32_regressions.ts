@@ -34,7 +34,7 @@ import { assemblePaperTool } from '../app/src/orchestrator/tools.ts'
 import { checkCapability } from '../app/src/orchestrator/preflight.ts'
 import { validateBusiness } from '../app/src/orchestrator/guard.ts'
 import { renderScenarioBreakdown } from '../app/src/orchestrator/usage-scenarios.ts'
-import { compileRule, loadScenario } from '../app/src/orchestrator/manifest-loader.ts'
+import { compileRuleForTest, loadScenario } from '../app/src/orchestrator/manifest-loader.ts'
 import { CONTRACT_RULES } from '../app/src/orchestrator/contract-tools.ts'
 import { nodeScenarioSource } from './test_host.ts'
 
@@ -389,7 +389,7 @@ section('§7 合同报告：建议与风险点必须一一对应（护栏生效�
     }
     return null;
   }`
-  const rule = compileRule('advice_matches_risk_count', src)
+  const rule = compileRuleForTest('advice_matches_risk_count', src)
 
   const good = validateBusiness(
     { '风险点': [{ n: 1 }, { n: 2 }], '谈判建议': ['a', 'b'] },
@@ -597,7 +597,7 @@ section('§9 合同原文引用：省略号截断不是编造，但串条款要�
   //   （这是「声明与实现一致」的保证 —— 规则得知道自己是第几个）
   //   ★ 用**返回值**探针而不是读闭包变量 ——
   //     规则源码是被 new Function 编译的，访问不到测试文件的模块作用域。
-  const probeRule = compileRule(
+  const probeRule = compileRuleForTest(
     'probe',
     `(value, ctx) => {
       const i = ctx && typeof ctx.arrayIndex === 'number' ? ctx.arrayIndex : -1;

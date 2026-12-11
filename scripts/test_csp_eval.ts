@@ -35,8 +35,10 @@ console.log('\n§1 CSP')
   const scriptSrc = csp.split(';').map((s) => s.trim()).find((s) => s.startsWith('script-src')) ?? ''
   check('★ 有显式 script-src', scriptSrc.length > 0, csp)
   check('★ script-src 含 self（不许放开远程脚本）', scriptSrc.includes("'self'"))
-  check('★ script-src 含 unsafe-eval（内置业务规则要 new Function 编译）',
-    scriptSrc.includes("'unsafe-eval'"), `没有它 → 9/10 场景加载失败（真机实测）`)
+  // ★★★ 2026-12-11：业务规则已改为**构建期预编译** → 产品运行时不再 eval
+  //   → CSP 里的 'unsafe-eval' **必须已经移除**（留着就是白白削弱纵深防御）
+  check('★ script-src 不再含 unsafe-eval（规则已预编译）',
+    !scriptSrc.includes("'unsafe-eval'"), `还留着 → 纵深防御被无谓削弱：${scriptSrc}`)
   check('★ default-src 仍是 self', csp.includes("default-src 'self'"))
   check('★ connect-src 仍锁死本机回环', csp.includes('127.0.0.1') && !csp.includes('*://'))
 }
@@ -69,11 +71,12 @@ console.log('\n§3 ★ 第三方包仍然不能带 check（闸门没被放宽）
   check('闸门仍然拦 tools[].module', guardSrc.includes('tl.module'))
 }
 
-console.log('\n§4 文档必须写清这是临时方案')
+console.log('\n§4 文档必须记录这段历史与结论')
 {
   const plan = readFileSync(join(ROOT, 'docs/upgrade-plan.md'), 'utf8')
-  check('★ 方案里记录了 unsafe-eval 的理由', plan.includes('unsafe-eval'))
-  check('★ 方案里记录了「构建期预编译规则」的移除计划', plan.includes('预编译'))
+  check('★ 方案里记录了 unsafe-eval 的来龙去脉', plan.includes('unsafe-eval'))
+  check('★ 方案里记录了「构建期预编译规则」', plan.includes('预编译'))
+  check('★ 方案里写明它已被移除', plan.includes('已移除') || plan.includes('不再需要'))
 }
 
 console.log(`\n${'─'.repeat(60)}`)

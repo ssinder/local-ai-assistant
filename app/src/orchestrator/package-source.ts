@@ -103,6 +103,8 @@ export function createPackageScenarioSource(pkg: InstalledPackage): ScenarioSour
     async listScenarioIds(): Promise<string[]> {
       return [pkg.id]
     },
+    // ★ 已安装包**绝不允许**运行时编译（第三方包本来就不许带 check）
+    allowRuntimeRuleCompile: false,
     async readContract(): Promise<string | null> {
       return packageFile(pkg, 'contract.yaml')
     },
@@ -127,6 +129,8 @@ export function createCompositeScenarioSource(sources: ScenarioSource[]): Scenar
   }
 
   return {
+    // ★ 任一源显式允许运行时编译才允许（产品路径的源都不允许）
+    allowRuntimeRuleCompile: list.some((s) => s.allowRuntimeRuleCompile === true),
     async readText(scenarioId: string, relPath: string): Promise<string> {
       let lastError: unknown = null
       for (const s of list) {

@@ -172,6 +172,15 @@ export interface ScenarioSource {
   loadModule?(scenarioId: string, relPath: string): Promise<unknown>
 
   /**
+   * ★★★ 2026-12-11：是否允许**运行时编译**业务规则（new Function）★★★
+   *
+   * ★ 产品宿主（Tauri / 已安装包）**不设**这个字段 → 只用预编译表，
+   *   查不到就明确报错 → CSP 不需要 unsafe-eval。
+   * ★ 测试宿主（Node）**显式**设 true → 测试里临时造的规则才能编译。
+   */
+  allowRuntimeRuleCompile?: boolean
+
+  /**
    * ★★★★★ 读场景包的**契约文件**（第五十轮新增）★★★★*
    *
    * ## 这个方法解决什么问题
@@ -367,6 +376,8 @@ export function createNodeScenarioSource(
       const abs = resolveScenarioRef(relPath, { scenariosRoot, scenarioId })
       return fs.readFile(abs, 'utf8')
     },
+    // ★ 测试宿主：**显式**允许运行时编译（产品宿主不允许 —— 见接口注释）
+    allowRuntimeRuleCompile: true,
     async listScenarioIds(): Promise<string[]> {
       try {
         const dirs = await fs.readdir(scenariosRoot, { withFileTypes: true })
@@ -735,6 +746,8 @@ export function createTauriScenarioSource(
     async readContract(): Promise<string | null> {
       return null
     },
+    // ★ 产品宿主：**不允许**运行时编译（只用预编译表）
+    allowRuntimeRuleCompile: false,
     async listScenarioIds(): Promise<string[]> {
       const ids = new Set<string>()
       for (const p of Object.keys(bundled)) {

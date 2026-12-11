@@ -33,7 +33,7 @@ import {
   type PaperParagraph,
 } from '../app/src/orchestrator/paper-tools.ts'
 import { extractProducedText, extractChangeMeta } from '../app/src/orchestrator/produced-text.ts'
-import { compileRule } from '../app/src/orchestrator/manifest-loader.ts'
+import { compileRuleForTest } from '../app/src/orchestrator/manifest-loader.ts'
 
 let passed = 0
 let failed = 0
@@ -138,7 +138,7 @@ section('§3 业务规则复用共享定义')
 
 {
   // ★★ 模拟 manifest 里的 numbers_unchanged 规则
-  const rule = compileRule(
+  const rule = compileRuleForTest(
     'numbers_unchanged',
     `(value, ctx) => {
       const v = value || {};

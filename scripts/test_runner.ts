@@ -20,7 +20,7 @@
 import { resolve } from 'node:path'
 
 import {
-  compileRule,
+  compileRuleForTest,
   loadScenario,
   listScenarios,
   renderTemplate,
@@ -120,12 +120,12 @@ section('场景 1：模板变量渲染')
 section('场景 2：业务规则编译')
 
 {
-  const ok = compileRule('t1', '(value, ctx) => { return null }')
+  const ok = compileRuleForTest('t1', '(value, ctx) => { return null }')
   check('合法箭头函数编译成功', ok.check({}, {}) === null)
 
   let threw = false
   try {
-    compileRule('bad', '(value, ctx) => { this is not js')
+    compileRuleForTest('bad', '(value, ctx) => { this is not js')
   } catch {
     threw = true
   }
@@ -133,7 +133,7 @@ section('场景 2：业务规则编译')
 
   let notFn = false
   try {
-    compileRule('bad2', '"just a string"')
+    compileRuleForTest('bad2', '"just a string"')
   } catch {
     notFn = true
   }

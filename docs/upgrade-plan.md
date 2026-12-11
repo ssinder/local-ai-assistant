@@ -276,7 +276,20 @@ Qwen3.5-4B-Q4_K_M.gguf    00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1
 
 ★ 但它确实**削弱了纵深防御**（任何能执行脚本的地方都能 eval）。
 
-### 真正的修法（待做）：构建期预编译规则
+### ✅ 已完成（2026-12-11）：构建期预编译规则 → **unsafe-eval 已移除**
+
+**做法**：`npm run gen:rules` 从各场景 manifest 抽出每条 `businessRules[].check`，
+**原样**生成成工厂函数（`app/src/orchestrator/compiled-rules.generated.ts`，键就是源码本身）。
+产品运行时 `compileRule` **只查表**；查不到就**明确报错**（绝不静默 eval）。
+测试宿主要编译临时规则必须**显式**声明（`allowRuntimeRuleCompile` / `compileRuleForTest`）。
+
+- 结果：CSP 的 `script-src` 已改回 `'self'`，**不再需要 unsafe-eval**（纵深防御恢复）
+- 守卫 `scripts/test_compiled_rules.ts`：内置规则必须全部有预编译版本（防漂移）、
+  生成文件不许有过期条目、共享函数名必须与 RULE_SCOPE 一致、
+  未预编译且无显式声明必须抛错、产品 source 不允许运行时编译、生成文件必须已入库
+- 改动规则后必须跑 `npm run gen:rules`（否则守卫会红）
+
+### 真正的修法（历史记录）：构建期预编译规则
 
 把内置场景的 `check` 源码在**构建期**编译成普通模块（生成 `compiled-rules.generated.ts`），
 产品运行时只做**查表**，**完全不再 eval** → 就可以把 `unsafe-eval` 从 CSP 里删掉。

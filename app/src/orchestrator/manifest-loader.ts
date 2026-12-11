@@ -36,6 +36,10 @@
 
 import { parse as parseYaml } from 'yaml'
 
+// ★★★ 预编译业务规则（2026-12-11）：产品运行时**只查表、不 eval** ★★★
+//   由 gen:rules 从各场景 manifest 生成；守卫 test_compiled_rules 防漂移。
+import { COMPILED_RULE_FACTORIES } from './compiled-rules.generated.ts'
+
 import {
   PREVIEW_KIND_VALUES,
   OUTPUT_ROLES,
@@ -261,7 +265,72 @@ const RULE_SCOPE: Record<string, unknown> = {
   findExtraNumbersSmart: numbersModule.findExtraNumbersSmart,
 }
 
-export function compileRule(ruleId: string, src: string): CompiledRule {
+/** ★ 共享函数名（守卫用它比对生成文件是否过期） */
+export function ruleScopeNames(): string[] {
+  return Object.keys(RULE_SCOPE)
+}
+
+/**
+ * ★★★ 把 YAML 里的 check 源码变成可调用的函数（2026-12-11 改为预编译优先）★★★
+ *
+ * 顺序：
+ *   ① **预编译表**（产品默认）—— 只查表，**不 eval** → CSP 不需要 unsafe-eval
+ *   ② 查不到 + **显式** allowRuntimeCompile（仅测试宿主）→ 运行时编译
+ *   ③ 查不到 + 没有显式声明 → **明确报错**（绝不静默 eval）
+ */
+export function compileRule(
+  ruleId: string,
+  src: string,
+  opts?: { allowRuntimeCompile?: boolean },
+): CompiledRule {
+  let fn: CompiledRule['check']
+  try {
+    const precompiled = COMPILED_RULE_FACTORIES[src]
+    if (precompiled) {
+      // ★★★ 预编译路径：工厂直接返回 check 函数本体 ★★★
+      fn = precompiled(RULE_SCOPE) as CompiledRule['check']
+    } else if (opts?.allowRuntimeCompile) {
+      // ★ 仅测试宿主：必须**显式**声明才允许运行时编译
+      const sharedNames = Object.keys(RULE_SCOPE).join(', ')
+      const factory = new Function(
+        '__shared__',
+        `const { ${sharedNames} } = __shared__; return (${src})`,
+      ).bind(undefined, RULE_SCOPE) as () => CompiledRule['check']
+      fn = factory()
+    } else {
+      throw new Error(
+        '这条规则没有预编译版本（产品运行时**不 eval**）。\n' +
+          '  → 内置场景：跑 gen:rules 重新生成\n' +
+          '  → 第三方场景包：不允许带 businessRules[].check（纯声明式闸门会拦）',
+      )
+    }
+  } catch (e) {
+    // ★ 把源码一起带上去 → 错误信息能指出**哪一行**（第五十轮新增）
+    throw new RuleCompileError(ruleId, Object.assign(e as Error, { source: src }))
+  }
+
+  if (typeof fn !== 'function') {
+    throw new RuleCompileError(ruleId, new Error('check 求值后不是函数'))
+  }
+
+  return {
+    id: ruleId,
+    description: '',
+    check: fn,
+    source: src,
+  }
+}
+
+/**
+ * ★ 仅测试用：允许运行时编译的 compileRule。
+ *   ★ 产品路径**绝不**用它（守卫会断言它只被 scripts/ 引用）。
+ */
+export function compileRuleForTest(ruleId: string, src: string): CompiledRule {
+  return compileRule(ruleId, src, { allowRuntimeCompile: true })
+}
+
+/** ★ 旧实现保留作对照（勿用）：运行时 new Function 编译 —— 正是它逼着 CSP 开 unsafe-eval */
+function _legacyCompileRule(ruleId: string, src: string): CompiledRule {
   let factory: () => CompiledRule['check']
   try {
     // ★★★ 把共享的纯函数**注入**到规则的作用域里（第二十九轮新增）★★★
@@ -1692,7 +1761,10 @@ async function loadStep(
     // 业务规则
     const rules: CompiledRule[] = (llm.businessRules ?? []).map((r) => {
       const src = typeof r.check === 'string' ? r.check : r.check.toString()
-      const compiled = compileRule(r.id, src)
+      // ★ 产品宿主（Tauri / 已安装包）**不允许**运行时编译；只有测试宿主显式声明才可以
+      const compiled = compileRule(r.id, src, {
+        allowRuntimeCompile: source.allowRuntimeRuleCompile === true,
+      })
       compiled.description = r.description ?? ''
       return compiled
     })
