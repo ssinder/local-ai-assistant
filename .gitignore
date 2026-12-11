@@ -202,3 +202,11 @@ docs-site/.vitepress/cache/
 #   —— `screenshots/demo.gif` 是最终产物，**要入库**（README 要引用它）。
 #   —— `_frames_demo/` 只是合成前的原始帧，体积大且可随时重建 → 不入库。
 screenshots/_frames_*/
+
+# ★★★ 2026-12-11：registry/ 是场景包索引 —— **必须入库** ★★★
+#   上面那条「根目录 8 字符小写目录」规则本意是忽略沙箱临时文件（内容恰为 blat），
+#   但 `registry` 正好也是 8 个字符 → 整个索引目录被**静默吞掉**，
+#   造成「本地有、仓库里没有」：本地测试全绿，CI 的 README 链接守卫直接红。
+#   → 这里显式豁免；并由 scripts/test_registry.ts 断言这两个文件**已被 git 跟踪**。
+!/registry/
+!/registry/**

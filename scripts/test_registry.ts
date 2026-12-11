@@ -9,6 +9,7 @@
  *   5. ★ 隐私边界表必须如实标注「第三方功能」需要联网
  */
 import { readFileSync, existsSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
 import { join, resolve } from 'node:path'
 import { createAsserter } from './test_assert.ts'
 import { parseRegistryIndex, REGISTRY_INDEX_URL } from '../app/src/orchestrator/registry.ts'
@@ -90,6 +91,20 @@ console.log('\n§4 仓库里的索引文件')
     check('README 说清了不能带代码', s.includes('check') && s.includes('tools'))
   }
   check('索引地址是 https', REGISTRY_INDEX_URL.startsWith('https://'))
+
+  // ★★★ 2026-12-11：必须**已被 git 跟踪**（防「本地有、仓库里没有」）★★★
+  //   真实教训：.gitignore 里「根目录 8 字符小写目录」规则正好匹配 registry，
+  //   索引目录被静默吞掉 → 本地全绿、CI 的 README 链接守卫红。
+  for (const f of ['registry/index.json', 'registry/README.md']) {
+    let tracked = false
+    try {
+      execFileSync('git', ['ls-files', '--error-unmatch', f], { cwd: ROOT, stdio: 'ignore' })
+      tracked = true
+    } catch {
+      tracked = false
+    }
+    check(`★ ${f} 已被 git 跟踪`, tracked, '未跟踪 → CI 里不存在，链接与守卫都会红')
+  }
 }
 
 console.log('\n§5 ★ 安装顺序与接线')

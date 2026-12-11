@@ -1,0 +1,5 @@
+{
+  "$comment": "场景包索引 —— 应用在用户点「看看有什么可装的」时读取。提交方式见 registry/README.md。",
+  "version": 1,
+  "packages": []
+}
